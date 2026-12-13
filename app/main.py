@@ -1,0 +1,104 @@
+"""Точка входа: Telegram-бот (polling) + FastAPI (Mini App) + планировщик в одном процессе."""
+import asyncio
+import logging
+import os
+
+from telegram import Update
+from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
+                          ConversationHandler, MessageHandler, filters)
+
+logging.basicConfig(format="%(asctime)s [%(levelname)s] %(name)s: %(message)s", level=logging.INFO)
+log = logging.getLogger(__name__)
+
+
+def build_bot_app() -> Application:
+    from app import db
+    from app.bot import handlers as h
+    from app.config import BOT_TOKEN, REGISTER_NAME
+
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    reg_conv = ConversationHandler(
+        entry_points=[CommandHandler("start", h.start)],
+        states={REGISTER_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, h.register_name)]},
+        fallbacks=[],
+        per_message=False,
+    )
+    app.add_handler(reg_conv)
+    app.add_handler(CallbackQueryHandler(h.callback_handler))
+    app.add_handler(CommandHandler("otkryt", h.cmd_otkryt))
+    app.add_handler(CommandHandler("zakryt", h.cmd_zakryt))
+    app.add_handler(CommandHandler("zadacha", h.cmd_new_task))
+    app.add_handler(CommandHandler("zadachi", h.cmd_view_tasks))
+    app.add_handler(CommandHandler("buket", h.cmd_buket))
+    app.add_handler(CommandHandler("vitrina", h.cmd_vitrina))
+    app.add_handler(CommandHandler("kompoziciya", h.cmd_kompoziciya))
+    app.add_handler(CommandHandler("kompozicii", h.cmd_vitrina_kompozicii))
+    app.add_handler(CommandHandler("moy_kpi", h.cmd_my_kpi))
+    app.add_handler(CommandHandler("vitrina_bukety", h.cmd_manual_vitrina_bukety))
+    app.add_handler(CommandHandler("vitrina_komp", h.cmd_manual_vitrina_komp))
+    app.add_handler(CommandHandler("flowwow_otchet", h.cmd_manual_flowwow))
+    app.add_handler(CommandHandler("otchet", h.cmd_report))
+    app.add_handler(CommandHandler("kpi", h.cmd_kpi))
+    app.add_handler(CommandHandler("prodazhi", h.cmd_sales))
+    app.add_handler(CommandHandler("nastroyki", h.cmd_settings))
+    app.add_handler(CommandHandler("pravila", h.cmd_pravila))
+    app.add_handler(CommandHandler("reset_users", h.cmd_reset_users))
+    app.add_handler(CommandHandler("reset_tasks", h.cmd_reset_tasks))
+    app.add_handler(CommandHandler("debug", h.cmd_debug))
+    app.add_handler(CommandHandler("test_smena", h.cmd_test_smena))
+    app.add_handler(CommandHandler("test_alert", h.cmd_test_alert))
+    app.add_handler(CommandHandler("test_vitrina", h.cmd_test_vitrina))
+    app.add_handler(CommandHandler("test_komp", h.cmd_test_komp))
+    app.add_handler(CommandHandler("test_flowwow", h.cmd_test_flowwow))
+    app.add_handler(CommandHandler("test_reminder", h.cmd_test_reminder))
+    app.add_handler(MessageHandler(filters.PHOTO, h.photo_handler))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, h.text_handler))
+
+    async def post_init(application: Application):
+        from app.bot.handlers import set_user_commands
+        for f in await db.get_florists():
+            await set_user_commands(application.bot, f["telegram_id"], "florist")
+        director = await db.get_director()
+        if director:
+            await set_user_commands(application.bot, director["telegram_id"], "director")
+
+    app.post_init = post_init
+    return app
+
+
+async def main():
+    from app import db
+    await db.init_pool()
+    await db.init_db()
+
+    bot_app = build_bot_app()
+
+    from app.bot.scheduler import setup_scheduler
+    scheduler_setup = setup_scheduler(bot_app)
+    await scheduler_setup.start()
+
+    await bot_app.initialize()
+    await bot_app.start()
+    await bot_app.updater.start_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+    log.info("Bot polling started")
+
+    import uvicorn
+    from app.web.api import create_app
+    web_app = create_app()
+    port = int(os.environ.get("PORT", 8000))
+    config = uvicorn.Config(web_app, host="0.0.0.0", port=port, log_level="info")
+    server = uvicorn.Server(config)
+    log.info(f"Web server starting on port {port}")
+
+    try:
+        await server.serve()
+    finally:
+        await bot_app.updater.stop()
+        await bot_app.stop()
+        await bot_app.shutdown()
+        scheduler_setup.scheduler.shutdown(wait=False)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

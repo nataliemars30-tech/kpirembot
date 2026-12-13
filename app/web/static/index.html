@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>REN · Флористы</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div id="app">
+    <header>
+      <h1 id="page-title">Задачи</h1>
+      <div id="user-badge"></div>
+    </header>
+
+    <nav id="tabs">
+      <button class="tab active" data-tab="tasks">📋 Задачи</button>
+      <button class="tab" data-tab="kpi">📊 KPI</button>
+      <button class="tab" data-tab="vitrina">🌸 Витрина</button>
+      <button class="tab" data-tab="sales">💰 Продажи</button>
+      <button class="tab hidden" data-tab="ai" id="tab-ai">✦ AI</button>
+    </nav>
+
+    <main>
+      <!-- Задачи -->
+      <section id="tab-tasks" class="tab-page">
+        <div id="task-form" class="card hidden">
+          <h3>Новая задача</h3>
+          <textarea id="tf-title" rows="2" placeholder="Описание (можно списком, каждая с новой строки)"></textarea>
+          <div class="row">
+            <select id="tf-florist"></select>
+            <input type="date" id="tf-date">
+          </div>
+          <div class="row">
+            <input type="time" id="tf-time" value="12:00">
+            <select id="tf-difficulty">
+              <option value="light">🌱 Когда-нибудь</option>
+              <option value="normal" selected>⭐️ Обычная</option>
+              <option value="hard">❗️ Срочная</option>
+            </select>
+          </div>
+          <div class="row">
+            <label><input type="checkbox" id="tf-mandatory"> 🔴 день в день</label>
+            <label><input type="checkbox" id="tf-photo"> 📷 с фото</label>
+          </div>
+          <button class="primary" id="tf-submit">Поставить задачу</button>
+        </div>
+
+        <div id="shift-status" class="card hidden"></div>
+        <h3 id="day-tasks-title">Задачи на сегодня</h3>
+        <div id="day-tasks"></div>
+        <h3>Открытые разовые</h3>
+        <div id="open-custom"></div>
+      </section>
+
+      <!-- KPI -->
+      <section id="tab-kpi" class="tab-page hidden">
+        <div id="kpi-list"></div>
+      </section>
+
+      <!-- Витрина -->
+      <section id="tab-vitrina" class="tab-page hidden">
+        <div id="vitrina-summary" class="card"></div>
+        <h3>Букеты</h3>
+        <div id="vitrina-bouquets"></div>
+        <h3>Композиции</h3>
+        <div id="vitrina-compositions"></div>
+      </section>
+
+      <!-- Продажи -->
+      <section id="tab-sales" class="tab-page hidden">
+        <div id="sales-summary" class="card"></div>
+        <div id="sales-by-florist"></div>
+      </section>
+
+      <!-- AI -->
+      <section id="tab-ai" class="tab-page hidden">
+        <div class="card">
+          <h3>Спросить Claude</h3>
+          <textarea id="ai-question" rows="3" placeholder="Например: кто больше всех опаздывал в этом месяце?"></textarea>
+          <button class="primary" id="ai-ask">Спросить</button>
+        </div>
+        <div id="ai-answer" class="card hidden"></div>
+      </section>
+    </main>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

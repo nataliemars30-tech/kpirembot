@@ -1,0 +1,674 @@
+"""Слой доступа к данным (asyncpg).
+
+Схема совместима со старой базой REN Bot: при желании можно подключить
+существующую PostgreSQL — init_db() доведёт её до актуального состояния.
+"""
+import urllib.parse
+from datetime import datetime
+
+import asyncpg
+
+from app.config import DATABASE_URL
+
+_pool: asyncpg.Pool | None = None
+
+# Лимиты параметров asyncpg — обрезаем IN-списки
+_STATUSES_OPEN = ("pending", "in_hour", "missed", "waiting_photo")
+_STATUSES_DONE = ("done", "rated", "submitted", "ack")
+_STATUSES_FAIL = ("no", "missed", "missed_mandatory")
+_STATUSES_SOLD = ("sold_studio", "sold_flowwow", "sold_discount")
+
+
+def _parse_url(url: str) -> dict:
+    p = urllib.parse.urlparse(url)
+    return dict(
+        host=p.hostname,
+        port=p.port or 5432,
+        user=p.username,
+        password=p.password,
+        database=p.path.lstrip("/"),
+    )
+
+
+async def init_pool():
+    global _pool
+    if _pool is None:
+        _pool = await asyncpg.create_pool(min_size=1, max_size=10, **_parse_url(DATABASE_URL))
+    return _pool
+
+
+def pool() -> asyncpg.Pool:
+    assert _pool is not None, "init_pool() не вызван"
+    return _pool
+
+
+def row_to_dict(r: asyncpg.Record | None) -> dict | None:
+    return dict(r) if r is not None else None
+
+
+# ── Инициализация схемы ────────────────────────────────────
+
+async def init_db():
+    async with pool().acquire() as conn:
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id SERIAL PRIMARY KEY,
+                telegram_id BIGINT UNIQUE NOT NULL,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'florist',
+                active INTEGER DEFAULT 1,
+                created_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS')),
+                schedule_start_date TEXT
+            )""")
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS shifts (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id),
+                date TEXT NOT NULL,
+                started_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS')),
+                open_receipt_photo TEXT,
+                receipt_time TEXT,
+                late_type TEXT,
+                close_receipt_photo TEXT,
+                fridge_photo1 TEXT,
+                fridge_photo2 TEXT,
+                closed_at TEXT,
+                worked_minutes INTEGER,
+                overtime_minutes INTEGER DEFAULT 0,
+                UNIQUE(user_id, date)
+            )""")
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS tasks (
+                id SERIAL PRIMARY KEY,
+                type TEXT NOT NULL,
+                assigned_to INTEGER REFERENCES users(id),
+                date TEXT NOT NULL,
+                scheduled_time TEXT NOT NULL,
+                status TEXT DEFAULT 'pending',
+                photo_file_id TEXT,
+                submitted_at TEXT,
+                in_hour_at TEXT,
+                no_reason TEXT,
+                rating INTEGER,
+                rated_at TEXT,
+                florist_msg_id BIGINT,
+                director_msg_id BIGINT,
+                title TEXT,
+                created_by INTEGER,
+                difficulty TEXT DEFAULT 'normal',
+                sent_at TEXT,
+                mandatory INTEGER DEFAULT 0,
+                snoozed_until TEXT,
+                reason_3h_sent INTEGER DEFAULT 0,
+                task_reason TEXT,
+                reason_rating TEXT,
+                require_photo INTEGER DEFAULT 0,
+                ack_at TEXT,
+                ack_alert_sent INTEGER DEFAULT 0
+            )""")
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS bouquets (
+                id SERIAL PRIMARY KEY,
+                florist_id INTEGER NOT NULL REFERENCES users(id),
+                photo_file_id TEXT,
+                cost INTEGER NOT NULL DEFAULT 0,
+                price INTEGER NOT NULL,
+                status TEXT DEFAULT 'in_vitrina',
+                director_rating INTEGER,
+                created_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS')),
+                checked_at TEXT,
+                sold_at TEXT,
+                sale_channel TEXT,
+                sold_price INTEGER,
+                disassembled_at TEXT,
+                sent_4day INTEGER DEFAULT 0,
+                sent_6day INTEGER DEFAULT 0
+            )""")
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS compositions (
+                id SERIAL PRIMARY KEY,
+                florist_id INTEGER NOT NULL REFERENCES users(id),
+                photo_file_id TEXT,
+                cost INTEGER NOT NULL DEFAULT 0,
+                price INTEGER NOT NULL,
+                status TEXT DEFAULT 'in_vitrina',
+                director_rating INTEGER,
+                created_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS')),
+                sold_at TEXT,
+                sale_channel TEXT,
+                sold_price INTEGER,
+                disassembled_at TEXT,
+                sent_4day INTEGER DEFAULT 0
+            )""")
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )""")
+
+        # Миграции — добавляем колонки, если старая БД их ещё не имеет
+        migrations = [
+            "ALTER TABLE shifts ADD COLUMN IF NOT EXISTS open_receipt_photo TEXT",
+            "ALTER TABLE shifts ADD COLUMN IF NOT EXISTS receipt_time TEXT",
+            "ALTER TABLE shifts ADD COLUMN IF NOT EXISTS late_type TEXT",
+            "ALTER TABLE shifts ADD COLUMN IF NOT EXISTS close_receipt_photo TEXT",
+            "ALTER TABLE shifts ADD COLUMN IF NOT EXISTS fridge_photo1 TEXT",
+            "ALTER TABLE shifts ADD COLUMN IF NOT EXISTS fridge_photo2 TEXT",
+            "ALTER TABLE shifts ADD COLUMN IF NOT EXISTS closed_at TEXT",
+            "ALTER TABLE shifts ADD COLUMN IF NOT EXISTS worked_minutes INTEGER",
+            "ALTER TABLE shifts ADD COLUMN IF NOT EXISTS overtime_minutes INTEGER DEFAULT 0",
+            "ALTER TABLE bouquets ADD COLUMN IF NOT EXISTS cost INTEGER DEFAULT 0",
+            "ALTER TABLE bouquets ADD COLUMN IF NOT EXISTS sold_price INTEGER",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS schedule_start_date TEXT",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS title TEXT",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS created_by INTEGER",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS difficulty TEXT DEFAULT 'normal'",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS sent_at TEXT",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS mandatory INTEGER DEFAULT 0",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS snoozed_until TEXT",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reason_3h_sent INTEGER DEFAULT 0",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS task_reason TEXT",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reason_rating TEXT",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS require_photo INTEGER DEFAULT 0",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS ack_at TEXT",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS ack_alert_sent INTEGER DEFAULT 0",
+        ]
+        for sql in migrations:
+            await conn.execute(sql)
+
+        defaults = {
+            "vitrina_bouquets_time":     "14:00",
+            "min_vitrina_bouquets":      "6",
+            "vitrina_compositions_time": "18:00",
+            "flowwow_time":              "15:00",
+            "shift_start_time":          "10:00",
+            "timeout_minutes":           "30",
+            "bouquet_check_days":        "4",
+            "bouquet_max_days":          "6",
+            "composition_check_days":    "4",
+            "standard_shift_hours":      "12",
+            "flowwow_start_date":        datetime.now().strftime("%Y-%m-%d"),
+            "kpi_vitrina_max_skips":     "4",
+            "kpi_vitrina_max_norm":      "7",
+            "kpi_flowwow_max_skips":     "1",
+            "kpi_flowwow_max_norm":      "4",
+            "kpi_bouquet_max_bad":       "2",
+            "overhead_pct":              "25",
+            "kpi_late_light_max":        "4",
+            "kpi_late_medium_max":       "3",
+            "kpi_late_heavy_max":        "2",
+        }
+        await conn.executemany(
+            "INSERT INTO settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
+            list(defaults.items()),
+        )
+
+
+# ── Настройки ──────────────────────────────────────────────
+
+async def get_setting(key: str, default=None):
+    async with pool().acquire() as conn:
+        row = await conn.fetchrow("SELECT value FROM settings WHERE key = $1", key)
+    return row["value"] if row else default
+
+
+async def set_setting(key: str, value):
+    async with pool().acquire() as conn:
+        await conn.execute(
+            "INSERT INTO settings (key, value) VALUES ($1, $2) "
+            "ON CONFLICT (key) DO UPDATE SET value = $2",
+            key, str(value))
+
+
+async def get_all_settings() -> dict:
+    async with pool().acquire() as conn:
+        rows = await conn.fetch("SELECT key, value FROM settings")
+    return {r["key"]: r["value"] for r in rows}
+
+
+# ── Пользователи ───────────────────────────────────────────
+
+async def get_user(telegram_id: int) -> dict | None:
+    async with pool().acquire() as conn:
+        return row_to_dict(await conn.fetchrow(
+            "SELECT * FROM users WHERE telegram_id = $1", telegram_id))
+
+
+async def get_user_by_id(user_id: int) -> dict | None:
+    async with pool().acquire() as conn:
+        return row_to_dict(await conn.fetchrow("SELECT * FROM users WHERE id = $1", user_id))
+
+
+async def create_user(telegram_id: int, name: str, role: str = "florist"):
+    async with pool().acquire() as conn:
+        await conn.execute(
+            "INSERT INTO users (telegram_id, name, role) VALUES ($1, $2, $3) "
+            "ON CONFLICT (telegram_id) DO NOTHING", telegram_id, name, role)
+
+
+async def update_user(user_id: int, **kwargs):
+    if not kwargs:
+        return
+    sets = ", ".join(f"{k} = ${i + 1}" for i, k in enumerate(kwargs))
+    async with pool().acquire() as conn:
+        await conn.execute(f"UPDATE users SET {sets} WHERE id = ${len(kwargs) + 1}",
+                           *kwargs.values(), user_id)
+
+
+async def get_director() -> dict | None:
+    async with pool().acquire() as conn:
+        return row_to_dict(await conn.fetchrow(
+            "SELECT * FROM users WHERE role = 'director' LIMIT 1"))
+
+
+async def get_florists(active_only: bool = True) -> list:
+    q = "SELECT * FROM users WHERE role = 'florist'"
+    if active_only:
+        q += " AND active = 1"
+    q += " ORDER BY id"
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(q)]
+
+
+# ── Смены ──────────────────────────────────────────────────
+
+async def start_shift(user_id: int, date: str) -> bool:
+    async with pool().acquire() as conn:
+        r = await conn.execute(
+            "INSERT INTO shifts (user_id, date) VALUES ($1, $2) "
+            "ON CONFLICT (user_id, date) DO NOTHING", user_id, date)
+    return r == "INSERT 0 1"
+
+
+async def update_shift(user_id: int, date: str, **kwargs):
+    sets = ", ".join(f"{k} = ${i + 1}" for i, k in enumerate(kwargs))
+    async with pool().acquire() as conn:
+        await conn.execute(
+            f"UPDATE shifts SET {sets} WHERE user_id = ${len(kwargs) + 1} AND date = ${len(kwargs) + 2}",
+            *kwargs.values(), user_id, date)
+
+
+async def get_shift(user_id: int, date: str) -> dict | None:
+    async with pool().acquire() as conn:
+        return row_to_dict(await conn.fetchrow(
+            "SELECT * FROM shifts WHERE user_id = $1 AND date = $2", user_id, date))
+
+
+async def has_shift(user_id: int, date: str) -> bool:
+    return await get_shift(user_id, date) is not None
+
+
+async def has_receipt(user_id: int, date: str) -> bool:
+    shift = await get_shift(user_id, date)
+    return bool(shift and shift.get("open_receipt_photo"))
+
+
+async def has_shift_closed(user_id: int, date: str) -> bool:
+    shift = await get_shift(user_id, date)
+    return bool(shift and shift.get("closed_at"))
+
+
+async def get_working_florists(date: str) -> list:
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(
+            "SELECT u.* FROM users u JOIN shifts s ON u.id = s.user_id "
+            "WHERE s.date = $1 AND u.role = 'florist' AND u.active = 1", date)]
+
+
+async def get_month_shifts(user_id: int, year_month: str) -> list:
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(
+            "SELECT * FROM shifts WHERE user_id = $1 AND date LIKE $2",
+            user_id, f"{year_month}%")]
+
+
+async def get_month_lates(user_id: int, year_month: str) -> dict:
+    async with pool().acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT late_type, COUNT(*) AS cnt FROM shifts "
+            "WHERE user_id = $1 AND date LIKE $2 AND late_type IS NOT NULL "
+            "GROUP BY late_type", user_id, f"{year_month}%")
+    result = {"light": 0, "medium": 0, "heavy": 0, "no_show": 0}
+    for r in rows:
+        if r["late_type"] in result:
+            result[r["late_type"]] = r["cnt"]
+    return result
+
+
+def is_scheduled_today(florist: dict, date_str: str) -> bool:
+    """Рабочий ли день у флориста по графику 2/2."""
+    start = florist.get("schedule_start_date")
+    if not start:
+        return True
+    from datetime import date as _date
+    d0 = _date.fromisoformat(start)
+    d1 = _date.fromisoformat(date_str)
+    diff = (d1 - d0).days
+    return diff >= 0 and diff % 2 == 0
+
+
+async def get_scheduled_florists(date_str: str) -> list:
+    florists = await get_florists()
+    return [f for f in florists if is_scheduled_today(f, date_str)]
+
+
+# ── Задачи ─────────────────────────────────────────────────
+
+async def create_task(task_type, assigned_to, date, scheduled_time) -> int:
+    async with pool().acquire() as conn:
+        row = await conn.fetchrow(
+            "INSERT INTO tasks (type, assigned_to, date, scheduled_time) "
+            "VALUES ($1, $2, $3, $4) RETURNING id",
+            task_type, assigned_to, date, scheduled_time)
+    return row["id"]
+
+
+async def create_custom_task(assigned_to, created_by, date, scheduled_time, title,
+                             difficulty="normal", mandatory=False, require_photo=False) -> int:
+    async with pool().acquire() as conn:
+        row = await conn.fetchrow(
+            "INSERT INTO tasks (type, assigned_to, date, scheduled_time, title, created_by, "
+            "difficulty, mandatory, require_photo, status) "
+            "VALUES ('custom', $1, $2, $3, $4, $5, $6, $7, $8, 'pending') RETURNING id",
+            assigned_to, date, scheduled_time, title, created_by, difficulty,
+            1 if mandatory else 0, 1 if require_photo else 0)
+    return row["id"]
+
+
+async def get_task(task_id: int) -> dict | None:
+    async with pool().acquire() as conn:
+        return row_to_dict(await conn.fetchrow("SELECT * FROM tasks WHERE id = $1", task_id))
+
+
+async def update_task(task_id: int, **kwargs):
+    sets = ", ".join(f"{k} = ${i + 1}" for i, k in enumerate(kwargs))
+    async with pool().acquire() as conn:
+        await conn.execute(f"UPDATE tasks SET {sets} WHERE id = ${len(kwargs) + 1}",
+                           *kwargs.values(), task_id)
+
+
+async def get_pending_task(user_id: int, task_type: str, date: str) -> dict | None:
+    async with pool().acquire() as conn:
+        return row_to_dict(await conn.fetchrow(
+            "SELECT * FROM tasks WHERE assigned_to = $1 AND type = $2 AND date = $3 "
+            "AND status = 'pending'", user_id, task_type, date))
+
+
+async def get_incomplete_task(user_id: int, task_type: str, date: str) -> dict | None:
+    async with pool().acquire() as conn:
+        return row_to_dict(await conn.fetchrow(
+            f"SELECT * FROM tasks WHERE assigned_to = $1 AND type = $2 AND date = $3 "
+            f"AND status IN {_STATUSES_OPEN}", user_id, task_type, date))
+
+
+async def get_month_tasks(year_month: str, florist_id: int | None = None) -> list:
+    q = ("SELECT t.*, u.name AS florist_name FROM tasks t "
+         "JOIN users u ON t.assigned_to = u.id "
+         "WHERE t.date LIKE $1 AND u.role = 'florist'")
+    params: list = [f"{year_month}%"]
+    if florist_id:
+        q += " AND t.assigned_to = $2"
+        params.append(florist_id)
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(q, *params)]
+
+
+async def get_day_tasks(date: str, florist_id: int | None = None) -> list:
+    q = ("SELECT t.*, u.name AS florist_name FROM tasks t "
+         "JOIN users u ON t.assigned_to = u.id WHERE t.date = $1")
+    params: list = [date]
+    if florist_id:
+        q += " AND t.assigned_to = $2"
+        params.append(florist_id)
+    q += " ORDER BY t.scheduled_time"
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(q, *params)]
+
+
+async def get_day_custom_tasks(date: str, florist_id: int | None = None) -> list:
+    q = "SELECT * FROM tasks WHERE type = 'custom' AND date = $1"
+    params: list = [date]
+    if florist_id:
+        q += " AND assigned_to = $2"
+        params.append(florist_id)
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(q, *params)]
+
+
+async def get_month_custom_tasks(year_month: str, florist_id: int | None = None) -> list:
+    q = "SELECT * FROM tasks WHERE type = 'custom' AND date LIKE $1"
+    params: list = [f"{year_month}%"]
+    if florist_id:
+        q += " AND assigned_to = $2"
+        params.append(florist_id)
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(q, *params)]
+
+
+async def get_open_tasks(florist_id: int | None = None) -> list:
+    q = ("SELECT t.*, u.name AS florist_name FROM tasks t "
+         "JOIN users u ON t.assigned_to = u.id "
+         f"WHERE t.type = 'custom' AND t.status IN ('pending', 'in_hour')")
+    params: list = []
+    if florist_id:
+        q += " AND t.assigned_to = $1"
+        params.append(florist_id)
+    q += " ORDER BY t.date, t.scheduled_time"
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(q, *params)]
+
+
+async def get_due_custom_tasks(date_str: str, time_str: str) -> list:
+    """Разовые задачи, время которых наступило и которые ещё не отправлены."""
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(
+            "SELECT * FROM tasks WHERE type = 'custom' AND date = $1 AND sent_at IS NULL "
+            "AND scheduled_time <= $2 AND status = 'pending' "
+            "AND (snoozed_until IS NULL OR snoozed_until <= $2)", date_str, time_str)]
+
+
+async def get_pending_sent_custom_tasks(date_str: str) -> list:
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(
+            "SELECT * FROM tasks WHERE type = 'custom' AND date = $1 "
+            "AND status = 'pending' AND sent_at IS NOT NULL", date_str)]
+
+
+async def get_missed_mandatory_tasks(date_str: str) -> list:
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(
+            "SELECT * FROM tasks WHERE type = 'custom' AND mandatory = 1 AND date = $1 "
+            "AND status IN ('pending', 'in_hour')", date_str)]
+
+
+async def get_unrated_tasks(hours: int = 24) -> list:
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(
+            "SELECT t.*, u.telegram_id AS florist_tg, u.name AS florist_name "
+            "FROM tasks t JOIN users u ON t.assigned_to = u.id "
+            "WHERE t.status = 'submitted' AND t.submitted_at IS NOT NULL "
+            "AND t.submitted_at::timestamp < now() - ($1 || ' hours')::interval", str(hours))]
+
+
+async def get_timed_out_tasks(date_str: str, timeout_minutes: int) -> list:
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(
+            "SELECT t.*, u.name AS florist_name FROM tasks t "
+            "JOIN users u ON t.assigned_to = u.id "
+            "WHERE t.status = 'pending' AND t.date = $1 "
+            "AND (t.date || ' ' || t.scheduled_time)::timestamp "
+            "<= now() - ($2 || ' minutes')::interval", date_str, str(timeout_minutes))]
+
+
+# ── Букеты ─────────────────────────────────────────────────
+
+async def create_bouquet(florist_id: int, photo_file_id: str, cost: int, price: int) -> int:
+    async with pool().acquire() as conn:
+        row = await conn.fetchrow(
+            "INSERT INTO bouquets (florist_id, photo_file_id, cost, price) "
+            "VALUES ($1, $2, $3, $4) RETURNING id", florist_id, photo_file_id, cost, price)
+    return row["id"]
+
+
+async def get_bouquet(bouquet_id: int) -> dict | None:
+    async with pool().acquire() as conn:
+        return row_to_dict(await conn.fetchrow(
+            "SELECT b.*, u.name AS florist_name FROM bouquets b "
+            "JOIN users u ON b.florist_id = u.id WHERE b.id = $1", bouquet_id))
+
+
+async def update_bouquet(bouquet_id: int, **kwargs):
+    sets = ", ".join(f"{k} = ${i + 1}" for i, k in enumerate(kwargs))
+    async with pool().acquire() as conn:
+        await conn.execute(f"UPDATE bouquets SET {sets} WHERE id = ${len(kwargs) + 1}",
+                           *kwargs.values(), bouquet_id)
+
+
+async def count_active_bouquets() -> int:
+    async with pool().acquire() as conn:
+        return await conn.fetchval("SELECT COUNT(*) FROM bouquets WHERE status = 'in_vitrina'")
+
+
+async def get_active_bouquets(florist_id: int | None = None) -> list:
+    q = ("SELECT b.*, u.name AS florist_name FROM bouquets b "
+         "JOIN users u ON b.florist_id = u.id WHERE b.status = 'in_vitrina'")
+    params: list = []
+    if florist_id:
+        q += " AND b.florist_id = $1"
+        params.append(florist_id)
+    q += " ORDER BY b.created_at"
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(q, *params)]
+
+
+async def get_bouquets_for_check(days: int, field: str) -> list:
+    assert field in ("sent_4day", "sent_6day")
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(
+            f"SELECT b.*, u.name AS florist_name, u.telegram_id AS florist_tg "
+            f"FROM bouquets b JOIN users u ON b.florist_id = u.id "
+            f"WHERE b.status = 'in_vitrina' "
+            f"AND b.created_at::date = CURRENT_DATE - $1 AND b.{field} = 0", days)]
+
+
+async def get_month_bouquets(year_month: str, florist_id: int | None = None) -> list:
+    q = ("SELECT b.*, u.name AS florist_name FROM bouquets b "
+         "JOIN users u ON b.florist_id = u.id WHERE b.created_at LIKE $1")
+    params: list = [f"{year_month}%"]
+    if florist_id:
+        q += " AND b.florist_id = $2"
+        params.append(florist_id)
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(q, *params)]
+
+
+async def get_day_stats(florist_id: int, date: str) -> dict:
+    """Движение витрины за день: создано/продано/разобрано."""
+    async with pool().acquire() as conn:
+        new_b = await conn.fetchval(
+            "SELECT COUNT(*) FROM bouquets WHERE florist_id = $1 AND created_at LIKE $2",
+            florist_id, f"{date}%")
+        new_c = await conn.fetchval(
+            "SELECT COUNT(*) FROM compositions WHERE florist_id = $1 AND created_at LIKE $2",
+            florist_id, f"{date}%")
+        sold_studio = await conn.fetchval(
+            "SELECT COUNT(*) FROM bouquets WHERE florist_id = $1 AND sold_at LIKE $2 "
+            "AND sale_channel = 'studio'", florist_id, f"{date}%")
+        sold_fw = await conn.fetchval(
+            "SELECT COUNT(*) FROM bouquets WHERE florist_id = $1 AND sold_at LIKE $2 "
+            "AND sale_channel = 'flowwow'", florist_id, f"{date}%")
+        disasm_b = await conn.fetchval(
+            "SELECT COUNT(*) FROM bouquets WHERE florist_id = $1 AND disassembled_at LIKE $2",
+            florist_id, f"{date}%")
+        disasm_c = await conn.fetchval(
+            "SELECT COUNT(*) FROM compositions WHERE florist_id = $1 AND disassembled_at LIKE $2",
+            florist_id, f"{date}%")
+    return dict(new_b=new_b, new_c=new_c, sold_studio=sold_studio, sold_fw=sold_fw,
+                disasm_b=disasm_b, disasm_c=disasm_c)
+
+
+# ── Композиции ─────────────────────────────────────────────
+
+async def create_composition(florist_id: int, photo_file_id: str, cost: int, price: int) -> int:
+    async with pool().acquire() as conn:
+        row = await conn.fetchrow(
+            "INSERT INTO compositions (florist_id, photo_file_id, cost, price) "
+            "VALUES ($1, $2, $3, $4) RETURNING id", florist_id, photo_file_id, cost, price)
+    return row["id"]
+
+
+async def get_composition(composition_id: int) -> dict | None:
+    async with pool().acquire() as conn:
+        return row_to_dict(await conn.fetchrow(
+            "SELECT c.*, u.name AS florist_name FROM compositions c "
+            "JOIN users u ON c.florist_id = u.id WHERE c.id = $1", composition_id))
+
+
+async def update_composition(composition_id: int, **kwargs):
+    sets = ", ".join(f"{k} = ${i + 1}" for i, k in enumerate(kwargs))
+    async with pool().acquire() as conn:
+        await conn.execute(f"UPDATE compositions SET {sets} WHERE id = ${len(kwargs) + 1}",
+                           *kwargs.values(), composition_id)
+
+
+async def count_active_compositions() -> int:
+    async with pool().acquire() as conn:
+        return await conn.fetchval("SELECT COUNT(*) FROM compositions WHERE status = 'in_vitrina'")
+
+
+async def get_active_compositions(florist_id: int | None = None) -> list:
+    q = ("SELECT c.*, u.name AS florist_name FROM compositions c "
+         "JOIN users u ON c.florist_id = u.id WHERE c.status = 'in_vitrina'")
+    params: list = []
+    if florist_id:
+        q += " AND c.florist_id = $1"
+        params.append(florist_id)
+    q += " ORDER BY c.created_at"
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(q, *params)]
+
+
+async def get_compositions_for_check(days: int, field: str = "sent_4day") -> list:
+    assert field == "sent_4day"
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(
+            "SELECT c.*, u.name AS florist_name, u.telegram_id AS florist_tg "
+            "FROM compositions c JOIN users u ON c.florist_id = u.id "
+            "WHERE c.status = 'in_vitrina' "
+            "AND c.created_at::date = CURRENT_DATE - $1 AND c.sent_4day = 0", days)]
+
+
+async def get_month_compositions(year_month: str, florist_id: int | None = None) -> list:
+    q = ("SELECT c.*, u.name AS florist_name FROM compositions c "
+         "JOIN users u ON c.florist_id = u.id WHERE c.created_at LIKE $1")
+    params: list = [f"{year_month}%"]
+    if florist_id:
+        q += " AND c.florist_id = $2"
+        params.append(florist_id)
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(q, *params)]
+
+
+# ── Сводные данные для отчётов ─────────────────────────────
+
+async def get_month_sales(year_month: str, florist_id: int | None = None) -> dict:
+    """Продажи и прибыль за месяц по всем флористам или одному."""
+    result = {"revenue": 0, "profit": 0, "by_florist": []}
+    florists = [await get_user_by_id(florist_id)] if florist_id else await get_florists()
+    pct = int(await get_setting("overhead_pct", "25") or 25)
+    for f in florists:
+        if not f:
+            continue
+        bouquets = await get_month_bouquets(year_month, f["id"])
+        compositions = await get_month_compositions(year_month, f["id"])
+        rev = profit = 0
+        for item in bouquets + compositions:
+            if item["status"] in _STATUSES_SOLD:
+                sp = item.get("sold_price") or item.get("price") or 0
+                sc = item.get("cost") or 0
+                rev += sp
+                profit += sp - sc - int(sc * pct / 100)
+        result["revenue"] += rev
+        result["profit"] += profit
+        result["by_florist"].append(dict(name=f["name"], revenue=rev, profit=profit))
+    return result

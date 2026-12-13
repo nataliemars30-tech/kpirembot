@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, "Segoe UI", Roboto, sans-serif; background: #0e1621; color: #f5f5f5; width: 390px; padding: 12px; }
+  .tabbar { display: flex; gap: 4px; margin-bottom: 12px; }
+  .tabbar span { flex: 1; text-align: center; font-size: 13px; padding: 8px 0; border-radius: 10px; background: #182533; color: #7d8b99; }
+  .tabbar span.on { background: #6c3fb5; color: #fff; }
+  .nav { display: flex; justify-content: space-between; align-items: center; margin: 4px 2px 10px; }
+  .nav h1 { font-size: 20px; }
+  .nav .ar { color: #6fb3e8; font-size: 17px; }
+  .disc { font-size: 26px; font-weight: 800; margin: 0 2px 2px; }
+  .disc small { font-size: 13px; color: #7d8b99; font-weight: 400; }
+  .disc.bad { color: #ffc107; }
+  .disc.ok { color: #81d48a; }
+  .filter { display: flex; gap: 6px; margin: 8px 2px 14px; }
+  .filter span { font-size: 12px; padding: 5px 12px; border-radius: 16px; background: #182533; color: #7d8b99; }
+  .filter span.on { background: #6c3fb5; color: #fff; }
+  .std { background: #182533; border-radius: 14px; padding: 12px; margin-bottom: 8px; }
+  .std .top { display: flex; justify-content: space-between; font-size: 13.5px; font-weight: 600; }
+  .std .top .pct { font-weight: 800; }
+  .std .sub { color: #7d8b99; font-size: 11.5px; margin: 3px 0 8px; }
+  .std .bar { height: 5px; background: #243442; border-radius: 5px; overflow: hidden; }
+  .std .bar i { display: block; height: 100%; border-radius: 5px; }
+  .std .foot { display: flex; justify-content: space-between; margin-top: 8px; font-size: 11px; }
+  .next { color: #6fb3e8; }
+  .miss { color: #ff8a8a; font-weight: 600; }
+  .ok { color: #81d48a; }
+  .sec { color: #7d8b99; font-size: 11.5px; text-transform: uppercase; letter-spacing: .5px; margin: 16px 2px 8px; }
+  .pdca { background: #1a2433; border-left: 3px solid #6c3fb5; border-radius: 10px; padding: 10px 12px; font-size: 12.5px; line-height: 1.55; color: #c5d0da; margin-bottom: 8px; }
+  .pdca b { color: #f5f5f5; }
+  .idea { background: #182533; border-radius: 10px; padding: 10px 12px; font-size: 12.5px; margin-bottom: 8px; display: flex; gap: 8px; align-items: flex-start; }
+  .idea .txt { flex: 1; line-height: 1.45; }
+  .idea .by { color: #7d8b99; font-size: 11px; margin-top: 2px; }
+  .idea .pts { color: #b48ae0; font-weight: 700; white-space: nowrap; font-size: 12px; }
+</style>
+</head>
+<body>
+  <div class="tabbar"><span>📋 День</span><span class="on">🗓 Месяц</span><span>🌸 Витрина</span><span>📊 KPI</span></div>
+  <div class="nav"><span class="ar">‹ Ноябрь</span><h1>Стандарты · Декабрь</h1><span class="ar" style="opacity:.3">Январь ›</span></div>
+
+  <div class="disc bad">84% <small>дисциплина месяца · цель ≥ 90% · 2 пропуска</small></div>
+  <div class="filter"><span class="on">Все</span><span>👤 Катя</span><span>👤 Настя</span></div>
+
+  <div class="std">
+    <div class="top"><span>🔄 Топ-18 проверка</span><span class="pct" style="color:#81d48a">92%</span></div>
+    <div class="sub">каждая смена · 11 из 12 выполнено</div>
+    <div class="bar"><i style="width:92%;background:#4a7fb5"></i></div>
+    <div class="foot"><span class="next">следующая: сегодня, 20:00</span><span class="ok">в норме ✓</span></div>
+  </div>
+
+  <div class="std">
+    <div class="top"><span>💧 Замена воды</span><span class="pct" style="color:#81d48a">100%</span></div>
+    <div class="sub">каждые 3–5 дней · 6 из 6 · следующие: 15, 19, 23, 27</div>
+    <div class="bar"><i style="width:100%;background:#3fa7c9"></i></div>
+    <div class="foot"><span class="next">сегодня выполнено в 11:20</span><span class="ok">✓</span></div>
+  </div>
+
+  <div class="std">
+    <div class="top"><span>📦 Инвентаризация</span><span class="pct" style="color:#81d48a">100%</span></div>
+    <div class="sub">1 и 15 числа · 1 из 1</div>
+    <div class="bar"><i style="width:100%;background:#ffc107"></i></div>
+    <div class="foot"><span class="next">следующая: 15 дек, Кате</span><span class="ok">✓</span></div>
+  </div>
+
+  <div class="std">
+    <div class="top"><span>🧹 Холодильники</span><span class="pct" style="color:#ffc107">50%</span></div>
+    <div class="sub">раз в 2 недели · 1 из 2</div>
+    <div class="bar"><i style="width:50%;background:#4caf50"></i></div>
+    <div class="foot"><span class="next">следующая: 19 дек</span><span class="miss">⚠️ вторая просрочена на 2 дн.</span></div>
+  </div>
+
+  <div class="std">
+    <div class="top"><span>🎨 Посты в IG</span><span class="pct" style="color:#ffc107">44%</span></div>
+    <div class="sub">пн и чт · 4 из 9 · отстаем от графика</div>
+    <div class="bar"><i style="width:44%;background:#b48ae0"></i></div>
+    <div class="foot"><span class="next">следующий: сегодня до 15:00</span><span class="miss">−2 поста к норме</span></div>
+  </div>
+
+  <div class="sec">Кайдзен-разбор недели (PDCA)</div>
+  <div class="pdca">
+    <b>Неделя 49 · Plan→Do→Check→Act</b><br>
+    Выполнено 87% стандартов. Пропуски: вода (9.12) и холодильники (5.12).<br>
+    <b>Act:</b> напоминание по воде перенесено с 12:00 на 10:30, ответственной в выходные — Настя.
+  </div>
+
+  <div class="sec">Идеи от флористов</div>
+  <div class="idea">
+    <div class="txt">Переставить стеллаж с упаковкой ближе к столу — экономит минут 10 на сборку<div class="by">Настя · 8 дек · ждёт решения</div></div>
+    <div class="pts">+2 б.</div>
+  </div>
+  <div class="idea">
+    <div class="txt">Ведро для обрезков у каждого рабочего места<div class="by">Катя · 5 дек · ✓ принято, внедрено</div></div>
+    <div class="pts" style="color:#81d48a">+2 б. начислено</div>
+  </div>
+</body>
+</html>

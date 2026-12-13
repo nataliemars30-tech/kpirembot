@@ -136,8 +136,12 @@ async def calc_kpi(florist_id: int, year_month: str) -> dict:
                                       failed=missed_mandatory > 0)
 
     kpi_passed = not any(v["failed"] for v in results.values())
+    stats = await db.get_points_stats(year_month, florist_id)
+    discipline = await db.get_standards_stats(year_month, florist_id)
+    norm = int(await db.get_setting("monthly_points_norm", "40") or 40)
     return dict(criteria=results, kpi_passed=kpi_passed,
-                num_shifts=len(shifts), year_month=year_month, late_fine=fine)
+                num_shifts=len(shifts), year_month=year_month, late_fine=fine,
+                points=stats, discipline=discipline, points_norm=norm)
 
 
 def _quality_emoji(q: str) -> str:
@@ -210,6 +214,20 @@ def format_kpi(florist_name: str, kpi_data: dict, custom_stats: str = "") -> str
     if kpi_data.get("late_fine"):
         overall += f"\n❗ Штраф за опоздания: —{kpi_data['late_fine']:,} ₽".replace(",", " ")
     lines.append(f"{'—' * 16}\n{overall}")
+
+    # Баллы и дисциплина (стандарты 5S + рейтинг)
+    if kpi_data.get("points") is not None:
+        p = kpi_data["points"]
+        d = kpi_data.get("discipline") or {}
+        lines += [
+            "",
+            "🏆 Баллы и дисциплина",
+            f"  Стандарты: {d.get('done', 0)}/{d.get('total', 0)} · дисциплина {d.get('pct', 0)}%",
+            f"  Разовые и проекты: {p['custom']} б.",
+            f"  Внеплановые: +{p['adhoc']} б. · Кайдзен: +{p['kaizen']} б.",
+            f"  Штрафы: —{p['penalty']} б.",
+            f"  Рейтинг: {p['total']} б. (норма {kpi_data.get('points_norm', 40)})",
+        ]
     if custom_stats:
         lines += ["", custom_stats]
     return "\n".join(lines)

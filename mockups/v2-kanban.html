@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: #0e1621; color: #f5f5f5; width: 390px; padding: 12px;
+  }
+  .tabbar { display: flex; gap: 4px; margin-bottom: 12px; }
+  .tabbar span { flex: 1; text-align: center; font-size: 13px; padding: 8px 4px; border-radius: 10px; background: #182533; color: #7d8b99; white-space: nowrap; }
+  .tabbar span.on { background: #6c3fb5; color: #fff; }
+  h1 { font-size: 20px; margin: 4px 2px 2px; }
+  .sub { color: #7d8b99; font-size: 12px; margin: 0 2px 10px; }
+  .filter { display: flex; gap: 6px; margin: 0 2px 12px; }
+  .filter span { font-size: 12px; padding: 5px 12px; border-radius: 16px; background: #182533; color: #7d8b99; }
+  .filter span.on { background: #6c3fb5; color: #fff; }
+  .board { display: flex; gap: 8px; }
+  .col { flex: 1; min-width: 0; }
+  .col-h { font-size: 11.5px; color: #7d8b99; text-transform: uppercase; letter-spacing: .4px; margin: 0 2px 8px; display: flex; justify-content: space-between; }
+  .col-h b { color: #f5f5f5; }
+  .wip { color: #ffc107; font-weight: 700; text-transform: none; }
+  .tcard {
+    background: #182533; border-radius: 12px; padding: 9px; margin-bottom: 8px;
+    border-top: 3px solid #4a5a6a; font-size: 12px;
+  }
+  .tcard .strip { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
+  .tcard .kind { font-size: 9.5px; color: #7d8b99; }
+  .tcard .pts { font-size: 10px; color: #b48ae0; font-weight: 700; }
+  .tcard .t { font-weight: 600; font-size: 12.5px; line-height: 1.3; margin-bottom: 4px; }
+  .tcard .m { color: #7d8b99; font-size: 10.5px; line-height: 1.5; }
+  .tcard .m .dl { color: #ff8a8a; font-weight: 600; }
+  .tcard .m .dls { color: #ffd45c; }
+  .tcard.done { opacity: .5; }
+  .tcard.done .t { text-decoration: line-through; }
+  .c-clean { border-top-color: #4caf50; }
+  .c-water { border-top-color: #3fa7c9; }
+  .c-art { border-top-color: #8a5fd0; }
+  .c-grey { border-top-color: #7d8b99; }
+  .c-urgent { border-top-color: #ff5c5c; box-shadow: 0 0 8px #ff5c5c33; }
+  .ghost {
+    border: 1.5px dashed #3a4a5a; border-radius: 12px; padding: 12px 8px;
+    color: #7d8b99; font-size: 11px; text-align: center; line-height: 1.5;
+  }
+  .add { color: #6fb3e8; font-size: 12px; margin-top: 6px; display: block; text-align: center; }
+  .mini { font-size: 10px; color: #e8b48a; margin-top: 3px; display: block; }
+</style>
+</head>
+<body>
+  <div class="tabbar"><span class="on">📋 Задачи</span><span>🗓 Месяц</span><span>🌸 Витрина</span><span>📊 KPI</span></div>
+  <h1>Доска дня</h1>
+  <div class="sub">Пятница 11.12 · свайп вправо = взять в работу · свайп влево = выполнено</div>
+  <div class="filter"><span class="on">Все</span><span>👤 Катя</span><span>👤 Настя</span><span>👥 кто в смене</span></div>
+
+  <div class="board">
+    <div class="col">
+      <div class="col-h"><b>Очередь</b><span>3</span></div>
+      <div class="tcard c-urgent">
+        <div class="strip"><span class="kind">📋 разовая · от директора</span><span class="pts">3 б.</span></div>
+        <div class="t">Пересадить фаленопсисы</div>
+        <div class="m"><span class="dl">⏰ до 12:00 · просрочено 20 мин</span></div>
+      </div>
+      <div class="tcard c-water">
+        <div class="strip"><span class="kind">🔄 стандарт · вода</span><span class="pts">2 б.</span></div>
+        <div class="t">Замена воды</div>
+        <div class="m"><span class="dls">каждые 3–5 дней</span></div>
+      </div>
+      <div class="tcard c-grey">
+        <div class="strip"><span class="kind">📋 разовая</span><span class="pts">1 б.</span></div>
+        <div class="t">Разобрать подвал</div>
+        <div class="m">без срока · бэклог</div>
+      </div>
+    </div>
+
+    <div class="col">
+      <div class="col-h"><b>В работе</b> <span class="wip">2/2</span></div>
+      <div class="tcard c-art">
+        <div class="strip"><span class="kind">🔄 стандарт · контент</span><span class="pts">2 б.</span></div>
+        <div class="t">Пост в IG: зимние букеты</div>
+        <div class="m"><span class="dls">⏰ до 15:00</span> · 📷 фото<span class="mini">👤 Катя</span></div>
+      </div>
+      <div class="tcard c-clean">
+        <div class="strip"><span class="kind">📋 разовая</span><span class="pts">2 б.</span></div>
+        <div class="t">Заказ Марине И. — букет 3500</div>
+        <div class="m"><span class="dls">отдать до 16:30</span><span class="mini">👤 Катя</span></div>
+      </div>
+      <div class="ghost">лимит 2/2 — закройте задачу, чтобы взять новую</div>
+    </div>
+
+    <div class="col">
+      <div class="col-h"><b>Готово</b><span>4</span></div>
+      <div class="tcard done">
+        <div class="strip"><span class="kind">🔄 стандарт</span><span class="pts">+1 б.</span></div>
+        <div class="t">☑ Топ-18 проверка</div>
+        <div class="m">✓ в 12:40</div>
+      </div>
+      <div class="tcard done">
+        <div class="strip"><span class="kind">🔄 стандарт</span><span class="pts">+1 б.</span></div>
+        <div class="t">☑ Открытие, чек</div>
+        <div class="m">✓ в 10:02</div>
+      </div>
+      <div class="tcard done">
+        <div class="strip"><span class="kind">⚡ внеплановая</span><span class="pts">+2 б.</span></div>
+        <div class="t">☑ Срочный букет, клиент</div>
+        <div class="m">✓ в 11:40</div>
+      </div>
+      <div class="tcard done">
+        <div class="strip"><span class="kind">🔄 стандарт</span><span class="pts">+1 б.</span></div>
+        <div class="t">☑ Принять поставку</div>
+        <div class="m">✓ в 11:15</div>
+      </div>
+    </div>
+  </div>
+  <span class="add">＋ новая задача · себе или «кто в смене»</span>
+</body>
+</html>

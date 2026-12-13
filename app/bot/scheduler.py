@@ -43,6 +43,16 @@ async def is_flowwow_day() -> bool:
     return diff % 2 == 0
 
 
+# ── Стандарты (шаблоны повторений) ─────────────────────────
+
+async def job_generate_standards(app):
+    """Генерирует задачи-стандарты из шаблонов на сегодня (и догоняет пропуски)."""
+    from app.standards import generate_for_date
+    n = await generate_for_date(today_msk())
+    if n:
+        log.info(f"[standards] создано {n} задач-стандартов на {today_msk()}")
+
+
 # ── Смена ──────────────────────────────────────────────────
 
 async def job_shift_prompt(app):
@@ -203,6 +213,8 @@ async def job_timeout_check(app):
         "flowwow": "Flowwow",
     }
     for t in rows:
+        if t["type"] == "standard":
+            continue  # стандарты не закрываем таймаутом — только дедлайн «день в день» в 00:05
         await db.update_task(t["id"], status="missed")
         if director:
             try:
@@ -504,6 +516,11 @@ def setup_scheduler(app) -> AsyncIOScheduler:
         scheduler.add_job(wrapn(job_shift_prompt), CronTrigger(hour=sh, minute=sm, timezone=tz),
                           misfire_grace_time=600)
         scheduler.add_job(wrapn(job_shift_reminder), "interval", minutes=5)
+
+        scheduler.add_job(wrapn(job_generate_standards), CronTrigger(hour=6, minute=10, timezone=tz),
+                          misfire_grace_time=3600)
+        scheduler.add_job(wrapn(job_generate_standards), CronTrigger(hour=14, minute=10, timezone=tz),
+                          misfire_grace_time=3600)
 
         scheduler.add_job(wrapn(job_vitrina_bouquets), CronTrigger(hour=vh, minute=vm, timezone=tz))
         scheduler.add_job(wrapn(job_vitrina_compositions), CronTrigger(hour=ch, minute=cm, timezone=tz))

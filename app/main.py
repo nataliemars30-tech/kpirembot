@@ -29,6 +29,7 @@ def build_bot_app() -> Application:
     app.add_handler(CommandHandler("otkryt", h.cmd_otkryt))
     app.add_handler(CommandHandler("zakryt", h.cmd_zakryt))
     app.add_handler(CommandHandler("zadacha", h.cmd_new_task))
+    app.add_handler(CommandHandler("ideya", h.cmd_ideya))
     app.add_handler(CommandHandler("zadachi", h.cmd_view_tasks))
     app.add_handler(CommandHandler("buket", h.cmd_buket))
     app.add_handler(CommandHandler("vitrina", h.cmd_vitrina))
@@ -57,6 +58,11 @@ def build_bot_app() -> Application:
 
     async def post_init(application: Application):
         from app.bot.handlers import set_user_commands
+        from app.standards import generate_for_date
+        from app.utils import today as _today
+        n = await generate_for_date(_today())
+        if n:
+            log.info(f"[standards] при старте создано {n} задач")
         for f in await db.get_florists():
             await set_user_commands(application.bot, f["telegram_id"], "florist")
         director = await db.get_director()

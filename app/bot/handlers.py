@@ -60,6 +60,7 @@ async def set_user_commands(bot, telegram_id: int, role: str):
         BotCommand("kompozicii", "Активные композиции"),
         BotCommand("moy_kpi", "Мой KPI"),
         BotCommand("pravila", "Правила"),
+        BotCommand("ideya", "Предложить улучшение (+баллы)"),
     ]
     director_commands = [
         BotCommand("zadacha", "Поставить задачу"),
@@ -71,6 +72,7 @@ async def set_user_commands(bot, telegram_id: int, role: str):
         BotCommand("vitrina", "Активные букеты"),
         BotCommand("kompozicii", "Активные композиции"),
         BotCommand("nastroyki", "Настройки"),
+        BotCommand("ideya", "Кайдзен-идеи флористов"),
     ]
     try:
         cmds = director_commands if role == "director" else florist_commands
@@ -450,6 +452,104 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await send_to_director(ctx.bot,
             f"🔄 {fl['name'] if fl else '?'} пересобрала композицию #{composition_id} — ждём новую цену")
 
+    # ── Новая модель постановки: цель → вид → параметры ──
+
+    elif data.startswith("ttarget:"):
+        if not await is_director(q.from_user.id):
+            return
+        target = data.split(":")[1]
+        ctx.user_data["new_task_target"] = "shift" if target == "shift" else int(target)
+        if target != "shift":
+            fl = await db.get_user_by_id(int(target))
+            if fl:
+                days = []
+                from datetime import date as _d, timedelta as _td
+                for i in range(0, 14):
+                    d = (_d.today() + _td(days=i)).isoformat()
+                    if db.is_scheduled_today(fl, d):
+                        days.append(d[8:] + "." + d[5:7])
+                hint = f"График {fl['name']}: " + (", ".join(days[:6]) if days else "смен не запланировано") \
+                    + ("" if await db.is_scheduled_today(fl, today()) else " ⚠️ сегодня выходной")
+                await q.message.edit_text(f"Кому: {fl['name']}\n{hint}\n\nКакой вид задачи?",
+                                          reply_markup=kb.task_kind_kb(is_director=True))
+                return
+        await q.message.edit_text("Кому: 👥 кто в смене (система назначит по графику 2/2)\n\nКакой вид задачи?",
+                                  reply_markup=kb.task_kind_kb(is_director=True))
+
+    elif data.startswith("tkind:"):
+        kind = data.split(":")[1]
+        ctx.user_data["new_task_kind"] = kind
+        if kind == "custom":
+            # флорист ставит себе — сразу известен исполнитель
+            if not await is_director(q.from_user.id):
+                u = await db.get_user(q.from_user.id)
+                if u:
+                    ctx.user_data["new_task_target"] = u["id"]
+            ctx.user_data["new_task_step"] = "text"
+            await q.message.edit_text("Опиши задачу (можно списком через перенос строки):", reply_markup=None)
+        elif kind == "standard":
+            ctx.user_data["new_std_step"] = "title"
+            await q.message.edit_text("🔄 Стандарт — постоянная задача по расписанию.\n\nНазови её (например: «Замена воды»):",
+                                      reply_markup=None)
+        elif kind == "adhoc":
+            ctx.user_data["new_adhoc"] = True
+            await q.message.edit_text("⚡ Опиши, что уже сделано (начислются баллы за внеплановую):", reply_markup=None)
+
+    elif data.startswith("tstdcat:"):
+        ctx.user_data["new_std_category"] = data.split(":")[1]
+        ctx.user_data["new_std_step"] = "recurrence"
+        await q.message.edit_text("Как повторяется стандарт?", reply_markup=kb.std_recurrence_kb())
+
+    elif data.startswith("trec:"):
+        rec = data.split(":")[1]
+        ctx.user_data["new_std_recurrence"] = rec
+        if rec == "daily":
+            ctx.user_data["new_std_step"] = "time"
+            await q.message.edit_text("🔄 Каждая смена\n\nВо сколько напоминать? Формат ЧЧ:ММ (например 12:00)",
+                                      reply_markup=None)
+        elif rec == "interval":
+            ctx.user_data["new_std_step"] = "interval_days"
+            await q.message.edit_text("🔁 Каждые N дней\n\nВведи интервал, например: 3\n(или диапазон «3-5» — система возьмёт середину)",
+                                      reply_markup=None)
+        elif rec == "monthdays":
+            ctx.user_data["new_std_step"] = "monthdays"
+            await q.message.edit_text("📅 Числа месяца\n\nВведи через запятую, например: 1, 15", reply_markup=None)
+        elif rec == "weekdays":
+            ctx.user_data["new_std_step"] = "weekdays"
+            await q.message.edit_text("📆 Дни недели\n\nВведи через запятую, например: пн, чт\n(пн вт ср чт пт сб вс)",
+                                      reply_markup=None)
+
+    elif data.startswith("tstdpts:"):
+        ctx.user_data["new_std_points"] = int(data.split(":")[1])
+        ctx.user_data["new_std_step"] = "photo"
+        await q.message.edit_text("Нужно ли фото-подтверждение при выполнении?", reply_markup=kb.task_photo_confirm_kb())
+
+    elif data.startswith("idea:"):
+        if not await is_director(q.from_user.id):
+            return
+        _, action, idea_id = data.split(":")
+        idea = None
+        async with db.pool().acquire() as conn:
+            idea = db.row_to_dict(await conn.fetchrow("SELECT * FROM kaizen_ideas WHERE id = $1", int(idea_id)))
+        if not idea:
+            return
+        if action == "accept":
+            await db.update_idea(idea["id"], status="accepted")
+            await safe_edit(q, f"✅ Принято · +{idea.get('points', 2)} б.")
+            try:
+                await ctx.bot.send_message(idea["user_id"],
+                    f"💡 Твоя идея принята: «{idea['text']}»\nНачислено +{idea.get('points', 2)} б. к рейтингу месяца!")
+            except Exception as e:
+                log.error(e)
+        else:
+            await db.update_idea(idea["id"], status="rejected")
+            await safe_edit(q, "❌ Отклонено")
+            try:
+                await ctx.bot.send_message(idea["user_id"],
+                    f"Идея не принята: «{idea['text']}»\nОбсуди с директором, как доработать.")
+            except Exception as e:
+                log.error(e)
+
     elif data.startswith("tflorist:"):
         if not await is_director(q.from_user.id):
             return
@@ -480,6 +580,11 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("tphoto:"):
         require_photo = data.split(":")[1] == "yes"
+        # Ветка мастера стандартов: создание шаблона
+        if ctx.user_data.get("new_std_step") == "photo":
+            ctx.user_data["new_std_require_photo"] = require_photo
+            await _create_standard(update, ctx, q)
+            return
         ctx.user_data["new_task_require_photo"] = require_photo
         ctx.user_data["new_task_step"] = "date"
         await q.message.edit_text(
@@ -1052,6 +1157,77 @@ async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     text = update.message.text.strip()
 
+    # Кайдзен-идея (после /ideya без текста)
+    if ctx.user_data.pop("awaiting_idea", None):
+        await _save_idea(update, ctx, user, text)
+        return
+
+    # Внеплановая задача (мастер)
+    if ctx.user_data.pop("new_adhoc", None):
+        await _log_adhoc(update, ctx, user, text)
+        return
+
+    # ── Шаги мастера стандартов ──
+    std_step = ctx.user_data.get("new_std_step")
+    if std_step == "title":
+        ctx.user_data["new_std_title"] = text
+        ctx.user_data["new_std_step"] = "category"
+        await update.message.reply_text("Выбери категорию стандарта:", reply_markup=kb.std_category_kb())
+        return
+    if std_step == "interval_days":
+        import re as _re
+        m = _re.match(r"^(\d{1,2})(?:\s*[-–]\s*(\d{1,2}))?$", text)
+        if not m:
+            await update.message.reply_text("Формат: одно число (3) или диапазон (3-5)")
+            return
+        d1 = int(m.group(1))
+        d2 = int(m.group(2)) if m.group(2) else d1
+        if not (1 <= d1 <= 30 and d1 <= d2 <= 30):
+            await update.message.reply_text("Интервал от 1 до 30 дней")
+            return
+        ctx.user_data["new_std_config"] = {"days": round((d1 + d2) / 2)}
+        ctx.user_data["new_std_step"] = "time"
+        await update.message.reply_text(f"🔁 Каждые {d1}" + (f"–{d2} дн." if d2 != d1 else " дн.") +
+                                        "\n\nВо сколько напоминать? Формат ЧЧ:ММ")
+        return
+    if std_step == "monthdays":
+        import re as _re
+        nums = []
+        for part in text.split(","):
+            part = part.strip()
+            if part.isdigit() and 1 <= int(part) <= 31:
+                nums.append(int(part))
+        if not nums:
+            await update.message.reply_text("Введи числа через запятую, например: 1, 15")
+            return
+        ctx.user_data["new_std_config"] = {"monthdays": sorted(set(nums))}
+        ctx.user_data["new_std_step"] = "time"
+        await update.message.reply_text(f"📅 Числа: {', '.join(map(str, sorted(set(nums))))}\n\nВо сколько напоминать? Формат ЧЧ:ММ")
+        return
+    if std_step == "weekdays":
+        names = {"пн": 0, "вт": 1, "ср": 2, "чт": 3, "пт": 4, "сб": 5, "вс": 6}
+        days = []
+        for part in text.lower().replace(" ", "").split(","):
+            if part in names:
+                days.append(names[part])
+        if not days:
+            await update.message.reply_text("Введи дни через запятую, например: пн, чт")
+            return
+        ctx.user_data["new_std_config"] = {"weekdays": sorted(set(days))}
+        ctx.user_data["new_std_step"] = "time"
+        lbl = ", ".join(["пн", "вт", "ср", "чт", "пт", "сб", "вс"][d] for d in sorted(set(days)))
+        await update.message.reply_text(f"📆 Дни недели: {lbl}\n\nВо сколько напоминать? Формат ЧЧ:ММ")
+        return
+    if std_step == "time":
+        t = _parse_time_str(text)
+        if not t:
+            await update.message.reply_text("Формат времени: ЧЧ:ММ, например 12:00")
+            return
+        ctx.user_data["new_std_time"] = t
+        ctx.user_data["new_std_step"] = "points"
+        await update.message.reply_text("Сколько баллов за выполнение?", reply_markup=kb.std_points_kb())
+        return
+
     # Причина нехватки букетов на витрине
     if "shortage_reason_florist" in ctx.user_data:
         florist_id = ctx.user_data.pop("shortage_reason_florist")
@@ -1342,8 +1518,9 @@ def kb_inline_reason_rate(task_id):
 
 async def _create_custom_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE, scheduled_time: str):
     """Создание одной или пакета разовых задач после ввода времени."""
-    assigned_to = ctx.user_data.pop("new_task_assigned_to")
-    created_by = ctx.user_data.pop("new_task_created_by")
+    assigned_to = ctx.user_data.pop("new_task_assigned_to", None) \
+        or ctx.user_data.pop("new_task_target", None)
+    created_by = ctx.user_data.pop("new_task_created_by", None)
     difficulty = ctx.user_data.pop("new_task_difficulty", "normal")
     mandatory = ctx.user_data.pop("new_task_mandatory", False)
     require_photo = ctx.user_data.pop("new_task_require_photo", False)
@@ -1352,18 +1529,33 @@ async def _create_custom_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE, s
     title = ctx.user_data.pop("new_task_title", None)
     ctx.user_data.pop("new_task_step", None)
 
+    # «Кто в смене» — назначаем по графику на дату задачи
+    if created_by is None:
+        u = await db.get_user(update.effective_user.id)
+        created_by = u["id"] if u else None
+    if assigned_to == "shift":
+        scheduled = await db.get_scheduled_florists(task_date)
+        if not scheduled:
+            await update.message.reply_text(
+                f"⚠️ По графику 2/2 на {task_date} никто не работает. Поставь конкретному флористу.")
+            return
+        assigned_to = scheduled[0]["id"]
+
     fl = await db.get_user_by_id(assigned_to)
     if mandatory:
         difficulty = "hard"
+    points_map = {"light": 1, "normal": 2, "hard": 3}
+    points = points_map.get(difficulty, 2)
     mand_txt = " 🔴 день в день"
     photo_txt = "\n📷 Требуется фото-подтверждение" if require_photo else ""
     diff_label = TASK_DIFFICULTY_LABELS.get(difficulty, difficulty)
 
-    if titles:  # пакетный режим — исправлено: корректные tid/t_title (баг старой версии)
+    if titles:  # пакетный режим
         created = []
         for t_title in titles:
             tid = await db.create_custom_task(assigned_to, created_by, task_date, scheduled_time,
                                               t_title, difficulty, mandatory, require_photo)
+            await db.update_task(tid, kind="custom", points=points)
             created.append((tid, t_title))
         await update.message.reply_text(
             f"✅ Создано {len(created)} задач!\n" +
@@ -1387,6 +1579,7 @@ async def _create_custom_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE, s
     else:
         task_id = await db.create_custom_task(assigned_to, created_by, task_date, scheduled_time,
                                               title, difficulty, mandatory, require_photo)
+        await db.update_task(task_id, kind="custom", points=points)
         await update.message.reply_text(
             f"✅ Задача создана!\n«{title}»\n"
             f"{diff_label} · {task_date} в {scheduled_time}{mand_txt}{photo_txt}\n"
@@ -1403,6 +1596,53 @@ async def _create_custom_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE, s
             await send_to_director(ctx.bot,
                 f"📝 {fl['name'] if fl else 'Флорист'} поставила себе задачу\n"
                 f"«{title}» · {diff_label} · {task_date} {scheduled_time}{mand_txt}")
+
+
+async def _create_standard(update: Update, ctx: ContextTypes.DEFAULT_TYPE, q):
+    """Создаёт шаблон стандарта из собранных в мастере данных."""
+    import json
+    from app.standards import generate_for_date, describe_template
+
+    title = ctx.user_data.pop("new_std_title", None)
+    category = ctx.user_data.pop("new_std_category", "общее")
+    rec = ctx.user_data.pop("new_std_recurrence", "daily")
+    cfg = ctx.user_data.pop("new_std_config", {})
+    sched_time = ctx.user_data.pop("new_std_time", "12:00")
+    points = ctx.user_data.pop("new_std_points", 1)
+    require_photo = ctx.user_data.pop("new_std_require_photo", False)
+    ctx.user_data.pop("new_std_step", None)
+    target = ctx.user_data.pop("new_task_target", "shift")
+
+    assign_mode = "fixed" if target != "shift" else "shift"
+    assigned_to = target if target != "shift" else None
+
+    tid = await db.create_template(title, category, rec, cfg, sched_time, points,
+                                   assign_mode, assigned_to, require_photo, mandatory=True)
+    created_today = await generate_for_date(today())
+
+    assign_txt = "кто в смене (по графику)" if assign_mode == "shift" else "конкретному флористу"
+    await q.message.edit_text(
+        f"✅ Стандарт создан!\n«{title}»\n{describe_template(await db.get_template(tid))}\n"
+        f"Категория: {category} · Исполнитель: {assign_txt}\n\n"
+        f"Задачи будут появляться автоматически. Сегодня создано: {created_today}")
+    await send_to_director(ctx.bot,
+        f"🆕 Новый стандарт: «{title}» ({category})\n{describe_template(await db.get_template(tid))}\n"
+        f"Исполнитель: {assign_txt}")
+
+
+async def _log_adhoc(update: Update, ctx: ContextTypes.DEFAULT_TYPE, user: dict, text: str):
+    """Фиксирует внеплановую выполненную задачу (+баллы)."""
+    pts = int(await db.get_setting("adhoc_points", "2") or 2)
+    async with db.pool().acquire() as conn:
+        await conn.execute(
+            "INSERT INTO tasks (type, kind, assigned_to, created_by, date, scheduled_time, title, "
+            "status, points, submitted_at, difficulty) "
+            "VALUES ('custom', 'adhoc', $1, $1, $2, $3, $4, 'done', $5, $6, 'normal')",
+            user["id"], today(), now_time(), text, pts, now_iso())
+    await update.message.reply_text(f"⚡ Зафиксировано: «{text}» — +{pts} б. к рейтингу месяца!")
+    await send_to_director(ctx.bot,
+        f"⚡ <b>{user['name']}</b> зафиксировала внеплановую\n«{text}» — +{pts} б.",
+        parse_mode="HTML")
 
 
 # ── Команды ───────────────────────────────────────────────
@@ -1564,13 +1804,33 @@ async def cmd_new_task(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not florists:
             await update.message.reply_text("Нет активных флористов.")
             return
-        ctx.user_data["new_task_step"] = "pick_florist"
-        await update.message.reply_text("Кому ставим задачу?", reply_markup=kb.task_florist_pick_kb(florists))
+        await update.message.reply_text(
+            "Кому ставим задачу?\n(подсказка по графику появится после выбора)",
+            reply_markup=kb.task_target_kb(florists))
     else:
-        ctx.user_data["new_task_step"] = "text"
-        ctx.user_data["new_task_assigned_to"] = user["id"]
-        ctx.user_data["new_task_created_by"] = user["id"]
-        await update.message.reply_text("Опиши задачу (можно списком через перенос строки):")
+        await update.message.reply_text("Какой вид задачи?", reply_markup=kb.task_kind_kb(is_director=False))
+
+
+async def cmd_ideya(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Кайдзен-идея от флориста."""
+    user = await db.get_user(update.effective_user.id)
+    if not user:
+        return
+    text = update.message.text.partition(" ")[2].strip()
+    if not text:
+        ctx.user_data["awaiting_idea"] = True
+        await update.message.reply_text("💡 Опиши идею улучшения — как удобнее работать, что убрать, что передвинуть:")
+        return
+    await _save_idea(update, ctx, user, text)
+
+
+async def _save_idea(update: Update, ctx: ContextTypes.DEFAULT_TYPE, user: dict, text: str):
+    pts = int(await db.get_setting("kaizen_points", "2") or 2)
+    idea_id = await db.create_idea(user["id"], text)
+    await update.message.reply_text(f"💡 Идея отправлена директору! Если примут — +{pts} б. к рейтингу.")
+    await send_to_director(ctx.bot,
+        f"💡 Идея от <b>{user['name']}</b>:\n«{text}»",
+        parse_mode="HTML", reply_markup=kb.idea_rate_kb(idea_id))
 
 
 async def cmd_view_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):

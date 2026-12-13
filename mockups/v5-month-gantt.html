@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, "Segoe UI", Roboto, sans-serif; background: #0e1621; color: #f5f5f5; width: 390px; padding: 12px; }
+  .tabbar { display: flex; gap: 4px; margin-bottom: 12px; }
+  .tabbar span { flex: 1; text-align: center; font-size: 13px; padding: 8px 0; border-radius: 10px; background: #182533; color: #7d8b99; }
+  .tabbar span.on { background: #6c3fb5; color: #fff; }
+  .nav { display: flex; justify-content: space-between; align-items: center; margin: 4px 2px 12px; }
+  .nav h1 { font-size: 20px; }
+  .nav .ar { color: #6fb3e8; font-size: 17px; }
+  .sub { color: #7d8b99; font-size: 12px; margin: 0 2px 12px; line-height: 1.5; }
+  .cat-block { background: #182533; border-radius: 14px; padding: 10px 12px; margin-bottom: 10px; }
+  .cat-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; }
+  .cat-head b { font-size: 14px; }
+  .cat-head .cnt { font-size: 11.5px; color: #7d8b99; }
+  .cat-head .cnt.warn { color: #ffc107; }
+  .cat-head .cnt.ok { color: #81d48a; }
+  .bar { height: 4px; background: #243442; border-radius: 4px; margin-bottom: 10px; overflow: hidden; }
+  .bar i { display: block; height: 100%; border-radius: 4px; }
+  .lane { position: relative; height: 26px; background: #101c28; border-radius: 7px; margin-bottom: 8px; }
+  .lane .today { position: absolute; top: -3px; bottom: -3px; width: 2px; background: #b48ae0; z-index: 3; }
+  .m { position: absolute; top: 4px; bottom: 4px; border-radius: 5px; }
+  .m.water { background: #3fa7c9; }
+  .m.clean { background: #4caf50; }
+  .m.art { background: #8a5fd0; }
+  .m.stock { background: #ffc107; }
+  .m.done { opacity: .4; }
+  .m.daily { background: repeating-linear-gradient(45deg, #2b4a6b, #2b4a6b 4px, #1c3d5a 4px, #1c3d5a 8px); }
+  .scale { display: flex; justify-content: space-between; color: #4a5a6a; font-size: 9px; padding: 0 2px; }
+  .list { font-size: 12px; line-height: 1.9; color: #c5d0da; }
+  .list .d { color: #7d8b99; font-size: 10.5px; }
+  .list .ok { color: #5c7a5c; text-decoration: line-through; }
+  .list .over { color: #ff8a8a; font-weight: 600; }
+  .tag { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; }
+</style>
+</head>
+<body>
+  <div class="tabbar"><span>📋 День</span><span class="on">🗓 Месяц</span><span>🌸 Витрина</span><span>📊 KPI</span></div>
+  <div class="nav"><span class="ar">‹ Ноябрь</span><h1>Декабрь 2026</h1><span class="ar" style="opacity:.3">Январь ›</span></div>
+  <div class="sub">Полоса = месяц, линия «сейчас» = 11 декабря. Ниже каждой полосы — читаемый список дат.</div>
+
+  <div class="cat-block">
+    <div class="cat-head"><b>🔄 Топ-18 проверка</b><span class="cnt warn">выполнено 9 из 12 смен</span></div>
+    <div class="bar"><i style="width:75%;background:#4a7fb5"></i></div>
+    <div class="lane"><div class="today" style="left:35%"></div><div class="m daily" style="left:0;width:100%"></div></div>
+    <div class="scale"><span>1</span><span>10</span><span>20</span><span>31</span></div>
+    <div class="list" style="margin-top:6px">Проверка топ-18 — <b>каждая смена</b>, автопроверка в 20:00</div>
+  </div>
+
+  <div class="cat-block">
+    <div class="cat-head"><b>💧 Замена воды</b><span class="cnt warn">5 из 8</span></div>
+    <div class="bar"><i style="width:62%;background:#3fa7c9"></i></div>
+    <div class="lane"><div class="today" style="left:35%"></div>
+      <div class="m water done" style="left:6%;width:2.5%"></div>
+      <div class="m water done" style="left:19%;width:2.5%"></div>
+      <div class="m water" style="left:32%;width:2.5%"></div>
+      <div class="m water" style="left:45%;width:2.5%"></div>
+      <div class="m water" style="left:58%;width:2.5%"></div>
+      <div class="m water" style="left:71%;width:2.5%"></div>
+      <div class="m water" style="left:84%;width:2.5%"></div>
+    </div>
+    <div class="scale"><span>1</span><span>10</span><span>20</span><span>31</span></div>
+    <div class="list" style="margin-top:6px">
+      <span class="ok"><span class="tag" style="background:#3fa7c9"></span>3, 7</span> ·
+      <span class="over">11 — сегодня!</span> ·
+      <span class="d">15, 19, 23, 27</span>
+    </div>
+  </div>
+
+  <div class="cat-block">
+    <div class="cat-head"><b>🧹 Уборка</b><span class="cnt warn">1 из 4</span></div>
+    <div class="bar"><i style="width:25%;background:#4caf50"></i></div>
+    <div class="lane"><div class="today" style="left:35%"></div>
+      <div class="m clean done" style="left:19%;width:11%"></div>
+      <div class="m clean" style="left:42%;width:8%"></div>
+      <div class="m clean" style="left:58%;width:11%"></div>
+      <div class="m clean" style="left:87%;width:8%"></div>
+    </div>
+    <div class="scale"><span>1</span><span>10</span><span>20</span><span>31</span></div>
+    <div class="list" style="margin-top:6px">
+      <span class="ok"><span class="tag" style="background:#4caf50"></span>7 — холодильники</span><br>
+      <span class="d">14 — мытьё витрины · 19 — холодильники · 28 — подвал</span>
+    </div>
+  </div>
+
+  <div class="cat-block">
+    <div class="cat-head"><b>📦 Инвентаризация</b><span class="cnt ok">1 из 2 · следующая 15-го</span></div>
+    <div class="bar"><i style="width:50%;background:#ffc107"></i></div>
+    <div class="lane"><div class="today" style="left:35%"></div>
+      <div class="m stock done" style="left:0;width:4%"></div>
+      <div class="m stock" style="left:45%;width:4%"></div>
+    </div>
+    <div class="scale"><span>1</span><span>10</span><span>20</span><span>31</span></div>
+    <div class="list" style="margin-top:6px">
+      <span class="ok"><span class="tag" style="background:#ffc107"></span>1 — выполнено</span><br>
+      <span class="d">15 — назначена Кате, день в день</span>
+    </div>
+  </div>
+
+  <div class="cat-block">
+    <div class="cat-head"><b>🎨 Контент</b><span class="cnt warn">4 из 9</span></div>
+    <div class="bar"><i style="width:44%;background:#8a5fd0"></i></div>
+    <div class="lane"><div class="today" style="left:35%"></div>
+      <div class="m art done" style="left:0;width:2.5%"></div>
+      <div class="m art done" style="left:11%;width:2.5%"></div>
+      <div class="m art done" style="left:22%;width:2.5%"></div>
+      <div class="m art" style="left:35%;width:2.5%"></div>
+      <div class="m art" style="left:45%;width:6%"></div>
+      <div class="m art" style="left:55%;width:2.5%"></div>
+      <div class="m art" style="left:68%;width:10%"></div>
+      <div class="m art" style="left:90%;width:2.5%"></div>
+    </div>
+    <div class="scale"><span>1</span><span>10</span><span>20</span><span>31</span></div>
+    <div class="list" style="margin-top:6px">
+      <span class="d">Посты IG: 1, 4, 8, <b style="color:#e8d8ff">11 — сегодня</b>, 15, 18, 22, 25, 29<br>
+      12 — Reels · 19 — фотосъёмка букетов</span>
+    </div>
+  </div>
+</body>
+</html>

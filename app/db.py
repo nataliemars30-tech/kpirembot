@@ -146,6 +146,36 @@ async def init_db():
                 value TEXT NOT NULL
             )""")
 
+        # Шаблоны повторяющихся задач (стандарты 5S)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS task_templates (
+                id SERIAL PRIMARY KEY,
+                title TEXT NOT NULL,
+                category TEXT DEFAULT 'общее',
+                kind TEXT NOT NULL DEFAULT 'daily',
+                config TEXT DEFAULT '{}',
+                scheduled_time TEXT DEFAULT '12:00',
+                points INTEGER DEFAULT 1,
+                assign_mode TEXT DEFAULT 'shift',
+                assigned_to INTEGER REFERENCES users(id),
+                require_photo INTEGER DEFAULT 0,
+                mandatory INTEGER DEFAULT 1,
+                active INTEGER DEFAULT 1,
+                last_run_date TEXT,
+                created_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS'))
+            )""")
+
+        # Идеи кайдзен от флористов
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS kaizen_ideas (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER REFERENCES users(id),
+                text TEXT NOT NULL,
+                status TEXT DEFAULT 'pending',
+                points INTEGER DEFAULT 2,
+                created_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS'))
+            )""")
+
         # Миграции — добавляем колонки, если старая БД их ещё не имеет
         migrations = [
             "ALTER TABLE shifts ADD COLUMN IF NOT EXISTS open_receipt_photo TEXT",
@@ -172,6 +202,11 @@ async def init_db():
             "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS require_photo INTEGER DEFAULT 0",
             "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS ack_at TEXT",
             "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS ack_alert_sent INTEGER DEFAULT 0",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS kind TEXT DEFAULT 'custom'",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS category TEXT",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS points INTEGER DEFAULT 0",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS template_id INTEGER",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS assign_mode TEXT DEFAULT 'fixed'",
         ]
         for sql in migrations:
             await conn.execute(sql)
@@ -197,6 +232,9 @@ async def init_db():
             "kpi_late_light_max":        "4",
             "kpi_late_medium_max":       "3",
             "kpi_late_heavy_max":        "2",
+            "monthly_points_norm":       "40",
+            "adhoc_points":              "2",
+            "kaizen_points":             "2",
         }
         await conn.executemany(
             "INSERT INTO settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
@@ -448,7 +486,7 @@ async def get_month_custom_tasks(year_month: str, florist_id: int | None = None)
 async def get_open_tasks(florist_id: int | None = None) -> list:
     q = ("SELECT t.*, u.name AS florist_name FROM tasks t "
          "JOIN users u ON t.assigned_to = u.id "
-         f"WHERE t.type = 'custom' AND t.status IN ('pending', 'in_hour')")
+         f"WHERE t.type IN ('custom','standard') AND t.status IN ('pending', 'in_hour')")
     params: list = []
     if florist_id:
         q += " AND t.assigned_to = $1"
@@ -462,7 +500,7 @@ async def get_due_custom_tasks(date_str: str, time_str: str) -> list:
     """Разовые задачи, время которых наступило и которые ещё не отправлены."""
     async with pool().acquire() as conn:
         return [dict(r) for r in await conn.fetch(
-            "SELECT * FROM tasks WHERE type = 'custom' AND date = $1 AND sent_at IS NULL "
+            "SELECT * FROM tasks WHERE type IN ('custom','standard') AND date = $1 AND sent_at IS NULL "
             "AND scheduled_time <= $2 AND status = 'pending' "
             "AND (snoozed_until IS NULL OR snoozed_until <= $2)", date_str, time_str)]
 
@@ -470,14 +508,14 @@ async def get_due_custom_tasks(date_str: str, time_str: str) -> list:
 async def get_pending_sent_custom_tasks(date_str: str) -> list:
     async with pool().acquire() as conn:
         return [dict(r) for r in await conn.fetch(
-            "SELECT * FROM tasks WHERE type = 'custom' AND date = $1 "
+            "SELECT * FROM tasks WHERE type IN ('custom','standard') AND date = $1 "
             "AND status = 'pending' AND sent_at IS NOT NULL", date_str)]
 
 
 async def get_missed_mandatory_tasks(date_str: str) -> list:
     async with pool().acquire() as conn:
         return [dict(r) for r in await conn.fetch(
-            "SELECT * FROM tasks WHERE type = 'custom' AND mandatory = 1 AND date = $1 "
+            "SELECT * FROM tasks WHERE type IN ('custom','standard') AND mandatory = 1 AND date = $1 "
             "AND status IN ('pending', 'in_hour')", date_str)]
 
 
@@ -672,3 +710,170 @@ async def get_month_sales(year_month: str, florist_id: int | None = None) -> dic
         result["profit"] += profit
         result["by_florist"].append(dict(name=f["name"], revenue=rev, profit=profit))
     return result
+
+
+# ── Шаблоны повторений (стандарты) ─────────────────────────
+
+async def create_template(title, category, kind, config, scheduled_time,
+                          points, assign_mode, assigned_to=None,
+                          require_photo=False, mandatory=True) -> int:
+    import json
+    async with pool().acquire() as conn:
+        row = await conn.fetchrow(
+            "INSERT INTO task_templates (title, category, kind, config, scheduled_time, "
+            "points, assign_mode, assigned_to, require_photo, mandatory) "
+            "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id",
+            title, category, kind, json.dumps(config), scheduled_time, points,
+            assign_mode, assigned_to, 1 if require_photo else 0, 1 if mandatory else 0)
+    return row["id"]
+
+
+async def get_template(template_id: int) -> dict | None:
+    async with pool().acquire() as conn:
+        return row_to_dict(await conn.fetchrow(
+            "SELECT * FROM task_templates WHERE id = $1", template_id))
+
+
+async def get_templates(active_only: bool = True) -> list:
+    q = "SELECT * FROM task_templates"
+    if active_only:
+        q += " WHERE active = 1"
+    q += " ORDER BY id"
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(q)]
+
+
+async def update_template(template_id: int, **kwargs):
+    if not kwargs:
+        return
+    sets = ", ".join(f"{k} = ${i + 1}" for i, k in enumerate(kwargs))
+    async with pool().acquire() as conn:
+        await conn.execute(
+            f"UPDATE task_templates SET {sets} WHERE id = ${len(kwargs) + 1}",
+            *kwargs.values(), template_id)
+
+
+async def has_task_for_template(template_id: int, date_str: str) -> bool:
+    async with pool().acquire() as conn:
+        return await conn.fetchval(
+            "SELECT 1 FROM tasks WHERE template_id = $1 AND date = $2 LIMIT 1",
+            template_id, date_str) is not None
+
+
+async def create_task_instance(template: dict, date_str: str, assignee_id: int) -> int:
+    """Создаёт задачу-экземпляр из шаблона на дату."""
+    async with pool().acquire() as conn:
+        row = await conn.fetchrow(
+            "INSERT INTO tasks (type, kind, title, category, assigned_to, date, scheduled_time, "
+            "status, points, template_id, assign_mode, require_photo, mandatory, created_by) "
+            "VALUES ('standard', 'standard', $1, $2, $3, $4, $5, 'pending', $6, $7, $8, $9, $10, NULL) "
+            "RETURNING id",
+            template["title"], template.get("category") or "общее", assignee_id,
+            date_str, template["scheduled_time"], template.get("points") or 1,
+            template["id"], template.get("assign_mode") or "shift",
+            template.get("require_photo") or 0, template.get("mandatory") if template.get("mandatory") is not None else 1)
+    return row["id"]
+
+
+async def get_tasks_between(date_from: str, date_to: str, florist_id: int | None = None) -> list:
+    """Все задачи (всех видов) в диапазоне дат — для календаря месяца."""
+    q = ("SELECT t.*, u.name AS florist_name FROM tasks t "
+         "JOIN users u ON t.assigned_to = u.id "
+         "WHERE t.date >= $1 AND t.date <= $2 AND t.type != 'flowwow_copy'")
+    params: list = [date_from, date_to]
+    if florist_id:
+        q += " AND t.assigned_to = $3"
+        params.append(florist_id)
+    q += " ORDER BY t.date, t.scheduled_time"
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(q, *params)]
+
+
+async def get_template_progress(template_id: int, year_month: str) -> dict:
+    async with pool().acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT COUNT(*) AS total, "
+            "SUM(CASE WHEN status IN ('done','rated','submitted') THEN 1 ELSE 0 END) AS done "
+            "FROM tasks WHERE template_id = $1 AND date LIKE $2",
+            template_id, f"{year_month}%")
+    total = row["total"] or 0
+    done = row["done"] or 0
+    return {"total": total, "done": done,
+            "pct": round(done / total * 100) if total else 0}
+
+
+async def get_standards_stats(year_month: str, florist_id: int | None = None) -> dict:
+    """Дисциплина месяца: выполнено стандартов из назначенных."""
+    q = ("SELECT COUNT(*) AS total, "
+         "SUM(CASE WHEN status IN ('done','rated','submitted') THEN 1 ELSE 0 END) AS done "
+         "FROM tasks WHERE type = 'standard' AND date LIKE $1")
+    params: list = [f"{year_month}%"]
+    if florist_id:
+        q += " AND assigned_to = $2"
+        params.append(florist_id)
+    async with pool().acquire() as conn:
+        row = await conn.fetchrow(q, *params)
+    total = row["total"] or 0
+    done = row["done"] or 0
+    return {"total": total, "done": done,
+            "pct": round(done / total * 100) if total else 0}
+
+
+async def get_points_stats(year_month: str, florist_id: int) -> dict:
+    """Баллы флориста за месяц: разовые + внеплановые + кайдзен."""
+    async with pool().acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT "
+            "COALESCE(SUM(CASE WHEN kind IN ('custom','project') "
+            "  AND status IN ('done','rated') THEN points ELSE 0 END),0) AS custom_pts, "
+            "COALESCE(SUM(CASE WHEN kind = 'adhoc' THEN points ELSE 0 END),0) AS adhoc_pts, "
+            "COALESCE(SUM(CASE WHEN type = 'standard' "
+            "  AND status IN ('done','rated','submitted') THEN points ELSE 0 END),0) AS standard_pts, "
+            "COALESCE(SUM(CASE WHEN status = 'missed_mandatory' THEN 3 ELSE 0 END),0) AS penalty "
+            "FROM tasks WHERE assigned_to = $1 AND date LIKE $2",
+            florist_id, f"{year_month}%")
+        kz = await conn.fetchval(
+            "SELECT COALESCE(SUM(points),0) FROM kaizen_ideas "
+            "WHERE user_id = $1 AND status = 'accepted' AND created_at LIKE $2",
+            florist_id, f"{year_month}%")
+    custom = row["custom_pts"] or 0
+    adhoc = row["adhoc_pts"] or 0
+    standard = row["standard_pts"] or 0
+    penalty = row["penalty"] or 0
+    kaizen = kz or 0
+    return {
+        "custom": custom, "adhoc": adhoc, "standard": standard,
+        "kaizen": kaizen, "penalty": penalty,
+        "total": custom + adhoc + kaizen - penalty,
+    }
+
+
+# ── Кайдзен-идеи ───────────────────────────────────────────
+
+async def create_idea(user_id: int, text: str) -> int:
+    async with pool().acquire() as conn:
+        row = await conn.fetchrow(
+            "INSERT INTO kaizen_ideas (user_id, text) VALUES ($1, $2) RETURNING id",
+            user_id, text)
+    return row["id"]
+
+
+async def get_ideas(status: str | None = None) -> list:
+    q = ("SELECT k.*, u.name AS author FROM kaizen_ideas k "
+         "JOIN users u ON k.user_id = u.id")
+    params: list = []
+    if status:
+        q += " WHERE k.status = $1"
+        params.append(status)
+    q += " ORDER BY k.id DESC LIMIT 20"
+    async with pool().acquire() as conn:
+        return [dict(r) for r in await conn.fetch(q, *params)]
+
+
+async def update_idea(idea_id: int, **kwargs):
+    if not kwargs:
+        return
+    sets = ", ".join(f"{k} = ${i + 1}" for i, k in enumerate(kwargs))
+    async with pool().acquire() as conn:
+        await conn.execute(f"UPDATE kaizen_ideas SET {sets} WHERE id = ${len(kwargs) + 1}",
+                           *kwargs.values(), idea_id)

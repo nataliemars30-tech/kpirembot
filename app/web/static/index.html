@@ -10,68 +10,136 @@
 <body>
   <div id="app">
     <header>
-      <h1 id="page-title">Задачи</h1>
+      <h1 id="page-title">День</h1>
       <div id="user-badge"></div>
     </header>
 
     <nav id="tabs">
-      <button class="tab active" data-tab="tasks">📋 Задачи</button>
-      <button class="tab" data-tab="kpi">📊 KPI</button>
+      <button class="tab active" data-tab="day">📋 День</button>
+      <button class="tab" data-tab="month">🗓 Месяц</button>
+      <button class="tab" data-tab="standards">🎯 Стандарты</button>
       <button class="tab" data-tab="vitrina">🌸 Витрина</button>
-      <button class="tab" data-tab="sales">💰 Продажи</button>
+      <button class="tab" data-tab="kpi">📊 KPI</button>
       <button class="tab hidden" data-tab="ai" id="tab-ai">✦ AI</button>
     </nav>
 
     <main>
-      <!-- Задачи -->
-      <section id="tab-tasks" class="tab-page">
+      <!-- ДЕНЬ (v1) -->
+      <section id="tab-day" class="tab-page">
+        <div id="day-brief" class="card brief hidden"></div>
+
+        <button class="primary" id="show-task-form">＋ Новая задача</button>
         <div id="task-form" class="card hidden">
           <h3>Новая задача</h3>
-          <textarea id="tf-title" rows="2" placeholder="Описание (можно списком, каждая с новой строки)"></textarea>
-          <div class="row">
+          <div class="kind-picker">
+            <button class="kind-btn on" data-kind="custom">📋 Разовая</button>
+            <button class="kind-btn" data-kind="standard">🔄 Стандарт (постоянная)</button>
+            <button class="kind-btn" data-kind="adhoc">⚡ Внеплановая (сделано)</button>
+          </div>
+          <textarea id="tf-title" rows="2" placeholder="Описание (списком — каждая с новой строки)"></textarea>
+          <div id="tf-target-row" class="row">
             <select id="tf-florist"></select>
-            <input type="date" id="tf-date">
           </div>
-          <div class="row">
-            <input type="time" id="tf-time" value="12:00">
-            <select id="tf-difficulty">
-              <option value="light">🌱 Когда-нибудь</option>
-              <option value="normal" selected>⭐️ Обычная</option>
-              <option value="hard">❗️ Срочная</option>
-            </select>
+          <div id="tf-custom-fields">
+            <div class="row">
+              <input type="date" id="tf-date">
+              <input type="time" id="tf-time" value="12:00">
+            </div>
+            <div class="row">
+              <select id="tf-difficulty">
+                <option value="light">🌱 Когда-нибудь · 1 б.</option>
+                <option value="normal" selected>⭐️ Обычная · 2 б.</option>
+                <option value="hard">❗️ Срочная · 3 б.</option>
+              </select>
+            </div>
+            <div class="row">
+              <label><input type="checkbox" id="tf-mandatory"> 🔴 день в день</label>
+              <label><input type="checkbox" id="tf-photo"> 📷 с фото</label>
+            </div>
           </div>
-          <div class="row">
-            <label><input type="checkbox" id="tf-mandatory"> 🔴 день в день</label>
-            <label><input type="checkbox" id="tf-photo"> 📷 с фото</label>
+          <div id="tf-standard-fields" class="hidden">
+            <div class="row">
+              <select id="tf-recurrence">
+                <option value="daily">🔄 Каждая смена (ежедневно)</option>
+                <option value="interval">🔁 Каждые N дней</option>
+                <option value="monthdays">📅 Числа месяца (1, 15…)</option>
+                <option value="weekdays">📆 Дни недели (пн, чт…)</option>
+              </select>
+            </div>
+            <div class="row">
+              <input type="text" id="tf-rec-value" placeholder="Например: 3 или 3-5 / 1,15 / 0,3">
+            </div>
+            <div class="row">
+              <select id="tf-category">
+                <option value="общее">📋 Общее</option>
+                <option value="уборка">🧹 Уборка</option>
+                <option value="вода">💧 Вода</option>
+                <option value="контент">🎨 Контент</option>
+                <option value="инвентаризация">📦 Инвентаризация</option>
+                <option value="ежедневные">🔄 Ежедневные проверки</option>
+              </select>
+              <input type="time" id="tf-std-time" value="12:00">
+            </div>
+            <div class="row">
+              <select id="tf-points">
+                <option value="1">1 балл</option>
+                <option value="2" selected>2 балла</option>
+              </select>
+            </div>
           </div>
-          <button class="primary" id="tf-submit">Поставить задачу</button>
+          <div id="tf-adhoc-fields" class="hidden">
+            <div class="row"><select id="tf-adhoc-points">
+              <option value="2" selected>+2 балла</option>
+              <option value="3">+3 балла</option>
+              <option value="1">+1 балл</option>
+            </select></div>
+          </div>
+          <button class="primary" id="tf-submit">Поставить</button>
+          <button class="ghostbtn" id="tf-cancel">Отмена</button>
         </div>
 
-        <div id="shift-status" class="card hidden"></div>
-        <h3 id="day-tasks-title">Задачи на сегодня</h3>
-        <div id="day-tasks"></div>
-        <h3>Открытые разовые</h3>
-        <div id="open-custom"></div>
+        <div id="day-content"></div>
+      </section>
+
+      <!-- МЕСЯЦ (v4) -->
+      <section id="tab-month" class="tab-page hidden">
+        <div class="month-nav">
+          <button id="mn-prev">‹</button>
+          <h2 id="mn-title"></h2>
+          <button id="mn-next">›</button>
+        </div>
+        <div id="mn-filter" class="row hidden"></div>
+        <div id="mn-summary" class="monthline"></div>
+        <div class="wd" id="mn-wd"></div>
+        <div class="grid" id="mn-grid"></div>
+        <div id="mn-day-panel" class="card hidden"></div>
+      </section>
+
+      <!-- СТАНДАРТЫ (v6) -->
+      <section id="tab-standards" class="tab-page hidden">
+        <div id="st-disc" class="disc-line"></div>
+        <div id="st-filter" class="row hidden"></div>
+        <div id="st-list"></div>
+        <h3 class="sec-title">💡 Идеи от флористов (кайдзен)</h3>
+        <div class="card">
+          <textarea id="kz-text" rows="2" placeholder="Предложи улучшение — +2 б., если примут"></textarea>
+          <button class="primary" id="kz-send">Отправить идею</button>
+        </div>
+        <div id="kz-list"></div>
+      </section>
+
+      <!-- ВИТРИНА -->
+      <section id="tab-vitrina" class="tab-page hidden">
+        <div id="vitrina-summary" class="card"></div>
+        <h3 class="sec-title">Букеты</h3>
+        <div id="vitrina-bouquets" class="item-grid"></div>
+        <h3 class="sec-title">Композиции</h3>
+        <div id="vitrina-compositions" class="item-grid"></div>
       </section>
 
       <!-- KPI -->
       <section id="tab-kpi" class="tab-page hidden">
         <div id="kpi-list"></div>
-      </section>
-
-      <!-- Витрина -->
-      <section id="tab-vitrina" class="tab-page hidden">
-        <div id="vitrina-summary" class="card"></div>
-        <h3>Букеты</h3>
-        <div id="vitrina-bouquets"></div>
-        <h3>Композиции</h3>
-        <div id="vitrina-compositions"></div>
-      </section>
-
-      <!-- Продажи -->
-      <section id="tab-sales" class="tab-page hidden">
-        <div id="sales-summary" class="card"></div>
-        <div id="sales-by-florist"></div>
       </section>
 
       <!-- AI -->

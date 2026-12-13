@@ -1,6 +1,6 @@
 """FastAPI: раздача Mini App и JSON API для него."""
 import logging
-from datetime import datetime
+from datetime import date as _date, datetime, timedelta
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -10,12 +10,16 @@ from fastapi.staticfiles import StaticFiles
 from app import db
 from app.bot.claude_ai import ai_enabled, ask_claude
 from app.kpi import calc_kpi
-from app.utils import MSK, today, year_month
+from app.standards import describe_template, generate_for_date
+from app.utils import MSK, now_iso, now_time, today, year_month
 from app.web.auth import WebAppUser, validate_init_data
 
 log = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).parent / "static"
+
+DONE_STATUSES = ("done", "rated", "submitted", "ack")
+OPEN_STATUSES = ("pending", "in_hour")
 
 
 async def current_user(x_init_data: str = Header(default="", alias="X-Init-Data")) -> WebAppUser:
@@ -30,6 +34,42 @@ async def _registered_user(tg_user: WebAppUser) -> dict:
     if not user:
         raise HTTPException(status_code=403, detail="Зарегистрируйтесь через бота: /start")
     return user
+
+
+def _kind_label(t: dict) -> str:
+    k = t.get("kind") or ("standard" if t.get("type") == "standard" else "custom")
+    return {"standard": "стандарт", "custom": "разовая", "adhoc": "внеплановая",
+            "project": "проект", "kaizen": "кайдзен"}.get(k, k)
+
+
+def _task_json(t: dict) -> dict:
+    k = t.get("kind") or ("standard" if t.get("type") == "standard" else "custom")
+    return {
+        "id": t["id"],
+        "type": t["type"],
+        "kind": k,
+        "kind_label": _kind_label(t),
+        "category": t.get("category") or "общее",
+        "title": t.get("title") or t["type"],
+        "florist_name": t.get("florist_name", ""),
+        "date": t["date"],
+        "scheduled_time": t["scheduled_time"],
+        "status": t["status"],
+        "difficulty": t.get("difficulty") or "normal",
+        "points": t.get("points") or 0,
+        "mandatory": bool(t.get("mandatory")),
+        "require_photo": bool(t.get("require_photo")),
+        "done": t["status"] in DONE_STATUSES,
+    }
+
+
+def _is_overdue(t: dict) -> bool:
+    if t["status"] not in ("pending", "in_hour", "waiting_photo"):
+        return False
+    try:
+        return (t["date"], t["scheduled_time"]) < (today(), now_time())
+    except TypeError:
+        return False
 
 
 def create_app() -> FastAPI:
@@ -56,46 +96,124 @@ def create_app() -> FastAPI:
             "ai_enabled": ai_enabled(),
         }
 
-    # ── Задачи ────────────────────────────────────────────
+    # ── Задачи (день) ─────────────────────────────────────
 
     @app.get("/api/tasks")
     async def tasks(date: str | None = None, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         date = date or today()
-        rows = await db.get_day_tasks(date, None if u["role"] == "director" else u["id"])
-        open_custom = await db.get_open_tasks(None if u["role"] == "director" else u["id"])
-        return {
-            "date": date,
-            "day_tasks": [_task_json(t) for t in rows],
-            "open_custom": [_task_json(t) for t in open_custom],
+        fid = None if u["role"] == "director" else u["id"]
+        rows = await db.get_day_tasks(date, fid)
+
+        day_tasks = []
+        open_custom = []
+        for t in rows:
+            tj = _task_json(t)
+            tj["overdue"] = _is_overdue(t)
+            (open_custom if (tj["kind"] in ("custom", "standard") and tj["status"] in OPEN_STATUSES and t["date"] != date)
+             else day_tasks).append(tj)
+
+        # квадранты для разовых/стандартов дня
+        now_ones = [t for t in day_tasks if t["kind"] in ("custom", "standard", "project")]
+        quadrants = {"now": [], "today": [], "later": []}
+        for t in now_ones:
+            if t["overdue"] or (t["mandatory"] and t["scheduled_time"] <= now_time()):
+                quadrants["now"].append(t)
+            elif t["difficulty"] == "light":
+                quadrants["later"].append(t)
+            else:
+                quadrants["today"].append(t)
+
+        # брифинг
+        standards_today = [t for t in now_ones if t["kind"] == "standard" and t["status"] in OPEN_STATUSES]
+        points_open = sum(t["points"] for t in now_ones if t["status"] in OPEN_STATUSES)
+        pts = await db.get_points_stats(year_month(), u["id"])
+        disc = await db.get_standards_stats(year_month(), u["id"])
+        briefing = {
+            "standards": [t["title"] for t in standards_today],
+            "open_count": len([t for t in now_ones if t["status"] in OPEN_STATUSES]),
+            "points_open": points_open,
+            "discipline": disc,
+            "rating": pts["total"],
         }
+        return {"date": date, "day_tasks": day_tasks, "open_custom": open_custom,
+                "quadrants": quadrants, "briefing": briefing}
 
     @app.post("/api/tasks")
     async def create_task(payload: dict, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         if u["role"] != "director":
-            raise HTTPException(status_code=403, detail="Только директор")
+            # флорист может ставить только себе
+            payload["assigned_to"] = u["id"]
         title = (payload.get("title") or "").strip()
         if not title:
             raise HTTPException(status_code=400, detail="Пустое название задачи")
-        assigned_to = int(payload.get("assigned_to") or 0)
-        fl = await db.get_user_by_id(assigned_to)
-        if not fl or fl["role"] != "florist":
-            raise HTTPException(status_code=400, detail="Флорист не найден")
+
+        kind = payload.get("kind") or "custom"
+        target = payload.get("assigned_to")
+        if target == "shift":
+            assign_mode, assigned_to = "shift", None
+        else:
+            assign_mode = "fixed"
+            assigned_to = int(target) if target else u["id"]
+            fl = await db.get_user_by_id(assigned_to)
+            if not fl or fl["role"] != "florist":
+                raise HTTPException(status_code=400, detail="Флорист не найден")
+
+        if kind == "standard":
+            rec = payload.get("recurrence") or {}
+            rtype = rec.get("type") or "daily"
+            if rtype == "interval":
+                days = int(rec.get("days") or 3)
+                cfg = {"days": max(1, min(days, 30))}
+            elif rtype == "monthdays":
+                cfg = {"monthdays": [int(n) for n in rec.get("monthdays", [1]) if str(n).isdigit() and 1 <= int(n) <= 31] or [1]}
+            elif rtype == "weekdays":
+                cfg = {"weekdays": [int(n) for n in rec.get("weekdays", [0]) if 0 <= int(n) <= 6]}
+            else:
+                rtype, cfg = "daily", {}
+            tid = await db.create_template(
+                title, payload.get("category") or "общее", rtype, cfg,
+                payload.get("scheduled_time") or "12:00",
+                int(payload.get("points") or 1), assign_mode, assigned_to,
+                bool(payload.get("require_photo")), mandatory=True)
+            created = await generate_for_date(today())
+            return {"created": [tid], "template": True, "generated_today": created}
+
+        if kind == "adhoc":
+            pts = int(payload.get("points") or (await db.get_setting("adhoc_points", "2")))
+            async with db.pool().acquire() as conn:
+                await conn.execute(
+                    "INSERT INTO tasks (type, kind, assigned_to, created_by, date, scheduled_time, title, "
+                    "status, points, submitted_at, difficulty) "
+                    "VALUES ('custom', 'adhoc', $1, $2, $3, $4, $5, 'done', $6, $7, 'normal')",
+                    assigned_to, u["id"], today(), now_time(), title, pts, now_iso())
+            return {"created": [], "adhoc": True}
+
+        # разовая
         difficulty = payload.get("difficulty") or "normal"
         if difficulty not in ("light", "normal", "hard"):
             difficulty = "normal"
-        mandatory = bool(payload.get("mandatory"))
-        require_photo = bool(payload.get("require_photo"))
-        date = payload.get("date") or today()
-        time = payload.get("scheduled_time") or "12:00"
+        points_map = {"light": 1, "normal": 2, "hard": 3}
+        date_s = payload.get("date") or today()
+        if assign_mode == "shift":
+            scheduled = await db.get_scheduled_florists(date_s)
+            if not scheduled:
+                raise HTTPException(status_code=400,
+                                    detail=f"По графику на {date_s} никто не работает — выбери флориста")
+            assigned_to = scheduled[0]["id"]
+        time_s = payload.get("scheduled_time") or "12:00"
         created = []
         for line in title.splitlines():
             line = line.strip()
             if not line:
                 continue
-            tid = await db.create_custom_task(assigned_to, u["id"], date, time, line,
-                                              difficulty, mandatory, require_photo)
+            tid = await db.create_custom_task(assigned_to, u["id"], date_s, time_s, line,
+                                              difficulty, bool(payload.get("mandatory")),
+                                              bool(payload.get("require_photo")))
+            await db.update_task(tid, kind="custom", points=points_map.get(difficulty, 2),
+                                 category=payload.get("category") or "общее",
+                                 assign_mode=assign_mode)
             created.append(tid)
         return {"created": created}
 
@@ -106,16 +224,13 @@ def create_app() -> FastAPI:
         if not task:
             raise HTTPException(status_code=404, detail="Задача не найдена")
         action = payload.get("action")
-        from app.utils import now_iso
         if action == "done":
             if task["status"] in ("done", "rated"):
                 raise HTTPException(status_code=400, detail="Уже выполнена")
             await db.update_task(task_id, status="done", submitted_at=now_iso())
         elif action == "snooze":
             minutes = int(payload.get("minutes") or 30)
-            snooze_until = (datetime.now(MSK).timestamp() + minutes * 60)
-            from datetime import datetime as _dt
-            snooze_str = _dt.fromtimestamp(snooze_until, MSK).strftime("%H:%M")
+            snooze_str = (datetime.now(MSK) + timedelta(minutes=minutes)).strftime("%H:%M")
             await db.update_task(task_id, snoozed_until=snooze_str, sent_at=None)
         elif action == "cancel":
             if u["role"] != "director":
@@ -123,7 +238,73 @@ def create_app() -> FastAPI:
             await db.update_task(task_id, status="cancelled")
         else:
             raise HTTPException(status_code=400, detail="Неизвестное действие")
-        return {"ok": True}
+        pts = await db.get_points_stats(year_month(), task["assigned_to"] or 0)
+        return {"ok": True, "rating_total": pts["total"]}
+
+    # ── Месяц (календарь v4) ──────────────────────────────
+
+    @app.get("/api/month")
+    async def month(month: str | None = None, florist_id: int | None = None,
+                    user: WebAppUser = Depends(current_user)):
+        u = await _registered_user(user)
+        ym = month or year_month()
+        try:
+            y, m = map(int, ym.split("-"))
+            first = _date(y, m, 1)
+            if m == 12:
+                last = _date(y, 12, 31)
+            else:
+                last = _date(y, m + 1, 1) - timedelta(days=1)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Формат месяца: YYYY-MM")
+        fid = florist_id if (u["role"] == "director" and florist_id) else \
+            (None if u["role"] == "director" else u["id"])
+        rows = await db.get_tasks_between(first.isoformat(), last.isoformat(), fid)
+        days: dict[str, list] = {}
+        for t in rows:
+            tj = _task_json(t)
+            tj["overdue"] = _is_overdue(t)
+            days.setdefault(t["date"], []).append(tj)
+        done = sum(1 for ts in days.values() for t in ts if t["done"])
+        total = sum(len(ts) for ts in days.values())
+        return {"month": ym, "days": days, "done": done, "total": total,
+                "florists": [{"id": f["id"], "name": f["name"]} for f in await db.get_florists()]
+                if u["role"] == "director" else []}
+
+    # ── Стандарты (v6) ────────────────────────────────────
+
+    @app.get("/api/standards")
+    async def standards(month: str | None = None, user: WebAppUser = Depends(current_user)):
+        u = await _registered_user(user)
+        ym = month or year_month()
+        templates = []
+        for t in await db.get_templates(active_only=True):
+            prog = await db.get_template_progress(t["id"], ym)
+            assignee = None
+            if t.get("assigned_to"):
+                fl = await db.get_user_by_id(t["assigned_to"])
+                assignee = fl["name"] if fl else None
+            templates.append({
+                "id": t["id"], "title": t["title"], "category": t.get("category") or "общее",
+                "schedule": describe_template(t), "points": t.get("points") or 1,
+                "assign_mode": t.get("assign_mode") or "shift", "assignee": assignee,
+                "progress": prog,
+            })
+        disc = await db.get_standards_stats(ym, None if u["role"] == "director" else u["id"])
+        ideas = await db.get_ideas()
+        return {"month": ym, "discipline": disc, "templates": templates,
+                "ideas": [{"id": i["id"], "text": i["text"], "author": i.get("author", ""),
+                           "status": i["status"], "points": i.get("points", 2)} for i in ideas],
+                "is_director": u["role"] == "director"}
+
+    @app.post("/api/kaizen")
+    async def kaizen(payload: dict, user: WebAppUser = Depends(current_user)):
+        u = await _registered_user(user)
+        text = (payload.get("text") or "").strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="Пустая идея")
+        idea_id = await db.create_idea(u["id"], text)
+        return {"ok": True, "id": idea_id}
 
     # ── KPI ───────────────────────────────────────────────
 
@@ -205,21 +386,6 @@ def create_app() -> FastAPI:
         return {"answer": await ask_claude(question)}
 
     return app
-
-
-def _task_json(t: dict) -> dict:
-    return {
-        "id": t["id"],
-        "type": t["type"],
-        "title": t.get("title") or t["type"],
-        "florist_name": t.get("florist_name", ""),
-        "date": t["date"],
-        "scheduled_time": t["scheduled_time"],
-        "status": t["status"],
-        "difficulty": t.get("difficulty") or "normal",
-        "mandatory": bool(t.get("mandatory")),
-        "require_photo": bool(t.get("require_photo")),
-    }
 
 
 def _item_json(item: dict, days: int) -> dict:

@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: #0e1621; color: #f5f5f5; width: 390px; padding: 12px;
+  }
+  .tabbar { display: flex; gap: 4px; margin-bottom: 12px; }
+  .tabbar span { flex: 1; text-align: center; font-size: 13px; padding: 8px 4px; border-radius: 10px; background: #182533; color: #7d8b99; white-space: nowrap; }
+  .tabbar span.on { background: #6c3fb5; color: #fff; }
+  .header { display: flex; justify-content: space-between; align-items: baseline; margin: 4px 2px 10px; }
+  .header h1 { font-size: 20px; }
+  .header .date { color: #7d8b99; font-size: 12.5px; }
+  .brief {
+    background: linear-gradient(135deg, #232f3f, #1a2433); border: 1px solid #2b3d52;
+    border-radius: 14px; padding: 12px 14px; font-size: 13px; line-height: 1.55; margin-bottom: 12px;
+  }
+  .brief b { font-size: 14px; }
+  .brief .nums { color: #b48ae0; font-weight: 700; }
+  .brief .disc { color: #ffc107; font-weight: 700; }
+  .filter { display: flex; gap: 6px; margin: 0 2px 6px; }
+  .filter span { font-size: 12px; padding: 5px 12px; border-radius: 16px; background: #182533; color: #7d8b99; }
+  .filter span.on { background: #6c3fb5; color: #fff; }
+  .section { color: #7d8b99; font-size: 11.5px; letter-spacing: .5px; text-transform: uppercase; margin: 14px 4px 8px; display: flex; justify-content: space-between; }
+  .card {
+    background: #182533; border-radius: 14px; padding: 11px 12px; margin-bottom: 8px;
+    display: flex; gap: 10px; align-items: center;
+  }
+  .card.overdue { border-left: 3px solid #ff5c5c; }
+  .chip { width: 9px; height: 9px; border-radius: 3px; flex-shrink: 0; }
+  .body { flex: 1; min-width: 0; }
+  .title { font-size: 14.5px; font-weight: 600; }
+  .meta { font-size: 11.5px; color: #7d8b99; margin-top: 3px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .badge { font-size: 10.5px; padding: 2px 7px; border-radius: 12px; font-weight: 600; }
+  .badge.deadline { background: #ff5c5c22; color: #ff8a8a; border: 1px solid #ff5c5c55; }
+  .badge.soon { background: #ffc10722; color: #ffd45c; border: 1px solid #ffc10755; }
+  .badge.pts { background: #6c3fb522; color: #b48ae0; border: 1px solid #6c3fb555; }
+  .badge.photo { background: #2b527822; color: #6fb3e8; border: 1px solid #2b527855; }
+  .badge.kind { background: #243442; color: #9fb3c8; border: 1px solid #3a4a5a; }
+  .donebtn {
+    width: 28px; height: 28px; border-radius: 50%; flex-shrink: 0;
+    border: 2px solid #4a7a5a; color: #81d48a; background: transparent;
+    display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 700;
+  }
+  .card.done .donebtn { background: #2e6b34; border-color: #2e6b34; color: #fff; }
+  .card.done .title { text-decoration: line-through; color: #5c7a7a; }
+  .progress { height: 4px; background: #243442; border-radius: 4px; margin: 2px 4px 10px; overflow: hidden; }
+  .progress i { display: block; height: 100%; width: 60%; background: #6c3fb5; border-radius: 4px; }
+  .who { color: #e8b48a; font-size: 11px; font-weight: 600; }
+</style>
+</head>
+<body>
+  <div class="tabbar"><span class="on">📋 День</span><span>🗓 Месяц</span><span>🌸 Витрина</span><span>📊 KPI</span></div>
+  <div class="header"><h1>Пятница, 11 декабря</h1><span class="date">смена до 21:00</span></div>
+
+  <div class="filter"><span class="on">👤 Я</span><span>👥 Вся смена</span></div>
+
+  <div class="brief">
+    <b>Доброе утро, Катя! ☀️</b><br>
+    🔄 Стандарты сегодня: <b>вода, топ-18, пост IG</b><br>
+    📋 Разовых задач: 2 · можно взять <span class="nums">6 баллов</span><br>
+    Дисциплина месяца: <span class="disc">84%</span> (цель ≥ 90%) · рейтинг: 31 б.
+  </div>
+
+  <div class="section"><span>🔴 Сейчас / просрочено</span><span>1</span></div>
+  <div class="card overdue">
+    <i class="chip" style="background:#4caf50"></i>
+    <div class="body">
+      <div class="title">Пересадить фаленопсисы (3 шт.)</div>
+      <div class="meta">
+        <span class="badge kind">📋 разовая</span>
+        <span class="badge deadline">⏰ до 12:00 · осталось 1 ч 20 мин</span>
+        <span class="badge pts">3 б.</span>
+        <span class="who">от директора</span>
+      </div>
+    </div>
+    <div class="donebtn">✓</div>
+  </div>
+
+  <div class="section"><span>🟡 По плану сегодня</span><span>3</span></div>
+  <div class="card">
+    <i class="chip" style="background:#3fa7c9"></i>
+    <div class="body">
+      <div class="title">Замена воды во всех вазах</div>
+      <div class="meta">
+        <span class="badge kind">🔄 стандарт</span>
+        <span class="badge soon">⏰ каждые 3–5 дней</span>
+        <span class="badge pts">2 б.</span>
+      </div>
+    </div>
+    <div class="donebtn">✓</div>
+  </div>
+  <div class="card">
+    <i class="chip" style="background:#8a5fd0"></i>
+    <div class="body">
+      <div class="title">Пост в IG: зимние букеты</div>
+      <div class="meta">
+        <span class="badge kind">🔄 стандарт · контент</span>
+        <span class="badge soon">⏰ до 15:00</span>
+        <span class="badge photo">📷 фото</span>
+        <span class="badge pts">2 б.</span>
+      </div>
+    </div>
+    <div class="donebtn">✓</div>
+  </div>
+  <div class="card">
+    <i class="chip" style="background:#8a8a8a"></i>
+    <div class="body">
+      <div class="title">Собрать заказ Марине И. — букет 3500</div>
+      <div class="meta">
+        <span class="badge kind">📋 разовая</span>
+        <span class="badge soon">⏰ отдать до 16:30</span>
+        <span class="badge pts">2 б.</span>
+      </div>
+    </div>
+    <div class="donebtn">✓</div>
+  </div>
+
+  <div class="section"><span>🟢 Когда-нибудь</span><span>1</span></div>
+  <div class="card" style="opacity:.8">
+    <i class="chip" style="background:#4a7fb5"></i>
+    <div class="body">
+      <div class="title">Разобрать подвал</div>
+      <div class="meta">
+        <span class="badge kind">📋 разовая</span>
+        <span class="badge pts">1 б.</span>
+        <span style="color:#7d8b99">без срока · из бэклога</span>
+      </div>
+    </div>
+    <div class="donebtn">✓</div>
+  </div>
+
+  <div class="section"><span>⚡ Внеплановые сегодня</span><span>+2 б.</span></div>
+  <div class="card done">
+    <i class="chip" style="background:#e8a13c"></i>
+    <div class="body">
+      <div class="title">Срочный букет — клиент зашёл в 11:40</div>
+      <div class="meta">
+        <span class="badge kind">⚡ внеплановая</span>
+        <span class="badge pts">+2 б.</span>
+        <span style="color:#7d8b99">зафиксировано после выполнения</span>
+      </div>
+    </div>
+    <div class="donebtn">✓</div>
+  </div>
+
+  <div class="section"><span>Выполнено сегодня</span><span>4/8</span></div>
+  <div class="progress"><i></i></div>
+</body>
+</html>

@@ -10,6 +10,53 @@ def miniapp_kb():
     ]])
 
 
+def task_kind_kb(is_director=True):
+    """Выбор вида задачи."""
+    buttons = [
+        [InlineKeyboardButton("📋 Разовая задача", callback_data="tkind:custom")],
+        [InlineKeyboardButton("🔄 Стандарт (постоянная, по расписанию)", callback_data="tkind:standard")],
+    ]
+    if is_director:
+        buttons.append([InlineKeyboardButton("⚡ Внеплановая (уже сделано — засчитать баллы)",
+                                             callback_data="tkind:adhoc")])
+    return InlineKeyboardMarkup(buttons)
+
+
+def task_target_kb(florists):
+    """Кому: конкретный флорист или тому, кто в смене."""
+    buttons = [[InlineKeyboardButton("👥 Кто в смене (по графику)", callback_data="ttarget:shift")]]
+    for f in florists:
+        buttons.append([InlineKeyboardButton(f"👤 {f['name']}", callback_data=f"ttarget:{f['id']}")])
+    return InlineKeyboardMarkup(buttons)
+
+
+def std_recurrence_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 Каждая смена (ежедневно)", callback_data="trec:daily")],
+        [InlineKeyboardButton("🔁 Каждые N дней (например, вода 3–5)", callback_data="trec:interval")],
+        [InlineKeyboardButton("📅 Числа месяца (например, 1 и 15)", callback_data="trec:monthdays")],
+        [InlineKeyboardButton("📆 Дни недели (например, пн и чт)", callback_data="trec:weekdays")],
+    ])
+
+
+def std_points_kb():
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("1 балл", callback_data="tstdpts:1"),
+        InlineKeyboardButton("2 балла", callback_data="tstdpts:2"),
+    ]])
+
+
+def std_category_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🧹 Уборка и обслуживание", callback_data="tstdcat:уборка"),
+         InlineKeyboardButton("💧 Вода", callback_data="tstdcat:вода")],
+        [InlineKeyboardButton("🎨 Контент", callback_data="tstdcat:контент"),
+         InlineKeyboardButton("📦 Инвентаризация", callback_data="tstdcat:инвентаризация")],
+        [InlineKeyboardButton("🔄 Ежедневные проверки", callback_data="tstdcat:ежедневные"),
+         InlineKeyboardButton("📋 Общее", callback_data="tstdcat:общее")],
+    ])
+
+
 def task_response_kb(task_id, task_type):
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("✅ Сделано", callback_data=f"task_done:{task_id}:{task_type}")],
@@ -151,6 +198,7 @@ def settings_main_kb():
         [InlineKeyboardButton("💼 Накладные расходы %", callback_data="setval:overhead_pct")],
         [InlineKeyboardButton("⏱ Время ожидания ответа", callback_data="setval:timeout_minutes")],
         [InlineKeyboardButton("👤 Флористы и график", callback_data="settings:florists")],
+        [InlineKeyboardButton("🏆 Норма баллов в месяц", callback_data="setval:monthly_points_norm")],
     ])
 
 
@@ -195,6 +243,7 @@ SETTING_LABELS = {
     "bouquet_max_days":          "день разбора букета (напр. 6)",
     "composition_check_days":    "день разбора композиции (напр. 4)",
     "overhead_pct":              "процент накладных расходов (напр. 25)",
+    "monthly_points_norm":       "норма баллов в месяц (напр. 40)",
 }
 
 
@@ -269,4 +318,11 @@ def late_ack_kb(florist_id, late_min):
 def task_ack_kb(task_id):
     return InlineKeyboardMarkup([[
         InlineKeyboardButton("✅ Ознакомлена", callback_data=f"task_ack:{task_id}")
+    ]])
+
+
+def idea_rate_kb(idea_id):
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Принять (+2 б.)", callback_data=f"idea:accept:{idea_id}"),
+        InlineKeyboardButton("❌ Отклонить", callback_data=f"idea:reject:{idea_id}"),
     ]])

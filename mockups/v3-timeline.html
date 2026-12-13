@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: #0e1621; color: #f5f5f5; width: 390px; padding: 12px;
+  }
+  .tabbar { display: flex; gap: 4px; margin-bottom: 12px; }
+  .tabbar span { flex: 1; text-align: center; font-size: 13px; padding: 8px 4px; border-radius: 10px; background: #182533; color: #7d8b99; white-space: nowrap; }
+  .tabbar span.on { background: #6c3fb5; color: #fff; }
+  h1 { font-size: 20px; margin: 4px 2px 2px; }
+  .sub { color: #7d8b99; font-size: 12px; margin: 0 2px 12px; }
+
+  .pin {
+    background: #3d2327; border: 1px solid #ff5c5c55; border-radius: 12px;
+    padding: 10px 12px; margin-bottom: 12px; font-size: 13px;
+  }
+  .pin .t { font-weight: 700; color: #ff8a8a; }
+  .pin .m { color: #c9a0a0; font-size: 11.5px; margin-top: 2px; }
+  .pin .m b { color: #b48ae0; }
+
+  .grid { display: flex; gap: 0; }
+  .hours { width: 44px; flex-shrink: 0; }
+  .hour { height: 52px; font-size: 11px; color: #7d8b99; padding-top: 2px; }
+  .lane { flex: 1; position: relative; }
+  .lane .line { height: 52px; border-top: 1px solid #1c2733; }
+  .nowline { position: relative; border-top: 2px solid #b48ae0; margin-top: -1px; z-index: 3; }
+  .nowline::before {
+    content: 'сейчас 13:05'; position: absolute; right: 0; top: -18px;
+    font-size: 10.5px; color: #b48ae0; background: #0e1621; padding: 0 4px;
+  }
+  .block {
+    position: absolute; left: 6px; right: 6px; border-radius: 10px;
+    padding: 7px 10px; font-size: 12px; overflow: hidden; z-index: 2;
+  }
+  .block .bt { font-weight: 700; font-size: 13px; }
+  .block .bm { color: #ffffffaa; font-size: 10.5px; margin-top: 2px; }
+  .block .bm b { color: #e8d8ff; }
+  .b-red { background: linear-gradient(135deg, #a33, #7a2530); border: 1px solid #ff5c5c66; }
+  .b-yel { background: linear-gradient(135deg, #8a6d1a, #6d5514); border: 1px solid #ffc10755; }
+  .b-blu { background: linear-gradient(135deg, #2b5278, #1c3d5a); border: 1px solid #6fb3e855; }
+  .b-grn { background: linear-gradient(135deg, #2e6b34, #215024); border: 1px solid #4caf5055; }
+  .b-cyan { background: linear-gradient(135deg, #1f5c6b, #174550); border: 1px solid #3fa7c955; }
+  .b-grey { background: #1c2733; border: 1px solid #3a4a5a; }
+  .free {
+    position: absolute; right: 8px; border: 1.5px dashed #3a4a5a; border-radius: 10px;
+    color: #7d8b99; font-size: 11px; padding: 5px 10px; background: #0e1621cc; z-index: 2;
+  }
+  .summary {
+    display: flex; gap: 6px; margin-top: 14px;
+  }
+  .summary div {
+    flex: 1; background: #182533; border-radius: 10px; padding: 8px 6px;
+    text-align: center; font-size: 11px; color: #7d8b99;
+  }
+  .summary b { display: block; font-size: 14px; color: #f5f5f5; margin-bottom: 2px; }
+  .summary .pts b { color: #b48ae0; }
+  .summary .disc b { color: #ffc107; }
+  .legend { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; font-size: 10.5px; color: #7d8b99; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 4px; }
+</style>
+</head>
+<body>
+  <div class="tabbar"><span class="on">🕐 День</span><span>📋 Задачи</span><span>🗓 Месяц</span><span>🌸 Витрина</span></div>
+  <h1>Мой день</h1>
+  <div class="sub">Пятница 11.12 · смена 10:00–21:00 · Катя · 4 из 8 закрыто</div>
+
+  <div class="pin">
+    <div class="t">🔴 Пересадить фаленопсисы — до 12:00, просрочено!</div>
+    <div class="m">разовая · <b>3 б.</b> · эскалация директору через 40 мин</div>
+  </div>
+
+  <div class="grid">
+    <div class="hours">
+      <div class="hour">10:00</div><div class="hour">11:00</div><div class="hour">12:00</div>
+      <div class="hour">13:00</div><div class="hour">14:00</div><div class="hour">15:00</div>
+      <div class="hour">16:00</div><div class="hour">17:00</div><div class="hour">18:00</div>
+    </div>
+    <div class="lane">
+      <div class="line"></div>
+      <div class="block b-grn" style="top:2px;height:100px">
+        <div class="bt">☑ Открытие · чек · поставка</div>
+        <div class="bm">10:00–12:00 · 🔄 стандарт · +2 б.</div>
+      </div>
+      <div class="line"></div>
+      <div class="line"></div>
+      <div class="nowline" style="top:157px"></div>
+      <div class="line"></div>
+      <div class="block b-yel" style="top:208px;height:50px">
+        <div class="bt">Замена воды + Пост IG</div>
+        <div class="bm">14:00 · 🔄 стандарты · +4 б.</div>
+      </div>
+      <div class="line"></div>
+      <div class="block b-blu" style="top:262px;height:100px">
+        <div class="bt">Заказ Марине И. — букет 3500</div>
+        <div class="bm">📋 разовая · отдать до 16:30 · <b>2 б.</b></div>
+      </div>
+      <div class="free" style="top:368px">＋ свободно</div>
+      <div class="line"></div>
+      <div class="line"></div>
+      <div class="line"></div>
+      <div class="line"></div>
+      <div class="block b-cyan" style="top:420px;height:48px">
+        <div class="bt">Витрина композиций — фото</div>
+        <div class="bm">18:00 · 🔄 стандарт · 2 б.</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="summary">
+    <div><b>4/8</b>закрыто</div>
+    <div class="pts"><b>+9 б.</b>взято сегодня</div>
+    <div><b>6 б.</b>можно взять</div>
+    <div class="disc"><b>84%</b>дисциплина</div>
+  </div>
+
+  <div class="legend">
+    <span><i style="background:#a33"></i> просрочено</span>
+    <span><i style="background:#8a6d1a"></i> стандарт</span>
+    <span><i style="background:#2b5278"></i> разовая</span>
+    <span><i style="background:#2e6b34"></i> выполнено</span>
+  </div>
+</body>
+</html>

@@ -2140,6 +2140,8 @@ DEMO_TEMPLATES = [
 async def cmd_seed_demo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Наполняет систему демо-данными (стандарты + история месяца). Только директор."""
     if not await is_director(update.effective_user.id):
+        await update.message.reply_text("⛔ Команда только для директора. Ваш аккаунт не найден как директор — напишите /start.")
+        log.warning(f"seed_demo отклонён: user {update.effective_user.id}")
         return
     import random
     from datetime import date as _d, timedelta as _td
@@ -2147,6 +2149,7 @@ async def cmd_seed_demo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     rng = random.Random(42)
 
     await update.message.reply_text("Создаю демо-данные: стандарты, история месяца, задачи…")
+    log.info(f"[seed_demo] старт от user {update.effective_user.id}")
 
     # 1. Шаблоны
     existing = {t["title"] for t in await db.get_templates(active_only=False)}
@@ -2231,6 +2234,7 @@ async def cmd_seed_demo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "• 🎯 Стандарты — дисциплина и прогресс по каждому\n\n"
         "Завтра флористам придут реальные уведомления по стандартам в 11:00–20:00. "
         "Убрать демо-данные: /clear_demo")
+    log.info("[seed_demo] завершено")
 
 
 async def cmd_clear_demo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):

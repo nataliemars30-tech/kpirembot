@@ -1,27 +1,47 @@
-/* REN Florist App — Mini App frontend: День (v1) · Месяц (v4) · Стандарты (v6) */
+/* REN flowers — Mini App: День · Заказы · Календарь · Прогресс */
 const tg = window.Telegram?.WebApp;
 tg?.ready();
 tg?.expand();
+tg?.setHeaderColor?.("#f6f4f1");
+tg?.setBackgroundColor?.("#f6f4f1");
 
 const initData = tg?.initData || "";
-const headers = { "X-Init-Data": initData, "Content-Type": "application/json" };
+const H = { "X-Init-Data": initData, "Content-Type": "application/json" };
 
 let ME = null;
-let currentMonth = null;   // "YYYY-MM"
-let monthFilter = 0;       // florist_id или 0 = все
-let taskKind = "custom";
 
-const CAT_COLORS = {
-  "уборка": "#4caf50", "вода": "#3fa7c9", "контент": "#8a5fd0",
-  "инвентаризация": "#ffc107", "ежедневные": "#4a7fb5", "общее": "#7d8b99",
+const BONUS_STEPS = [
+  { rub: 500,  pts: 15,  name: "Росток" },
+  { rub: 1000, pts: 30,  name: "Побег" },
+  { rub: 1500, pts: 45,  name: "Стебель" },
+  { rub: 2000, pts: 60,  name: "Лист" },
+  { rub: 2500, pts: 75,  name: "Бутон" },
+  { rub: 3000, pts: 90,  name: "Цветок" },
+  { rub: 3500, pts: 105, name: "Соцветие" },
+  { rub: 4000, pts: 120, name: "Композиция" },
+  { rub: 4500, pts: 135, name: "Мастерская" },
+  { rub: 5000, pts: 150, name: "Полный расцвет" },
+];
+
+const state = {
+  tab: "day",
+  role: "all",          // 'all' | 'my' | florist_id
+  selectedDay: null,    // 'YYYY-MM-DD'
+  calendarMode: "month",
+  calCellHeight: 92,
+  tasks: [],            // на выбранный день
+  sales: [],
+  statsCache: {},
 };
-const catColor = (c) => CAT_COLORS[c] || CAT_COLORS["общее"];
+
+// ── Утилиты ───────────────────────────────────────────────
 
 async function api(path, options = {}) {
-  const res = await fetch(path, { ...options, headers });
+  const res = await fetch(path, { ...options, headers: H });
   if (res.status === 401 || res.status === 403) {
-    document.querySelector("main").innerHTML =
-      `<div class="empty">Нужно открыть приложение из Telegram.<br>Новый сотрудник — напишите боту /start.</div>`;
+    document.body.innerHTML =
+      `<div style="max-width:400px;margin:60px auto;text-align:center;color:#767068;font-family:sans-serif">` +
+      `Откройте приложение из Telegram.<br>Новый сотрудник — напишите боту /start.</div>`;
     throw new Error("auth");
   }
   if (!res.ok) {
@@ -31,503 +51,887 @@ async function api(path, options = {}) {
   return res.json();
 }
 
-function el(tag, cls, text) {
-  const e = document.createElement(tag);
-  if (cls) e.className = cls;
-  if (text !== undefined) e.textContent = text;
-  return e;
+const fmt = (n) => (n || 0).toLocaleString("ru-RU");
+function dayLabel(ds) {
+  const d = new Date(ds + "T00:00:00");
+  return d.toLocaleDateString("ru-RU", { weekday: "long", day: "numeric", month: "long" });
+}
+function shortDay(ds) {
+  const d = new Date(ds + "T00:00:00");
+  return d.toLocaleDateString("ru-RU", { day: "numeric", month: "long" });
+}
+function addDays(ds, n) {
+  const d = new Date(ds + "T00:00:00");
+  d.setDate(d.getDate() + n);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+function esc(s) { return String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+
+function getBaseCap(pct) {
+  if (pct >= 95) return 5000;
+  if (pct >= 85) return 3500;
+  if (pct >= 75) return 2000;
+  return 0;
+}
+function rawBonusByPoints(points) {
+  let bonus = 0;
+  for (const s of BONUS_STEPS) if (points >= s.pts) bonus = s.rub;
+  return bonus;
+}
+function saleMins(price) { return 15 + Math.round((price || 0) / 300); }
+
+// назначение срочности карточки
+function urgencyOf(t) {
+  if (t.kind === "adhoc") return { label: "⚡ Внеплан", cls: "urg-idea" };
+  if (t.mandatory || t.overdue) return { label: "Сегодня !", cls: "urg-today" };
+  if (t.difficulty === "light") return { label: "Окно", cls: "urg-win" };
+  return { label: "Важно", cls: "urg-imp" };
 }
 
-// ── Табы ──────────────────────────────────────────────────
-
-const TITLES = { day: "День", month: "Месяц", standards: "Стандарты", vitrina: "Витрина", kpi: "KPI", ai: "AI" };
-const LOADERS = { day: loadDay, month: loadMonth, standards: loadStandards, vitrina: loadVitrina, kpi: loadKpi };
-
-document.querySelectorAll(".tab").forEach(btn => {
-  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
-});
-
-function switchTab(name) {
-  document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
-  document.querySelectorAll(".tab-page").forEach(p => p.classList.toggle("hidden", p.id !== `tab-${name}`));
-  document.getElementById("page-title").textContent = TITLES[name] || "REN";
-  LOADERS[name]?.();
+function isWorkingDay(fid, ds) {
+  const fl = (ME.florists || []).find(f => f.id === fid);
+  if (!fl || !fl.schedule_start) return true;
+  const start = fl.schedule_start;
+  const a = new Date(start + "T00:00:00"), b = new Date(ds + "T00:00:00");
+  const diff = Math.round((b - a) / 86400000);
+  return diff >= 0 && diff % 2 === 0;
 }
 
-// ── ДЕНЬ (v1) ─────────────────────────────────────────────
-
-async function loadDay() {
-  const data = await api("/api/tasks");
-  const box = document.getElementById("day-content");
-  box.innerHTML = "";
-
-  // Брифинг
-  const b = data.briefing;
-  const brief = document.getElementById("day-brief");
-  brief.classList.remove("hidden");
-  brief.innerHTML =
-    `<b>${greet()}, ${ME.name}! ${new Date(data.date + "T00:00:00").toLocaleDateString("ru-RU", { weekday: "long", day: "numeric", month: "long" })}</b><br>` +
-    `🔄 Стандарты сегодня: <b>${b.standards.length ? b.standards.join(", ") : "нет"}</b><br>` +
-    `📋 Открыто задач: ${b.open_count} · можно взять <span class="pts">${b.points_open} б.</span><br>` +
-    `Дисциплина месяца: <span class="disc">${b.discipline.pct}%</span> · рейтинг: ${b.rating} б.`;
-
-  const kinds = ["standard", "custom", "project"];
-  const q = data.quadrants;
-
-  const addSection = (title, tasks, cls) => {
-    if (!tasks.length) return;
-    const sec = el("div", "section");
-    sec.append(el("span", null, title), el("span", null, String(tasks.length)));
-    box.appendChild(sec);
-    tasks.forEach(t => box.appendChild(taskCard(t)));
-  };
-
-  addSection("🔴 Сейчас / просрочено", q.now);
-  addSection("🟡 По плану", q.today);
-  addSection("🟢 Когда-нибудь", q.later);
-
-  const adhoc = data.day_tasks.filter(t => t.kind === "adhoc");
-  if (adhoc.length) {
-    const sec = el("div", "section");
-    sec.append(el("span", null, "⚡ Внеплановые"), el("span", null, `+${adhoc.reduce((s, t) => s + t.points, 0)} б.`));
-    box.appendChild(sec);
-    adhoc.forEach(t => box.appendChild(taskCard(t, true)));
-  }
-
-  const doneToday = data.day_tasks.filter(t => t.done && kinds.includes(t.kind) || t.kind === "adhoc" && t.done);
-  const doneList = data.day_tasks.filter(t => t.done);
-  if (doneList.length) {
-    const sec = el("div", "section");
-    sec.append(el("span", null, "✓ Выполнено"), el("span", null, String(doneList.length)));
-    box.appendChild(sec);
-    doneList.forEach(t => box.appendChild(taskCard(t)));
-  }
-  if (!box.children.length) box.appendChild(el("div", "empty", "Задач на сегодня нет 🌸"));
+function openModal(html) {
+  document.getElementById("modalSheet").innerHTML = html;
+  document.getElementById("modalBackdrop").classList.add("open");
 }
+function closeModal() { document.getElementById("modalBackdrop").classList.remove("open"); }
 
-function greet() {
-  const h = new Date().getHours();
-  return h < 12 ? "Доброе утро" : h < 18 ? "Добрый день" : "Добрый вечер";
-}
+// ── Шапка и роли ──────────────────────────────────────────
 
-function taskCard(t, noActions = false) {
-  const card = el("div", `task${t.done ? " done" : ""}${t.overdue ? " overdue" : ""}`);
-  const chip = el("i", "chip");
-  chip.style.background = catColor(t.category);
-  const body = el("div", "body");
-  body.appendChild(el("div", "nm", t.title));
-  const meta = el("div", "meta");
-  const kindBadge = el("span", "badge", `${t.kind === "standard" ? "🔄" : t.kind === "adhoc" ? "⚡" : "📋"} ${t.kind_label}`);
-  meta.appendChild(kindBadge);
-  if (t.mandatory) meta.appendChild(el("span", "badge dl", "🔴 день в день"));
-  if (t.overdue) meta.appendChild(el("span", "badge dl", `⏰ ${t.scheduled_time} · просрочено`));
-  else if (t.kind === "standard") meta.appendChild(el("span", "badge soon", `⏰ ${t.scheduled_time}`));
-  else if (t.kind !== "adhoc") meta.appendChild(el("span", "badge soon", `⏰ ${t.date === ME.today ? "" : t.date.slice(8) + "." + t.date.slice(5, 7) + " "}${t.scheduled_time}`));
-  if (t.require_photo) meta.appendChild(el("span", "badge", "📷"));
-  if (t.points) meta.appendChild(el("span", "badge pts", `${t.points} б.`));
-  if (ME.role === "director" && t.florist_name) meta.appendChild(el("span", "badge", `👤 ${t.florist_name}`));
-  body.appendChild(meta);
-  card.append(chip, body);
+function renderHeader() {
+  document.getElementById("currentDateLabel").textContent =
+    dayLabel(state.selectedDay || ME.today);
+  document.getElementById("on-shift").textContent =
+    ME.on_shift?.length ? "На смене: " + ME.on_shift.join(", ") : "Смена не открыта";
 
-  if (!t.done && !noActions && (t.kind === "custom" || t.kind === "standard")) {
-    const btn = el("button", "donebtn", "✓");
-    btn.onclick = async () => {
-      try {
-        const r = await api(`/api/tasks/${t.id}/status`, { method: "POST", body: JSON.stringify({ action: "done" }) });
-        tg?.HapticFeedback?.notificationOccurred("success");
-        if (t.points) tg?.showAlert?.(`+${t.points} б. · рейтинг месяца: ${r.rating_total}`);
-        loadDay();
-      } catch (e) { tg?.showAlert?.(e.message); }
-    };
-    card.appendChild(btn);
-  } else if (t.done) {
-    card.appendChild(el("button", "donebtn", "✓"));
-  }
-  return card;
-}
-
-// ── Форма постановки задачи ───────────────────────────────
-
-function setupTaskForm() {
-  document.getElementById("show-task-form").onclick = () => {
-    document.getElementById("task-form").classList.toggle("hidden");
-    document.getElementById("show-task-form").classList.toggle("hidden");
-  };
-  document.getElementById("tf-cancel").onclick = () => {
-    document.getElementById("task-form").classList.add("hidden");
-    document.getElementById("show-task-form").classList.remove("hidden");
-  };
-
-  if (ME.role === "director") {
-    const sel = document.getElementById("tf-florist");
-    sel.innerHTML = "";
-    sel.appendChild(new Option("👥 Кто в смене (по графику)", "shift"));
-    ME.florists.forEach(f => sel.appendChild(new Option(`👤 ${f.name}`, f.id)));
-  } else {
-    document.getElementById("tf-target-row").classList.add("hidden");
-  }
-  document.getElementById("tf-date").value = ME.today;
-
-  document.querySelectorAll(".kind-btn").forEach(b => {
-    b.onclick = () => {
-      document.querySelectorAll(".kind-btn").forEach(x => x.classList.toggle("on", x === b));
-      taskKind = b.dataset.kind;
-      document.getElementById("tf-custom-fields").classList.toggle("hidden", taskKind !== "custom");
-      document.getElementById("tf-standard-fields").classList.toggle("hidden", taskKind !== "standard");
-      document.getElementById("tf-adhoc-fields").classList.toggle("hidden", taskKind !== "adhoc");
-      document.getElementById("tf-title").placeholder =
-        taskKind === "standard" ? "Название стандарта, например: Замена воды" :
-        taskKind === "adhoc" ? "Что уже сделано, например: Срочный букет клиенту" :
-        "Описание (списком — каждая с новой строки)";
-    };
-  });
-
-  const recSel = document.getElementById("tf-recurrence");
-  const recVal = document.getElementById("tf-rec-value");
-  const recPlaceholders = {
-    interval: "Интервал: 3 или 3-5",
-    monthdays: "Числа: 1,15",
-    weekdays: "Дни: 0,3 (0=пн … 6=вс) или пн,чт",
-  };
-  const updateRec = () => {
-    const v = recSel.value;
-    recVal.classList.toggle("hidden", v === "daily");
-    recVal.placeholder = recPlaceholders[v] || "";
-  };
-  recSel.onchange = updateRec;
-  updateRec();
-
-  document.getElementById("tf-submit").onclick = async () => {
-    const title = document.getElementById("tf-title").value.trim();
-    if (!title) { tg?.showAlert?.("Введите описание"); return; }
-    const body = { kind: taskKind, title };
-    if (ME.role === "director") body.assigned_to = document.getElementById("tf-florist").value;
-
-    if (taskKind === "custom") {
-      body.date = document.getElementById("tf-date").value;
-      body.scheduled_time = document.getElementById("tf-time").value;
-      body.difficulty = document.getElementById("tf-difficulty").value;
-      body.mandatory = document.getElementById("tf-mandatory").checked;
-      body.require_photo = document.getElementById("tf-photo").checked;
-    } else if (taskKind === "standard") {
-      body.category = document.getElementById("tf-category").value;
-      body.scheduled_time = document.getElementById("tf-std-time").value;
-      body.points = +document.getElementById("tf-points").value;
-      const rtype = recSel.value;
-      const raw = recVal.value.trim();
-      let value = null;
-      if (rtype === "interval") {
-        const m = raw.match(/^(\d{1,2})(?:\s*[-–]\s*(\d{1,2}))?$/);
-        if (!m) { tg?.showAlert?.("Интервал: 3 или 3-5"); return; }
-        value = Math.round((+m[1] + +(m[2] || m[1])) / 2);
-      } else if (rtype === "monthdays") {
-        value = raw.split(",").map(s => parseInt(s.trim(), 10)).filter(n => n >= 1 && n <= 31);
-        if (!value.length) { tg?.showAlert?.("Числа месяца: 1,15"); return; }
-      } else if (rtype === "weekdays") {
-        const names = { "пн": 0, "вт": 1, "ср": 2, "чт": 3, "пт": 4, "сб": 5, "вс": 6 };
-        value = raw.split(",").map(s => {
-          s = s.trim().toLowerCase();
-          if (s in names) return names[s];
-          const n = parseInt(s, 10);
-          return Number.isInteger(n) && n >= 0 && n <= 6 ? n : NaN;
-        }).filter(n => !Number.isNaN(n));
-        if (!value.length) { tg?.showAlert?.("Дни недели: пн,чт или 0,3"); return; }
-      }
-      body.recurrence = { type: rtype };
-      if (rtype === "interval") body.recurrence.days = value;
-      if (rtype === "monthdays") body.recurrence.monthdays = value;
-      if (rtype === "weekdays") body.recurrence.weekdays = value;
-    } else if (taskKind === "adhoc") {
-      body.points = +document.getElementById("tf-adhoc-points").value;
-    }
-
-    try {
-      await api("/api/tasks", { method: "POST", body: JSON.stringify(body) });
-      tg?.HapticFeedback?.notificationOccurred("success");
-      document.getElementById("tf-title").value = "";
-      document.getElementById("task-form").classList.add("hidden");
-      document.getElementById("show-task-form").classList.remove("hidden");
-      tg?.showAlert?.(taskKind === "standard" ? "✅ Стандарт создан — задачи будут появляться сами" : "✅ Готово");
-      loadDay();
-    } catch (e) { tg?.showAlert?.(e.message); }
-  };
-}
-
-// ── МЕСЯЦ (v4) ────────────────────────────────────────────
-
-function monthKey(d) { return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`; }
-
-function setupMonthNav() {
-  document.getElementById("mn-prev").onclick = () => {
-    const [y, m] = currentMonth.split("-").map(Number);
-    currentMonth = monthKey(new Date(y, m - 2, 1));
-    loadMonth();
-  };
-  document.getElementById("mn-next").onclick = () => {
-    const [y, m] = currentMonth.split("-").map(Number);
-    currentMonth = monthKey(new Date(y, m, 1));
-    loadMonth();
-  };
-  if (ME.role === "director") {
-    const f = document.getElementById("mn-filter");
-    f.classList.remove("hidden");
-    f.innerHTML = "";
-    const all = el("button", "filter-pill on", "Все");
-    all.onclick = () => { monthFilter = 0; setFilter(f, all); loadMonth(); };
-    f.appendChild(all);
-    ME.florists.forEach(fl => {
-      const b = el("button", "filter-pill", fl.name);
-      b.onclick = () => { monthFilter = fl.id; setFilter(f, b); loadMonth(); };
-      f.appendChild(b);
-    });
-  }
-}
-
-function setFilter(container, activeBtn) {
-  container.querySelectorAll(".filter-pill").forEach(b => b.classList.toggle("on", b === activeBtn));
-}
-
-async function loadMonth() {
-  if (!currentMonth) currentMonth = ME.today.slice(0, 7);
-  const [y, m] = currentMonth.split("-").map(Number);
-  document.getElementById("mn-title").textContent =
-    new Date(y, m - 1, 1).toLocaleDateString("ru-RU", { month: "long", year: "numeric" });
-
-  const q = monthFilter ? `&florist_id=${monthFilter}` : "";
-  const data = await api(`/api/month?month=${currentMonth}${q}`);
-  const done = data.done, total = data.total;
-  document.getElementById("mn-summary").innerHTML =
-    `выполнено <b>${done} из ${total}</b> · до конца месяца ${daysLeft(y, m)} дн.`;
-
-  const wd = document.getElementById("mn-wd");
-  wd.innerHTML = "";
-  ["ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ", "ВС"].forEach(d => wd.appendChild(el("span", null, d)));
-
-  const grid = document.getElementById("mn-grid");
-  grid.innerHTML = "";
-  const first = new Date(y, m - 1, 1);
-  const startOffset = (first.getDay() + 6) % 7;
-  const dim = new Date(y, m, 0).getDate();
-
-  const prevDim = new Date(y, m - 1, 0).getDate();
-  for (let i = startOffset - 1; i >= 0; i--) grid.appendChild(dayCell(prevDim - i, true));
-  for (let d = 1; d <= dim; d++) {
-    const ds = `${currentMonth}-${String(d).padStart(2, "0")}`;
-    grid.appendChild(dayCell(d, false, ds, data.days[ds] || []));
-  }
-  const totalCells = startOffset + dim;
-  for (let d = 1; totalCells + d <= Math.ceil(totalCells / 7) * 7; d++) grid.appendChild(dayCell(d, true));
-
-  const panel = document.getElementById("mn-day-panel");
-  panel.classList.add("hidden");
-}
-
-function daysLeft(y, m) {
-  const now = new Date();
-  return new Date(y, m, 0).getDate() - now.getDate() + 1;
-}
-
-function dayCell(num, off, dateStr, tasks = []) {
-  const c = el("div", `day${off ? " off" : ""}${dateStr === ME.today ? " today" : ""}`);
-  c.appendChild(el("span", "dnum", String(num)));
-  tasks.slice(0, 3).forEach(t => {
-    const tag = el("div", `tl ${t.category}${t.done ? " done" : ""}`, t.title);
-    c.appendChild(tag);
-  });
-  if (tasks.length > 3) c.appendChild(el("div", "tl", `+${tasks.length - 3} ещё`));
-  if (!off) c.onclick = () => showDayPanel(dateStr, tasks);
-  return c;
-}
-
-function showDayPanel(dateStr, tasks) {
-  const panel = document.getElementById("mn-day-panel");
-  panel.classList.remove("hidden");
-  const d = new Date(dateStr + "T00:00:00");
-  panel.innerHTML = `<h3>${d.toLocaleDateString("ru-RU", { weekday: "long", day: "numeric", month: "long" })}</h3>`;
-  if (!tasks.length) {
-    panel.appendChild(el("div", "empty", "Задач нет"));
+  const bar = document.getElementById("roleBar");
+  if (ME.role !== "director") {
+    bar.classList.add("hidden");
+    if (state.role === "all" || state.role === "my") state.role = "florist";
     return;
   }
-  tasks.forEach(t => {
-    const row = el("div", `daypanel-task${t.done ? " done" : ""}`);
-    const chip = el("i", "chip");
-    chip.style.background = catColor(t.category);
-    row.appendChild(chip);
-    row.appendChild(el("span", "nm", t.title));
-    const who = el("span", "who", `${t.kind_label} · ${t.scheduled_time}${t.points ? " · " + t.points + " б." : ""}`);
-    row.appendChild(who);
-    if (!t.done && (t.kind === "custom" || t.kind === "standard")) {
-      const btn = el("button", "donebtn", "✓");
-      btn.onclick = async () => {
-        await api(`/api/tasks/${t.id}/status`, { method: "POST", body: JSON.stringify({ action: "done" }) });
-        tg?.HapticFeedback?.notificationOccurred("success");
-        loadMonth();
-      };
-      row.appendChild(btn);
+  const names = { all: "Все", my: "Мои" };
+  let html = `<button class="role-btn ${state.role === "all" ? "active" : ""}" data-role="all">Все</button>`;
+  html += `<button class="role-btn ${state.role === "my" ? "active" : ""}" data-role="my">Мои</button>`;
+  for (const f of ME.florists) {
+    const active = String(state.role) === String(f.id);
+    const on = ME.on_shift?.includes(f.name) ? `<span class="on-dot"></span>` : "";
+    html += `<button class="role-btn ${active ? "active" : ""}" data-role="${f.id}">${esc(f.name)} ${on}</button>`;
+  }
+  bar.innerHTML = html;
+  bar.querySelectorAll(".role-btn").forEach(b => {
+    b.onclick = () => { state.role = b.dataset.role === "my" ? "my" : b.dataset.role; render(); };
+  });
+}
+
+function roleFloristId() {
+  // id флориста для текущей роли (или null)
+  if (state.role === "all" || state.role === "my") return null;
+  return parseInt(state.role, 10);
+}
+
+// ── Загрузка данных ───────────────────────────────────────
+
+async function loadDayData() {
+  const ds = state.selectedDay;
+  const data = await api(`/api/tasks?date=${ds}`);
+  let tasks = data.day_tasks.filter(t => ["standard", "custom", "project", "adhoc"].includes(t.kind));
+  const fid = roleFloristId();
+  if (state.role === "my") tasks = tasks.filter(t => t.florist_id === ME.id || t.visibility === "private");
+  else if (fid) tasks = tasks.filter(t => t.florist_id === fid);
+  tasks = tasks.filter(t => fid && !isWorkingDay(fid, ds) ? false : true);
+  tasks.sort((a, b) => Number(a.done) - Number(b.done) || a.scheduled_time.localeCompare(b.scheduled_time));
+  state.tasks = tasks;
+
+  const sdata = await api(`/api/sales?date=${ds}`);
+  state.sales = fid ? sdata.sales.filter(s => s.florist_id === fid) : sdata.sales;
+
+  state.statsCache = {};
+}
+
+async function loadStats(fid) {
+  if (!state.statsCache[fid]) state.statsCache[fid] = await api(`/api/stats?florist_id=${fid}`);
+  return state.statsCache[fid];
+}
+
+// ── ВИД: День ─────────────────────────────────────────────
+
+async function renderDay() {
+  const container = document.getElementById("viewContainer");
+  const ds = state.selectedDay;
+  const fid = roleFloristId();
+  const isFlorist = ME.role !== "director" || !!fid;
+
+  await loadDayData();
+
+  const tasks = state.tasks;
+  const doneCount = tasks.filter(t => t.done).length;
+  const pctDone = tasks.length ? Math.round((doneCount / tasks.length) * 100) : 0;
+  const taskMins = tasks.reduce((a, t) => a + (t.duration_min || 30), 0);
+  const salesMins = state.sales.reduce((a, s) => a + saleMins(s.price), 0);
+  const planHours = ((taskMins + salesMins) / 60).toFixed(1).replace(".0", "");
+
+  let headerHtml = "";
+  if (!isFlorist) {
+    headerHtml = `
+      <div class="card summary-compact">
+        <div>
+          <div class="summary-stat-label">Выполнено задач</div>
+          <div class="summary-stat-val">${doneCount} из ${tasks.length} (${pctDone}%)</div>
+        </div>
+        <div style="text-align:right">
+          <div class="summary-stat-label">План по времени</div>
+          <div class="summary-stat-val">${planHours} ч</div>
+        </div>
+      </div>`;
+  } else {
+    const stats = await loadStats(fid || ME.id);
+    const p = stats.points, base = stats.base;
+    const basePct = base.total ? Math.round((base.done / base.total) * 100) : 100;
+    const cap = getBaseCap(basePct);
+    const bonus = Math.min(rawBonusByPoints(p.total), cap);
+
+    const shiftMins = 660, breakMins = 60;
+    const tPct = Math.min(60, Math.round((taskMins / shiftMins) * 100));
+    const sPct = Math.min(30, Math.round((salesMins / shiftMins) * 100));
+    const bPct = Math.round((breakMins / shiftMins) * 100);
+
+    headerHtml = `
+      <div class="card">
+        <div class="shift-top-grid">
+          <div class="mini-box">
+            <div class="summary-stat-label">Премия (${esc(stats.florist)})</div>
+            <div class="summary-stat-val">${fmt(bonus)} ₽</div>
+            <div class="summary-stat-label">потолок базы: ${fmt(cap)} ₽ (${basePct}%)</div>
+          </div>
+          <div class="mini-box">
+            <div class="summary-stat-label">Задачи выполнено</div>
+            <div class="summary-stat-val">${doneCount} из ${tasks.length} (${pctDone}%)</div>
+            <div class="summary-stat-label">план дел: ${planHours} ч</div>
+          </div>
+        </div>
+        <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;">
+          <span>Смена 11 ч</span><span>Задачи ${taskMins} мин · Продажи ${salesMins} мин · Перерыв 1 ч</span>
+        </div>
+        <div class="shift-timeline-bar">
+          <div class="bar-tasks" style="width:${tPct}%"></div>
+          <div class="bar-sales" style="width:${sPct}%"></div>
+          <div class="bar-break" style="width:${bPct}%"></div>
+        </div>
+        <div class="legend-inline">
+          <span class="legend-item"><span class="sq" style="background:var(--task-bar)"></span>Задачи</span>
+          <span class="legend-item"><span class="sq" style="background:var(--sale-bar)"></span>Продажи (по сумме)</span>
+          <span class="legend-item"><span class="sq" style="background:var(--break-bar)"></span>Перерыв 1 ч</span>
+        </div>
+        ${state.sales.length ? `
+          <div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--line);">
+            <div class="summary-stat-label" style="margin-bottom:4px;">Продажи за смену</div>
+            ${state.sales.map(s => `
+              <div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0;">
+                <span><span class="sq" style="background:var(--sale-bar);margin-right:6px;"></span>${esc(s.kind)} №${s.id} (${fmt(s.price)} ₽)</span>
+                <span style="color:var(--muted);font-weight:600;">~${saleMins(s.price)} мин</span>
+              </div>`).join("")}
+          </div>` : ""}
+      </div>`;
+  }
+
+  let tasksHtml = "";
+  if (!tasks.length) {
+    tasksHtml = `<div class="empty-state">${isFlorist && fid && !isWorkingDay(fid, ds) ? "Выходной день — задач нет" : "На этот день задач нет"}</div>`;
+  } else if (ME.role === "director" && state.role === "all") {
+    const myTasks = tasks.filter(t => t.visibility === "private");
+    const teamTasks = tasks.filter(t => t.visibility !== "private");
+    if (myTasks.length) {
+      tasksHtml += `<div class="section-title" style="margin:6px 2px;">Мои задачи 🔒</div>` + myTasks.map(taskCardHtml).join("");
     }
-    panel.appendChild(row);
-  });
-}
-
-// ── СТАНДАРТЫ (v6) ────────────────────────────────────────
-
-async function loadStandards() {
-  const data = await api("/api/standards");
-  const d = data.discipline;
-  const disc = document.getElementById("st-disc");
-  const pct = d.pct || 0;
-  disc.className = `disc-line ${pct >= 90 ? "ok" : "warn"}`;
-  disc.innerHTML = `${pct}% <small>дисциплина месяца · ${d.done}/${d.total} стандартов · цель ≥ 90%</small>`;
-
-  const list = document.getElementById("st-list");
-  list.innerHTML = "";
-  if (!data.templates.length) list.appendChild(el("div", "empty", "Стандарты не созданы — поставьте через «Новая задача → 🔄 Стандарт»"));
-  data.templates.forEach(t => {
-    const card = el("div", "std");
-    const top = el("div", "top");
-    top.appendChild(el("span", null, t.title));
-    const pctEl = el("span", `pct ${t.progress.pct >= 80 ? "ok" : "warn"}`, `${t.progress.pct}%`);
-    top.appendChild(pctEl);
-    card.appendChild(top);
-    card.appendChild(el("div", "sub",
-      `${t.schedule} · ${t.assign_mode === "shift" ? "👥 кто в смене" : "👤 " + t.assignee}`));
-    const bar = el("div", "bar");
-    const fill = el("i");
-    fill.style.width = `${t.progress.pct}%`;
-    fill.style.background = catColor(t.category);
-    bar.appendChild(fill);
-    card.appendChild(bar);
-    const foot = el("div", "foot");
-    foot.appendChild(el("span", "next", `${t.progress.done} из ${t.progress.total} в этом месяце`));
-    if (t.progress.pct < 50 && t.progress.total > 0) foot.appendChild(el("span", "miss", "⚠️ отставание"));
-    card.appendChild(foot);
-    list.appendChild(card);
-  });
-
-  const kz = document.getElementById("kz-list");
-  kz.innerHTML = "";
-  data.ideas.forEach(i => {
-    const card = el("div", "idea");
-    card.appendChild(el("div", null, i.text));
-    const by = el("div", "by", `${i.author} · `);
-    const st = el("span", `st-${i.status}`,
-      i.status === "accepted" ? `✓ принято · +${i.points} б.` : i.status === "rejected" ? "отклонено" : "на рассмотрении");
-    by.appendChild(st);
-    card.appendChild(by);
-    kz.appendChild(card);
-  });
-}
-
-function setupKaizen() {
-  document.getElementById("kz-send").onclick = async () => {
-    const text = document.getElementById("kz-text").value.trim();
-    if (!text) return;
-    try {
-      await api("/api/kaizen", { method: "POST", body: JSON.stringify({ text }) });
-      document.getElementById("kz-text").value = "";
-      tg?.HapticFeedback?.notificationOccurred("success");
-      tg?.showAlert?.("💡 Идея отправлена директору!");
-      loadStandards();
-    } catch (e) { tg?.showAlert?.(e.message); }
-  };
-}
-
-// ── KPI ───────────────────────────────────────────────────
-
-async function loadKpi() {
-  const data = await api("/api/kpi");
-  const box = document.getElementById("kpi-list");
-  box.innerHTML = "";
-  data.florists.forEach(f => {
-    const card = el("div", "card");
-    card.appendChild(el("h3", "sec-title", `${f.florist} · ${f.year_month}`));
-    const overall = f.kpi_passed
-      ? el("div", "kpi-pass", `✅ KPI засчитан · смен: ${f.num_shifts}`)
-      : el("div", "kpi-fail", `❌ KPI не засчитан · смен: ${f.num_shifts}`);
-    card.appendChild(overall);
-    if (f.points) {
-      const p = f.points, d = f.discipline || {};
-      const line = el("div", "kpi-criterion");
-      line.innerHTML = `🏆 Рейтинг: <b>${p.total} б.</b> / норма ${f.points_norm} · ` +
-        `дисциплина ${d.pct || 0}%<br>` +
-        `<span style="color:var(--hint);font-size:12px">разовые ${p.custom} · внеплановые +${p.adhoc} · кайдзен +${p.kaizen} · штрафы −${p.penalty}</span>`;
-      card.appendChild(line);
+    if (teamTasks.length) {
+      tasksHtml += `<div class="section-title" style="margin:10px 2px 6px;">Задачи команды</div>` + teamTasks.map(taskCardHtml).join("");
     }
-    const c = f.criteria;
-    [["🌸 Витрина букетов", c.vitrina_bouquets], ["🎋 Витрина композиций", c.vitrina_compositions],
-     ["🛍 Flowwow", c.flowwow], ["🌹 Качество букетов", c.bouquet_quality], ["⏰ Опоздания", c.lates]]
-      .forEach(([label, r]) => {
-        const line = el("div", "kpi-criterion");
-        const mark = r.failed ? "❌" : "✅";
-        line.textContent = r.fine ? `${mark} ${label}: штраф —${r.fine} ₽`
-          : r.skips !== undefined ? `${mark} ${label}: пропусков ${r.skips}/3`
-          : r.quality ? `${mark} ${label}: отл ${r.excellent} / норм ${r.norm} / плохо ${r.bad}`
-          : `${mark} ${label}`;
-        card.appendChild(line);
-      });
-    box.appendChild(card);
+  } else {
+    tasksHtml = tasks.map(taskCardHtml).join("");
+  }
+
+  container.innerHTML = `
+    <div style="display:flex;justify-content:space-between;margin-bottom:10px;">
+      <button class="btn-secondary" onclick="shiftDay(-1)">‹ ${esc(shortDay(addDays(ds, -1)))}</button>
+      <button class="btn-secondary" onclick="shiftDay(1)">${esc(shortDay(addDays(ds, 1)))} ›</button>
+    </div>
+    ${headerHtml}
+    <div class="section-head">
+      <div class="section-title">Задачи · ${esc(shortDay(ds))}</div>
+      ${ME.role === "director" ? `<button class="btn-primary" onclick="openNewTaskModal('${ds}')">+ Задача</button>` : ""}
+    </div>
+    ${tasksHtml}`;
+
+  container.querySelectorAll("[data-toggle]").forEach(b => b.onclick = (e) => { e.stopPropagation(); toggleTaskDone(b.dataset.toggle); });
+  container.querySelectorAll("[data-taskmodal]").forEach(elm => elm.onclick = () => openTaskModal(elm.dataset.taskmodal));
+}
+
+function shiftDay(n) {
+  state.selectedDay = addDays(state.selectedDay, n);
+  render();
+}
+
+function taskCardHtml(t) {
+  const urg = urgencyOf(t);
+  const flName = (ME.florists || []).find(f => f.id === t.florist_id)?.name || (t.florist_id === ME.id ? "Мои" : "");
+  const photoMark = t.require_photo ? " · 📷 фото" : "";
+  const privMark = t.visibility === "private" ? " · 🔒 только мне" : "";
+  const carryText = t.carried > 0 ? `<span class="carry-note">перенос ${t.carried}/1</span>` : "";
+  const repeatMark = t.template_id ? `<span class="task-repeat" title="Повторяющаяся задача">↻</span>` : "";
+  const pts = t.points ? ` · ${t.points} б.` : "";
+  const clickable = ME.role === "director" ? `data-taskmodal="${t.id}"` : "";
+
+  return `
+    <div class="task-item ${t.done ? "done" : ""}" ${clickable}>
+      <div class="task-row-1">
+        <button class="check-btn ${t.done ? "checked" : ""}" data-toggle="${t.id}">${t.done ? "✓" : ""}</button>
+        <div class="task-name">${esc(t.title)}${repeatMark}</div>
+      </div>
+      <div class="task-row-2">
+        <div class="task-tags">
+          <span class="badge-urg ${urg.cls}">${urg.label}</span>
+          <span class="task-meta-plain">${t.scheduled_time} (${t.duration_min || 30} мин)${photoMark}${pts} · ${esc(flName)}${privMark}</span>
+        </div>
+        ${carryText}
+      </div>
+    </div>`;
+}
+
+async function toggleTaskDone(id) {
+  const t = state.tasks.find(x => x.id === id);
+  if (!t || t.done) return;
+  if (t.require_photo) {
+    openModal(`
+      <div style="font-weight:700;font-size:15px;margin-bottom:8px;">Фотоотчёт · ${esc(t.title)}</div>
+      <div class="field"><label>Эта задача закрывается только с фото.</label>
+      <div style="font-size:12px;color:var(--muted);line-height:1.5">Пришлите фото в чат с ботом — он зачтёт задачу и отправит директору на оценку.</div></div>
+      <div class="modal-actions"><button class="btn-primary" onclick="closeModal()">Понятно</button></div>`);
+    return;
+  }
+  try {
+    await api(`/api/tasks/${id}/status`, { method: "POST", body: JSON.stringify({ action: "done" }) });
+    tg?.HapticFeedback?.notificationOccurred("success");
+    render();
+  } catch (e) { tg?.showAlert?.(e.message); }
+}
+
+// ── ВИД: Заказы ───────────────────────────────────────────
+
+async function renderOrders() {
+  const container = document.getElementById("viewContainer");
+  const from = state.selectedDay;
+  const to = addDays(from, 5);
+  const data = await api(`/api/orders?date_from=${from}&date_to=${to}`);
+  const byDay = {};
+  data.orders.forEach(o => (byDay[o.date] = byDay[o.date] || []).push(o));
+
+  let days = [];
+  for (let i = 0; i < 5; i++) days.push(addDays(from, i));
+
+  container.innerHTML = `
+    <div class="section-head">
+      <div class="section-title">Заказы · ${esc(shortDay(from))} — ${esc(shortDay(to))}</div>
+      ${ME.role === "director" ? `<button class="btn-primary" onclick="openNewOrderModal('${from}')">+ Заказ</button>` : ""}
+    </div>
+    <div class="kanban-track">
+      ${days.map(ds => {
+        const list = byDay[ds] || [];
+        return `
+        <div class="kanban-col">
+          <div class="col-date-header">
+            <span>${esc(shortDay(ds))}${ds === ME.today ? " · сегодня" : ""}</span>
+            <span style="font-size:12px;color:var(--muted);">${list.length} заказ(ов)</span>
+          </div>
+          ${list.length ? list.map(orderCardHtml).join("") : `<div class="empty-state">Свободный день — заказов нет</div>`}
+        </div>`;
+      }).join("")}
+    </div>`;
+
+  container.querySelectorAll("[data-order]").forEach(elm => elm.onclick = () => openEditOrderModal(elm.dataset.order));
+  container.querySelectorAll("[data-ref]").forEach(elm => elm.onclick = (e) => {
+    e.stopPropagation();
+    openModal(`
+      <div style="font-weight:700;font-size:14px;margin-bottom:8px;">${esc(elm.dataset.cap)}</div>
+      <img src="${esc(elm.dataset.ref)}" style="width:100%;max-height:60vh;object-fit:contain;border-radius:12px;background:#f6f4f1;" />
+      <div class="modal-actions"><button class="btn-primary" onclick="closeModal()">Закрыть</button></div>`);
   });
 }
 
-// ── Витрина ───────────────────────────────────────────────
-
-async function loadVitrina() {
-  const data = await api("/api/vitrina");
-  document.getElementById("vitrina-summary").textContent =
-    `На витрине: ${data.total_bouquets} букетов · ${data.total_compositions} композиций`;
-  const fill = (boxId, items) => {
-    const box = document.getElementById(boxId);
-    box.innerHTML = "";
-    if (!items.length) box.appendChild(el("div", "empty", "Нет активных"));
-    items.forEach(it => {
-      const card = el("div", "item");
-      if (it.photo_file_id) {
-        const img = el("img");
-        img.src = `/api/photo/${it.photo_file_id}`;
-        img.loading = "lazy";
-        card.appendChild(img);
-      }
-      card.appendChild(el("div", null, `#${it.id} · ${it.florist_name}`));
-      card.appendChild(el("div", null, `Цена: ${(it.price || 0).toLocaleString("ru-RU")} ₽`));
-      const days = el("div", null, `В витрине: ${it.days} дн.`);
-      if (it.days >= 4) { days.classList.add("warn"); days.textContent += " ⚠️"; }
-      card.appendChild(days);
-      box.appendChild(card);
-    });
-  };
-  fill("vitrina-bouquets", data.bouquets);
-  fill("vitrina-compositions", data.compositions);
+function formatBudget(o) {
+  if (o.budget_mode === "from") return `от ${fmt(o.amount)} ₽`;
+  if (o.budget_mode === "up_to") return `до ${fmt(o.amount)} ₽`;
+  if (o.budget_mode === "range") return `${fmt(o.amount)}–${fmt(o.amount_max || o.amount)} ₽`;
+  return `${fmt(o.amount)} ₽`;
+}
+function formatReminder(o) {
+  if (o.budget_mode === "range") {
+    const lo = Math.max(0, o.amount - (o.prepaid || 0));
+    const hi = Math.max(0, (o.amount_max || o.amount) - (o.prepaid || 0));
+    return `${fmt(lo)}–${fmt(hi)} ₽`;
+  }
+  if (o.budget_mode === "from") return `от ${fmt(Math.max(0, o.amount - (o.prepaid || 0)))} ₽`;
+  return `${fmt(Math.max(0, o.amount - (o.prepaid || 0)))} ₽`;
 }
 
-// ── AI ────────────────────────────────────────────────────
-
-function setupAi() {
-  if (ME.role !== "director" || !ME.ai_enabled) return;
-  document.getElementById("tab-ai").classList.remove("hidden");
-  document.getElementById("ai-ask").onclick = async () => {
-    const q = document.getElementById("ai-question").value.trim();
-    if (!q) return;
-    const ansBox = document.getElementById("ai-answer");
-    ansBox.classList.remove("hidden");
-    ansBox.textContent = "Анализирую…";
-    try {
-      const res = await api("/api/ai", { method: "POST", body: JSON.stringify({ question: q }) });
-      ansBox.textContent = res.answer;
-    } catch (e) { ansBox.textContent = e.message; }
-  };
+function orderCardHtml(o) {
+  const editable = ME.role === "director" ? `<span style="font-size:11px;color:var(--muted);">Изменить</span>` : "";
+  return `
+    <div class="order-card" ${ME.role === "director" ? `data-order="${o.id}"` : ""}>
+      <div class="order-top">
+        <div class="order-type">
+          <span class="type-dot ${o.type === "wedding" ? "wedding" : "regular"}"></span>
+          <span>${esc(o.time)} · ${esc(o.type_label)}</span>
+        </div>
+        ${editable}
+      </div>
+      <div class="order-client">${esc(o.client)}${o.phone ? " · " + esc(o.phone) : ""}</div>
+      <div class="order-delivery">${esc(o.delivery)}</div>
+      ${(o.refs || []).length ? `
+        <div class="ref-strip">
+          ${o.refs.map((url, i) => `
+            <div class="ref-thumb" data-ref="${esc(url)}" data-cap="Референс ${i + 1} · ${esc(o.client)}">
+              <img src="${esc(url)}" alt="Референс ${i + 1}" />
+            </div>`).join("")}
+        </div>` : ""}
+      ${o.composition ? `<div class="order-field"><strong>Состав:</strong> ${esc(o.composition)}</div>` : ""}
+      <div class="order-field"><strong>Открытка:</strong> ${o.has_card ? `✓ «${esc(o.card_text)}»` : "— без открытки"}</div>
+      ${o.call_note ? `<div class="order-field"><strong>Звонок:</strong> ${esc(o.call_note)}</div>` : ""}
+      ${o.comment ? `<div class="order-field"><strong>Комментарий:</strong> ${esc(o.comment)}</div>` : ""}
+      <div class="order-fin">
+        <div class="fin-cell"><span>Сумма / бюджет</span><strong>${formatBudget(o)}</strong></div>
+        <div class="fin-cell"><span>Предоплата</span><strong>${fmt(o.prepaid)} ₽</strong></div>
+        <div class="fin-cell"><span>Остаток</span><strong>${formatReminder(o)}</strong></div>
+      </div>
+    </div>`;
 }
 
-// ── Старт ─────────────────────────────────────────────────
+// ── ВИД: Календарь ────────────────────────────────────────
+
+async function renderCalendar() {
+  const container = document.getElementById("viewContainer");
+  const ds = state.selectedDay;
+  const fid = roleFloristId();
+
+  if (state.calendarMode === "week") {
+    const data = await api(`/api/month?month=${ds.slice(0, 7)}`);
+    const odata = await api(`/api/orders?date_from=${ds}&date_to=${addDays(ds, 6)}`);
+    const ordersByDay = {};
+    odata.orders.forEach(o => (ordersByDay[o.date] = ordersByDay[o.date] || []).push(o));
+
+    let days = [];
+    for (let i = 0; i < 7; i++) days.push(addDays(ds, i));
+
+    container.innerHTML = `
+      <div class="cal-toolbar">
+        <div class="section-title" style="margin:0">Неделя · ${esc(shortDay(ds))} — ${esc(shortDay(addDays(ds, 6)))}</div>
+        <div class="seg-switch">
+          <button class="seg-btn" onclick="setCalMode('month')">Месяц</button>
+          <button class="seg-btn active" onclick="setCalMode('week')">Неделя</button>
+        </div>
+      </div>
+      ${days.map(d => {
+        const items = [];
+        (ordersByDay[d] || []).forEach(o => items.push({ kind: "order", id: o.id, time: o.time, title: `${o.type_label}: ${o.client} (${formatBudget(o)})`, done: false }));
+        (data.days[d] || []).filter(t => state.role === "all" || t.florist_id === fid || (state.role === "my" && t.visibility === "private")).forEach(t => {
+          items.push({ kind: "task", id: t.id, time: t.scheduled_time, title: `${t.title}${t.template_id ? " ↻" : ""}`, done: t.done });
+        });
+        items.sort((a, b) => Number(a.done) - Number(b.done) || a.time.localeCompare(b.time));
+        return `
+          <div class="card" style="padding:10px;">
+            <div style="font-weight:700;font-size:13px;margin-bottom:6px;">${esc(shortDay(d))}${d === ME.today ? " · сегодня" : ""}</div>
+            ${items.length ? items.map(it => `
+              <div class="week-row ${it.kind === "order" ? "is-order" : ""} ${it.done ? "is-done" : ""}"
+                   data-${it.kind}id="${it.id}">
+                <span class="week-time">${esc(it.time)}</span>
+                <span style="flex:1">${esc(it.title)}</span>
+              </div>`).join("") : `<div style="font-size:12px;color:var(--muted);">Нет событий</div>`}
+          </div>`;
+      }).join("")}`;
+
+    container.querySelectorAll("[data-orderid]").forEach(elm => elm.onclick = () => openEditOrderModal(elm.dataset.orderid));
+    container.querySelectorAll("[data-taskid]").forEach(elm => elm.onclick = () => openTaskModal(elm.dataset.taskid));
+    return;
+  }
+
+  // Месяц
+  const data = await api(`/api/month?month=${ds.slice(0, 7)}`);
+  const [y, m] = ds.slice(0, 7).split("-").map(Number);
+  const first = new Date(y, m - 1, 1);
+  const offset = (first.getDay() + 6) % 7;
+  const dim = new Date(y, m, 0).getDate();
+
+  const odata = await api(`/api/orders?date_from=${ds.slice(0, 7)}-01&date_to=${ds.slice(0, 7)}-${String(dim).padStart(2, "0")}`);
+  const ordersByDay = {};
+  odata.orders.forEach(o => (ordersByDay[o.date] = ordersByDay[o.date] || []).push(o));
+
+  let cells = [];
+  for (let i = 0; i < offset; i++) cells.push(null);
+  for (let d = 1; d <= dim; d++) cells.push(d);
+
+  const activeTopDay = (data.days[ME.today] || []).some(t => t.template_id && !t.done);
+
+  container.innerHTML = `
+    <div class="cal-toolbar">
+      <div class="section-title" style="margin:0">${first.toLocaleDateString("ru-RU", { month: "long", year: "numeric" })}</div>
+      <div class="seg-switch">
+        <button class="seg-btn active" onclick="setCalMode('month')">Месяц</button>
+        <button class="seg-btn" onclick="setCalMode('week')">Неделя</button>
+      </div>
+    </div>
+    <div class="legend-inline" style="margin-bottom:8px;">
+      <span class="legend-item"><span class="load-dot load-low"></span>Свободно</span>
+      <span class="legend-item"><span class="load-dot load-mid"></span>Средне</span>
+      <span class="legend-item"><span class="load-dot load-high"></span>Плотно</span>
+      <span style="margin-left:auto;font-size:11px;color:var(--muted);">Щипок 2 пальцами — масштаб</span>
+    </div>
+    <div class="cal-weekdays"><span>Пн</span><span>Вт</span><span>Ср</span><span>Чт</span><span>Пт</span><span>Сб</span><span>Вс</span></div>
+    <div class="cal-grid" id="monthGrid" style="--cal-cell-h:${state.calCellHeight}px">
+      ${cells.map(d => {
+        if (!d) return `<div class="cal-cell" style="background:#faf8f5;cursor:default;"></div>`;
+        const dstr = `${ds.slice(0, 7)}-${String(d).padStart(2, "0")}`;
+        const off = fid && !isWorkingDay(fid, dstr);
+        const dayTasks = (data.days[dstr] || []).filter(t => state.role === "all" || t.florist_id === fid);
+        const dayOrders = ordersByDay[dstr] || [];
+        const score = dayTasks.length + dayOrders.length * 2;
+        const load = score >= 4 ? "high" : score >= 2 ? "mid" : "low";
+        const pills = [];
+        dayOrders.forEach(o => pills.push(`<div class="cal-pill order-pill">${esc(o.time)} ${esc(o.type_label)}</div>`));
+        dayTasks.filter(t => !t.done).slice(0, 3).forEach(t => {
+          const dimmed = t.template_id && dstr !== ME.today && !activeTopDay ? "dimmed" : "";
+          pills.push(`<div class="cal-pill ${dimmed}">${esc(t.title)}</div>`);
+        });
+        return `
+          <div class="cal-cell ${off ? "off-shift" : ""} ${ds === dstr ? "selected" : ""}" data-calday="${dstr}">
+            <div class="cal-cell-top">
+              <span class="cal-day-num ${dstr === ME.today ? "today-circle" : ""}">${d}</span>
+              <span class="load-dot load-${load}"></span>
+            </div>
+            ${pills.slice(0, 3).join("")}
+            ${pills.length > 3 ? `<div style="font-size:9px;color:var(--muted);">+${pills.length - 3}</div>` : ""}
+          </div>`;
+      }).join("")}
+    </div>
+    <div class="section-head">
+      <div class="section-title">${esc(shortDay(ds))}</div>
+      ${ME.role === "director" ? `<button class="btn-primary" onclick="openNewTaskModal('${ds}')">+ Задача на день</button>` : ""}
+    </div>
+    ${await renderDayEventsList(ds, data, ordersByDay)}`;
+
+  attachPinchZoom(document.getElementById("monthGrid"));
+  container.querySelectorAll("[data-calday]").forEach(elm => elm.onclick = () => { state.selectedDay = elm.dataset.calday; render(); });
+  container.querySelectorAll("[data-orderid]").forEach(elm => elm.onclick = () => openEditOrderModal(elm.dataset.orderid));
+  container.querySelectorAll("[data-taskid]").forEach(elm => elm.onclick = () => openTaskModal(elm.dataset.taskid));
+}
+
+async function renderDayEventsList(ds, monthData, ordersByDay) {
+  const fid = roleFloristId();
+  const items = [];
+  (ordersByDay[ds] || []).forEach(o => items.push({ kind: "order", id: o.id, time: o.time, title: `${o.type_label} · ${o.client} (${formatBudget(o)})`, done: false }));
+  (monthData.days[ds] || []).filter(t => state.role === "all" || t.florist_id === fid || (state.role === "my" && t.visibility === "private")).forEach(t => {
+    items.push({ kind: "task", id: t.id, time: t.scheduled_time, title: `${t.title}${t.template_id ? " ↻" : ""}`, done: t.done });
+  });
+  items.sort((a, b) => Number(a.done) - Number(b.done) || a.time.localeCompare(b.time));
+  if (!items.length) return `<div class="empty-state">Событий нет</div>`;
+  return items.map(it => `
+    <div class="week-row ${it.kind === "order" ? "is-order" : ""} ${it.done ? "is-done" : ""}" data-${it.kind}id="${it.id}">
+      <span class="week-time">${esc(it.time)}</span>
+      <span style="flex:1">${esc(it.title)}</span>
+    </div>`).join("");
+}
+
+function setCalMode(mode) { state.calendarMode = mode; render(); }
+
+function attachPinchZoom(el) {
+  if (!el) return;
+  let startDist = 0, startH = state.calCellHeight;
+  el.addEventListener("touchstart", e => {
+    if (e.touches.length === 2) {
+      startDist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+      startH = state.calCellHeight;
+    }
+  }, { passive: true });
+  el.addEventListener("touchmove", e => {
+    if (e.touches.length === 2 && startDist > 0) {
+      const dist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+      const nextH = Math.max(76, Math.min(138, Math.round(startH * (dist / startDist))));
+      state.calCellHeight = nextH;
+      el.style.setProperty("--cal-cell-h", `${nextH}px`);
+    }
+  }, { passive: true });
+}
+
+// ── ВИД: Прогресс ─────────────────────────────────────────
+
+async function renderProgress() {
+  const container = document.getElementById("viewContainer");
+  let fid = roleFloristId();
+  if (!fid && ME.role !== "director") fid = ME.id;
+  if (!fid && ME.florists?.length) fid = ME.florists[0].id;
+  if (!fid) { container.innerHTML = `<div class="empty-state">Нет флористов</div>`; return; }
+
+  const stats = await loadStats(fid);
+  const p = stats.points, base = stats.base;
+  const basePct = base.total ? Math.round((base.done / base.total) * 100) : 100;
+  const cap = getBaseCap(basePct);
+  const rawBonus = rawBonusByPoints(p.total);
+  const bonus = Math.min(rawBonus, cap);
+  const shifts = stats.shifts || [];
+  const avgShift = shifts.length ? (shifts.reduce((a, s) => a + s.pts, 0) / shifts.length).toFixed(1) : "0";
+  const nextStep = BONUS_STEPS.find(s => s.pts > p.total && s.rub <= cap);
+  const needPts = nextStep ? Math.max(0, nextStep.pts - p.total) : 0;
+  const maxScale = 15;
+  const ringDeg = Math.min(360, Math.round((basePct / 100) * 360));
+
+  container.innerHTML = `
+    ${ME.role === "director" && ME.florists?.length ? `
+      <div class="seg-switch" style="margin-bottom:10px;display:flex;">
+        ${ME.florists.map(f => `<button class="seg-btn ${f.id === fid ? "active" : ""}" data-pfid="${f.id}">${esc(f.name)}</button>`).join("")}
+      </div>` : ""}
+
+    <div class="hero-bonus">
+      <div>
+        <div class="summary-stat-label">Премия за месяц · ${esc(stats.florist)}</div>
+        <div class="hero-amount">${fmt(bonus)} ₽</div>
+        <div style="font-size:12px;color:var(--muted);">
+          Набрано ${p.total} б. · ${nextStep ? `до ${fmt(nextStep.rub)} ₽ («${nextStep.name}») осталось ${needPts} б.` : `максимум для базы (${fmt(cap)} ₽)`}
+        </div>
+      </div>
+      <div style="text-align:right;">
+        <div style="font-size:11px;color:var(--muted);">Средний темп смены</div>
+        <div style="font-size:18px;font-weight:800;">${avgShift} б.</div>
+        <div style="font-size:10px;color:var(--muted);">ориентир 10 б.</div>
+      </div>
+    </div>
+
+    <div class="prog-grid-2">
+      <div class="card" style="margin-bottom:0;display:flex;align-items:center;gap:10px;">
+        <div class="ring-wrap" style="background:conic-gradient(#1b6b3a ${ringDeg}deg, #ece7df 0deg);border-radius:50%;padding:7px;">
+          <div style="width:100%;height:100%;background:#fff;border-radius:50%;display:flex;align-items:center;justify-content:center;">
+            <span class="ring-label">${basePct}%</span>
+          </div>
+        </div>
+        <div>
+          <div style="font-size:12px;font-weight:700;">Базовые задачи</div>
+          <div style="font-size:11px;color:var(--muted);">${base.done} из ${base.total}</div>
+          <div style="font-size:11px;font-weight:600;margin-top:2px;">Потолок: ${fmt(cap)} ₽</div>
+        </div>
+      </div>
+      <div class="card" style="margin-bottom:0;">
+        <div style="font-size:12px;font-weight:700;margin-bottom:6px;">Баллы по источникам</div>
+        <div style="font-size:11px;margin-bottom:4px;">Разовые и проекты: <strong>${p.custom}</strong></div>
+        <div style="font-size:11px;margin-bottom:4px;">Стандарты: <strong>${p.standard}</strong></div>
+        <div style="font-size:11px;margin-bottom:4px;">Внеплановые: <strong>+${p.adhoc}</strong> · Кайдзен: <strong>+${p.kaizen}</strong></div>
+        <div style="font-size:11px;">Штрафы: <strong>−${p.penalty}</strong></div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:10px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <span style="font-size:13px;font-weight:700;">Баллы по сменам</span>
+        <span style="font-size:11px;color:var(--muted);">Линия = 10 б. (норма смены)</span>
+      </div>
+      ${shifts.length ? `
+      <div class="chart-box">
+        <div class="target-line-10"><span>10 б.</span></div>
+        ${shifts.map(sh => {
+          const hPct = Math.max(8, Math.min(100, Math.round((sh.pts / maxScale) * 100)));
+          const color = sh.pts >= 10 ? "#1b6b3a" : sh.pts >= 9 ? "#d9822b" : "#b8b2a8";
+          const dLbl = new Date(sh.date + "T00:00:00").toLocaleDateString("ru-RU", { day: "numeric", month: "short" });
+          return `
+            <div class="bar-col">
+              <div class="bar-val">${sh.pts}</div>
+              <div class="bar-fill" style="height:${hPct}%;background:${color};"></div>
+              <div class="bar-day">${dLbl}</div>
+            </div>`;
+        }).join("")}
+      </div>` : `<div class="empty-state">Пока нет закрытых задач в этом месяце</div>`}
+      <div style="font-size:11px;color:var(--muted);margin-top:8px;">
+        Смены выше 10 б. дают запас, просадки ниже 9 б. — сколько нужно добрать в следующих сменах.
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="font-size:13px;font-weight:700;margin-bottom:8px;">Лестница премии (шаг 500 ₽)</div>
+      ${BONUS_STEPS.map(s => {
+        const unlocked = s.rub <= cap;
+        const reached = p.total >= s.pts && unlocked;
+        const cls = !unlocked ? "locked" : reached ? "reached" : "";
+        return `
+          <div class="step-row ${cls}">
+            <div><strong>${fmt(s.rub)} ₽</strong> · ${s.name}</div>
+            <div style="font-weight:600;color:${unlocked ? "var(--ink)" : "var(--muted)"}">
+              ${s.pts} б. ${!unlocked ? "🔒" : reached ? "✓" : ""}
+            </div>
+          </div>`;
+      }).join("")}
+    </div>
+
+    <div class="card">
+      <div style="font-size:13px;font-weight:700;margin-bottom:6px;">Как устроена премия и базовые задачи</div>
+      <div style="font-size:12px;color:var(--muted);line-height:1.45;">
+        За задачи и продажи начисляются баллы (ориентир смены — 10 б.), каждая ступень открывает +500 ₽.
+        Обязательные задачи смены (ТОП-18, витрина с фото, вода, поставки, готовые товары, выкладка Flowwow)
+        задают потолок: <strong>95–100%</strong> базы → до <strong>5 000 ₽</strong>,
+        <strong>85–94%</strong> → до <strong>3 500 ₽</strong>, <strong>75–84%</strong> → до <strong>2 000 ₽</strong>,
+        ниже <strong>75%</strong> → <strong>0 ₽</strong>.
+      </div>
+    </div>`;
+
+  container.querySelectorAll("[data-pfid]").forEach(b => b.onclick = () => {
+    state.role = parseInt(b.dataset.pfid, 10);
+    render();
+  });
+}
+
+// ── Модалки: задачи ───────────────────────────────────────
+
+function assigneeOptions(current) {
+  let opts = `<option value="my" ${String(current) === "my" ? "selected" : ""}>Мои (Директор)</option>`;
+  for (const f of ME.florists || []) {
+    opts += `<option value="${f.id}" ${String(current) === String(f.id) ? "selected" : ""}>${esc(f.name)}</option>`;
+  }
+  return opts;
+}
+
+function openTaskModal(id) {
+  if (ME.role !== "director") return;
+  let t = state.tasks.find(x => x.id === id);
+  const build = () => {
+    if (!t) return;
+    openModal(`
+    <div style="font-weight:700;font-size:15px;margin-bottom:10px;">Редактирование задачи</div>
+    <div class="field"><label>Название</label><input id="edTTitle" value="${esc(t.title)}" /></div>
+    <div class="shift-top-grid">
+      <div class="field"><label>Дата</label><input id="edTDate" type="date" value="${t.date}" /></div>
+      <div class="field"><label>Время</label><input id="edTTime" type="time" value="${t.scheduled_time}" /></div>
+    </div>
+    <div class="shift-top-grid">
+      <div class="field"><label>Исполнитель</label><select id="edTAssignee">${assigneeOptions(t.florist_id)}</select></div>
+      <div class="field"><label>Видимость</label>
+        <select id="edTVis">
+          <option value="all" ${t.visibility === "all" ? "selected" : ""}>Видно всем</option>
+          <option value="private" ${t.visibility === "private" ? "selected" : ""}>Только мне</option>
+        </select>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn-secondary" onclick="moveTaskTomorrow(${t.id})">На завтра</button>
+      <button class="btn-secondary" onclick="closeModal()">Отмена</button>
+      <button class="btn-primary" onclick="saveTaskEdit(${t.id})">Сохранить</button>
+    </div>`);
+  };
+  if (t) return build();
+  api(`/api/task/${id}`).then(remote => { t = remote; build(); }).catch(() => {});
+}
+
+async function saveTaskEdit(id) {
+  try {
+    await api(`/api/tasks/${id}`, { method: "PUT", body: JSON.stringify({
+      title: document.getElementById("edTTitle").value,
+      date: document.getElementById("edTDate").value,
+      scheduled_time: document.getElementById("edTTime").value,
+      assigned_to: document.getElementById("edTAssignee").value === "my" ? ME.id : document.getElementById("edTAssignee").value,
+      visibility: document.getElementById("edTVis").value,
+    })});
+    closeModal(); render();
+  } catch (e) { tg?.showAlert?.(e.message); }
+}
+
+async function moveTaskTomorrow(id) {
+  try {
+    await api(`/api/tasks/${id}`, { method: "PUT", body: JSON.stringify({ action: "move_tomorrow" }) });
+    closeModal(); render();
+  } catch (e) { tg?.showAlert?.(e.message); }
+}
+
+function openNewTaskModal(ds) {
+  if (ME.role !== "director") return;
+  openModal(`
+    <div style="font-weight:700;font-size:15px;margin-bottom:10px;">Новая задача</div>
+    <div class="field"><label>Название задачи</label><input id="nwTTitle" placeholder="Например: Проверить остатки ленты" /></div>
+    <div class="shift-top-grid">
+      <div class="field"><label>Дата</label><input id="nwTDate" type="date" value="${ds || state.selectedDay}" /></div>
+      <div class="field"><label>Время</label><input id="nwTTime" type="time" value="15:00" /></div>
+    </div>
+    <div class="shift-top-grid">
+      <div class="field"><label>Длительность (мин)</label><input id="nwTDur" type="number" min="5" step="5" value="30" /></div>
+      <div class="field"><label>Срочность</label>
+        <select id="nwTUrg">
+          <option value="today">🔥 Сегодня !</option>
+          <option value="imp" selected>📌 Важно</option>
+          <option value="win">🌿 Окно</option>
+        </select>
+      </div>
+    </div>
+    <div class="shift-top-grid">
+      <div class="field"><label>Кому</label><select id="nwTAssignee">${assigneeOptions("my")}</select></div>
+      <div class="field"><label>Видимость</label>
+        <select id="nwTVis">
+          <option value="all">Видно всем</option>
+          <option value="private">Только мне</option>
+        </select>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn-secondary" onclick="closeModal()">Отмена</button>
+      <button class="btn-primary" onclick="createTask()">Добавить</button>
+    </div>`);
+}
+
+async function createTask() {
+  const title = document.getElementById("nwTTitle").value.trim();
+  if (!title) return;
+  const urg = document.getElementById("nwTUrg").value;
+  const body = {
+    kind: "custom",
+    title,
+    date: document.getElementById("nwTDate").value,
+    scheduled_time: document.getElementById("nwTTime").value,
+    duration_min: parseInt(document.getElementById("nwTDur").value, 10) || 30,
+    visibility: document.getElementById("nwTVis").value,
+    mandatory: urg === "today",
+    difficulty: urg === "win" ? "light" : urg === "today" ? "hard" : "normal",
+  };
+  const asg = document.getElementById("nwTAssignee").value;
+  body.assigned_to = asg === "my" ? ME.id : asg;
+  try {
+    await api("/api/tasks", { method: "POST", body: JSON.stringify(body) });
+    closeModal(); render();
+  } catch (e) { tg?.showAlert?.(e.message); }
+}
+
+// ── Модалки: заказы ───────────────────────────────────────
+
+function openEditOrderModal(id) {
+  if (ME.role !== "director") return;
+  api(`/api/orders?date_from=2020-01-01&date_to=2100-01-01`).then(data => {
+    const o = data.orders.find(x => x.id == id);
+    if (!o) return;
+    openModal(`
+      <div style="font-weight:700;font-size:15px;margin-bottom:10px;">Заказ · ${esc(o.client)}</div>
+      <div class="shift-top-grid">
+        <div class="field"><label>Дата</label><input id="edODate" type="date" value="${o.date}" /></div>
+        <div class="field"><label>Время</label><input id="edOTime" type="time" value="${o.time}" /></div>
+      </div>
+      <div class="field"><label>Клиент и телефон</label><input id="edOClient" value="${esc(o.client)}" /></div>
+      <div class="field"><label>Формат бюджета</label>
+        <select id="edOMode">
+          <option value="exact" ${o.budget_mode === "exact" ? "selected" : ""}>Точная сумма</option>
+          <option value="from" ${o.budget_mode === "from" ? "selected" : ""}>От суммы (+)</option>
+          <option value="up_to" ${o.budget_mode === "up_to" ? "selected" : ""}>Строго до</option>
+          <option value="range" ${o.budget_mode === "range" ? "selected" : ""}>Вилка (от–до)</option>
+        </select>
+      </div>
+      <div class="shift-top-grid">
+        <div class="field"><label>Сумма / от (₽)</label><input id="edOAmt" type="number" value="${o.budget_mode === "range" ? o.amount : o.amount}" /></div>
+        <div class="field"><label>До (для вилки, ₽)</label><input id="edOMax" type="number" value="${o.amount_max || o.amount}" /></div>
+      </div>
+      <div class="field"><label>Предоплата (₽)</label><input id="edOPre" type="number" value="${o.prepaid}" /></div>
+      <div class="modal-actions">
+        <button class="btn-secondary" onclick="closeModal()">Отмена</button>
+        <button class="btn-primary" onclick="saveOrderEdit(${o.id})">Сохранить</button>
+      </div>`);
+  });
+}
+
+async function saveOrderEdit(id) {
+  try {
+    await api(`/api/orders/${id}`, { method: "PUT", body: JSON.stringify({
+      date: document.getElementById("edODate").value,
+      time: document.getElementById("edOTime").value,
+      client: document.getElementById("edOClient").value,
+      budget_mode: document.getElementById("edOMode").value,
+      amount: parseInt(document.getElementById("edOAmt").value, 10) || 0,
+      amount_max: parseInt(document.getElementById("edOMax").value, 10) || null,
+      prepaid: parseInt(document.getElementById("edOPre").value, 10) || 0,
+    })});
+    closeModal(); render();
+  } catch (e) { tg?.showAlert?.(e.message); }
+}
+
+function openNewOrderModal(ds) {
+  if (ME.role !== "director") return;
+  openModal(`
+    <div style="font-weight:700;font-size:15px;margin-bottom:10px;">Новый заказ</div>
+    <div class="shift-top-grid">
+      <div class="field"><label>Дата</label><input id="nwODate" type="date" value="${ds || state.selectedDay}" /></div>
+      <div class="field"><label>Время</label><input id="nwOTime" type="time" value="15:00" /></div>
+    </div>
+    <div class="field"><label>Тип заказа</label>
+      <select id="nwOType">
+        <option value="regular">Обычный</option>
+        <option value="wedding">Свадебный</option>
+      </select>
+    </div>
+    <div class="field"><label>Имя, фамилия и телефон</label><input id="nwOClient" placeholder="Елена Орлова · +7 (921) 000-00-00" /></div>
+    <div class="field"><label>Доставка или самовывоз</label><input id="nwODeliv" placeholder="Самовывоз · Студия" /></div>
+    <div class="field"><label>Состав (цветы)</label><input id="nwOComp" placeholder="Ранункулюсы, эвкалипт…" /></div>
+    <div class="shift-top-grid">
+      <div class="field"><label>Сумма / бюджет (₽)</label><input id="nwOAmt" type="number" value="6500" /></div>
+      <div class="field"><label>Предоплата (₽)</label><input id="nwOPre" type="number" value="3000" /></div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn-secondary" onclick="closeModal()">Отмена</button>
+      <button class="btn-primary" onclick="createOrder()">Создать</button>
+    </div>`);
+}
+
+async function createOrder() {
+  const client = document.getElementById("nwOClient").value.trim();
+  if (!client) { tg?.showAlert?.("Укажите клиента"); return; }
+  try {
+    await api("/api/orders", { method: "POST", body: JSON.stringify({
+      date: document.getElementById("nwODate").value,
+      time: document.getElementById("nwOTime").value,
+      type: document.getElementById("nwOType").value,
+      client,
+      delivery: document.getElementById("nwODeliv").value,
+      composition: document.getElementById("nwOComp").value,
+      amount: parseInt(document.getElementById("nwOAmt").value, 10) || 0,
+      prepaid: parseInt(document.getElementById("nwOPre").value, 10) || 0,
+      budget_mode: "exact",
+    })});
+    closeModal(); render();
+  } catch (e) { tg?.showAlert?.(e.message); }
+}
+
+// ── Рендер и навигация ────────────────────────────────────
+
+function render() {
+  renderHeader();
+  document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === state.tab));
+  const c = document.getElementById("viewContainer");
+  if (state.tab === "day") renderDay();
+  else if (state.tab === "orders") renderOrders();
+  else if (state.tab === "calendar") renderCalendar();
+  else if (state.tab === "progress") renderProgress();
+}
+
+document.getElementById("bottomNav").addEventListener("click", e => {
+  const btn = e.target.closest(".nav-btn");
+  if (!btn) return;
+  state.tab = btn.dataset.tab;
+  render();
+});
+document.getElementById("modalBackdrop").addEventListener("click", e => {
+  if (e.target.id === "modalBackdrop") closeModal();
+});
 
 (async function init() {
   try {
     ME = await api("/api/me");
   } catch (e) { return; }
-  document.getElementById("user-badge").textContent =
-    `${ME.name} · ${ME.role === "director" ? "директор" : "флорист"}`;
-  setupTaskForm();
-  setupMonthNav();
-  setupKaizen();
-  setupAi();
-  switchTab("day");
+  document.getElementById("brand-title").textContent =
+    "REN flowers · " + (ME.role === "director" ? "Директор" : ME.name);
+  state.selectedDay = ME.today;
+  if (ME.role !== "director") state.role = "florist";
+  render();
 })();

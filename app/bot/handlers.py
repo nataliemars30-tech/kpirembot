@@ -2227,6 +2227,28 @@ async def cmd_seed_demo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await db.create_idea(florists[1]["id"],
                                  "Переставить стеллаж с упаковкой ближе к столу — экономит минут 10")
 
+    # 6. Демо-заказы (2 шт., если ещё нет)
+    existing_orders = await db.get_orders(first.isoformat(), today())
+    if not any(o["client"].startswith("Анна Соколова") for o in existing_orders):
+        await db.create_order(
+            date=today(), time="17:00", otype="wedding", client="Анна Соколова",
+            phone="+7 (921) 555-12-34", delivery="Доставка · Измайловский пр., 18",
+            refs=["https://images.unsplash.com/photo-1561181286-d3fee7d55364?auto=format&fit=crop&w=400&q=80",
+                  "https://images.unsplash.com/photo-1526047932273-341f2a7631f9?auto=format&fit=crop&w=400&q=80"],
+            composition="Ранункулюсы, эвкалипт, пионовидная роза",
+            has_card=True, card_text="Счастья и тепла вашей семье!",
+            call_note="Позвонить за 40 минут до выезда", comment="Лента в молочном оттенке",
+            budget_mode="range", amount=15000, amount_max=18000, prepaid=8000)
+    tmrw_orders = await db.get_orders((today_d + _td(days=1)).isoformat(), (today_d + _td(days=1)).isoformat())
+    if not any(o["client"].startswith("Дмитрий Волков") for o in tmrw_orders):
+        await db.create_order(
+            date=(today_d + _td(days=1)).isoformat(), time="12:30", otype="regular",
+            client="Дмитрий Волков", phone="+7 (911) 777-45-89", delivery="Самовывоз · Студия",
+            refs=["https://images.unsplash.com/photo-1487530811168-88055a038072?auto=format&fit=crop&w=400&q=80"],
+            composition="Диантусы, маттиола, рускус", has_card=False,
+            call_note="Написать в Telegram перед сборкой", comment="Строго до 5 000 ₽",
+            budget_mode="up_to", amount=5000, prepaid=2000)
+
     await update.message.reply_text(
         "✅ Готово!\n\nОткройте приложение (кнопка REN Studio):\n"
         "• 📋 День — брифинг и закрытые сегодня задачи\n"

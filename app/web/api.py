@@ -51,6 +51,7 @@ def _task_json(t: dict) -> dict:
         "kind_label": _kind_label(t),
         "category": t.get("category") or "общее",
         "title": t.get("title") or t["type"],
+        "florist_id": t.get("assigned_to"),
         "florist_name": t.get("florist_name", ""),
         "date": t["date"],
         "scheduled_time": t["scheduled_time"],
@@ -59,6 +60,10 @@ def _task_json(t: dict) -> dict:
         "points": t.get("points") or 0,
         "mandatory": bool(t.get("mandatory")),
         "require_photo": bool(t.get("require_photo")),
+        "duration_min": t.get("duration_min") or 30,
+        "visibility": t.get("visibility") or "all",
+        "carried": t.get("carried") or 0,
+        "template_id": t.get("template_id"),
         "done": t["status"] in DONE_STATUSES,
     }
 
@@ -87,12 +92,16 @@ def create_app() -> FastAPI:
     async def me(user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         florists = await db.get_florists()
+        on_shift = await db.get_scheduled_florists(today())
         return {
             "id": u["id"],
             "name": u["name"],
             "role": u["role"],
             "today": today(),
-            "florists": [{"id": f["id"], "name": f["name"]} for f in florists] if u["role"] == "director" else [],
+            "florists": [{"id": f["id"], "name": f["name"],
+                          "schedule_start": f.get("schedule_start_date")}
+                         for f in florists] if u["role"] == "director" else [],
+            "on_shift": [f["name"] for f in on_shift],
             "ai_enabled": ai_enabled(),
         }
 
@@ -203,6 +212,10 @@ def create_app() -> FastAPI:
                                     detail=f"По графику на {date_s} никто не работает — выбери флориста")
             assigned_to = scheduled[0]["id"]
         time_s = payload.get("scheduled_time") or "12:00"
+        extra = dict(
+            duration_min=int(payload.get("duration_min") or 30),
+            visibility="private" if payload.get("visibility") == "private" else "all",
+        )
         created = []
         for line in title.splitlines():
             line = line.strip()
@@ -213,9 +226,153 @@ def create_app() -> FastAPI:
                                               bool(payload.get("require_photo")))
             await db.update_task(tid, kind="custom", points=points_map.get(difficulty, 2),
                                  category=payload.get("category") or "общее",
-                                 assign_mode=assign_mode)
+                                 assign_mode=assign_mode, **extra)
             created.append(tid)
         return {"created": created}
+
+    @app.get("/api/task/{task_id}")
+    async def task_by_id(task_id: int, user: WebAppUser = Depends(current_user)):
+        await _registered_user(user)
+        task = await db.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="Задача не найдена")
+        return _task_json(task)
+
+    @app.put("/api/tasks/{task_id}")
+    async def edit_task(task_id: int, payload: dict, user: WebAppUser = Depends(current_user)):
+        """Редактирование/перенос задачи — только директор (директорский контур)."""
+        u = await _registered_user(user)
+        if u["role"] != "director":
+            raise HTTPException(status_code=403, detail="Редактирование — только для директора")
+        task = await db.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="Задача не найдена")
+        kw = {}
+        if payload.get("action") == "move_tomorrow":
+            try:
+                y, m, d = map(int, task["date"].split("-"))
+                new_date = (_date(y, m, d) + timedelta(days=1)).isoformat()
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Неверная дата")
+            kw.update(date=new_date, carried=(task.get("carried") or 0) + 1,
+                      status="pending", sent_at=None, snoozed_until=None)
+        else:
+            if payload.get("title"):
+                kw["title"] = payload["title"].strip()
+            if payload.get("date"):
+                if task["date"] != payload["date"]:
+                    kw["carried"] = (task.get("carried") or 0) + 1
+                kw["date"] = payload["date"]
+            if payload.get("scheduled_time"):
+                kw["scheduled_time"] = payload["scheduled_time"]
+            if payload.get("assigned_to"):
+                target = payload["assigned_to"]
+                if target == "shift":
+                    kw["assign_mode"] = "shift"
+                else:
+                    fl = await db.get_user_by_id(int(target))
+                    if not fl or fl["role"] != "florist":
+                        raise HTTPException(status_code=400, detail="Флорист не найден")
+                    kw.update(assigned_to=fl["id"], assign_mode="fixed")
+            if payload.get("visibility") in ("all", "private"):
+                kw["visibility"] = payload["visibility"]
+        if kw:
+            await db.update_task(task_id, **kw)
+        return {"ok": True}
+
+    # ── Заказы (канбан) ───────────────────────────────────
+
+    @app.get("/api/orders")
+    async def orders(date_from: str | None = None, date_to: str | None = None,
+                     user: WebAppUser = Depends(current_user)):
+        await _registered_user(user)
+        date_from = date_from or today()
+        date_to = date_to or (_date.fromisoformat(date_from) + timedelta(days=7)).isoformat()
+        rows = await db.get_orders(date_from, date_to)
+        return {"orders": [_order_json(o) for o in rows]}
+
+    @app.post("/api/orders")
+    async def create_order(payload: dict, user: WebAppUser = Depends(current_user)):
+        u = await _registered_user(user)
+        if u["role"] != "director":
+            raise HTTPException(status_code=403, detail="Только директор")
+        client = (payload.get("client") or "").strip()
+        if not client:
+            raise HTTPException(status_code=400, detail="Укажите клиента")
+        oid = await db.create_order(
+            date=payload.get("date") or today(),
+            time=payload.get("time") or "15:00",
+            otype="wedding" if payload.get("type") == "wedding" else "regular",
+            client=client,
+            phone=payload.get("phone", ""),
+            delivery=payload.get("delivery") or "Самовывоз · Студия",
+            refs=payload.get("refs") or [],
+            composition=payload.get("composition", ""),
+            has_card=bool(payload.get("has_card")),
+            card_text=payload.get("card_text", ""),
+            call_note=payload.get("call_note", ""),
+            comment=payload.get("comment", ""),
+            budget_mode=payload.get("budget_mode") or "exact",
+            amount=int(payload.get("amount") or 0),
+            amount_max=int(payload["amount_max"]) if payload.get("amount_max") else None,
+            prepaid=int(payload.get("prepaid") or 0))
+        return {"id": oid}
+
+    @app.put("/api/orders/{order_id}")
+    async def edit_order(order_id: int, payload: dict, user: WebAppUser = Depends(current_user)):
+        u = await _registered_user(user)
+        if u["role"] != "director":
+            raise HTTPException(status_code=403, detail="Только директор")
+        order = await db.get_order(order_id)
+        if not order:
+            raise HTTPException(status_code=404, detail="Заказ не найден")
+        import json
+        kw = {}
+        for k in ("date", "time", "client", "phone", "delivery", "composition",
+                  "card_text", "call_note", "comment", "budget_mode"):
+            if payload.get(k) is not None:
+                kw[k] = payload[k]
+        if payload.get("type") in ("wedding", "regular"):
+            kw["type"] = payload["type"]
+        if payload.get("refs") is not None:
+            kw["refs"] = json.dumps(payload["refs"], ensure_ascii=False)
+        if payload.get("has_card") is not None:
+            kw["has_card"] = 1 if payload["has_card"] else 0
+        if payload.get("amount") is not None:
+            kw["amount"] = int(payload["amount"])
+        if payload.get("amount_max") is not None:
+            kw["amount_max"] = int(payload["amount_max"]) or None
+        if payload.get("prepaid") is not None:
+            kw["prepaid"] = int(payload["prepaid"])
+        if kw:
+            await db.update_order(order_id, **kw)
+        return {"ok": True}
+
+    # ── Продажи за день ───────────────────────────────────
+
+    @app.get("/api/sales")
+    async def sales_day(date: str | None = None, user: WebAppUser = Depends(current_user)):
+        await _registered_user(user)
+        rows = await db.get_sales_for_date(date or today())
+        return {"date": date or today(), "sales": [
+            {"id": r["id"], "kind": r["kind_name"], "florist_id": r["florist_id"],
+             "florist_name": r["florist_name"], "price": r["price"]} for r in rows]}
+
+    # ── Статистика флориста для дашборда премии ───────────
+
+    @app.get("/api/stats")
+    async def stats(florist_id: int, month: str | None = None,
+                    user: WebAppUser = Depends(current_user)):
+        u = await _registered_user(user)
+        if u["role"] != "director" and u["id"] != florist_id:
+            raise HTTPException(status_code=403, detail="Нельзя смотреть чужую статистику")
+        ym = month or year_month()
+        pts = await db.get_points_stats(ym, florist_id)
+        base = await db.get_standards_stats(ym, florist_id)
+        shifts = await db.get_shift_points(florist_id, ym)
+        fl = await db.get_user_by_id(florist_id)
+        return {"florist": fl["name"] if fl else "?", "month": ym,
+                "points": pts, "base": base, "shifts": shifts}
 
     @app.post("/api/tasks/{task_id}/status")
     async def task_status(task_id: int, payload: dict, user: WebAppUser = Depends(current_user)):
@@ -386,6 +543,26 @@ def create_app() -> FastAPI:
         return {"answer": await ask_claude(question)}
 
     return app
+
+
+def _order_json(o: dict) -> dict:
+    return {
+        "id": o["id"], "date": o["date"], "time": o.get("time") or "15:00",
+        "type": o.get("type") or "regular",
+        "type_label": "Свадебный" if o.get("type") == "wedding" else "Обычный",
+        "client": o["client"], "phone": o.get("phone") or "",
+        "delivery": o.get("delivery") or "",
+        "refs": o.get("refs") or [],
+        "composition": o.get("composition") or "",
+        "has_card": bool(o.get("has_card")),
+        "card_text": o.get("card_text") or "",
+        "call_note": o.get("call_note") or "",
+        "comment": o.get("comment") or "",
+        "budget_mode": o.get("budget_mode") or "exact",
+        "amount": o.get("amount") or 0,
+        "amount_max": o.get("amount_max"),
+        "prepaid": o.get("prepaid") or 0,
+    }
 
 
 def _item_json(item: dict, days: int) -> dict:

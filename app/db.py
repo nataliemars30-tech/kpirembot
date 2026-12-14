@@ -176,6 +176,29 @@ async def init_db():
                 created_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS'))
             )""")
 
+        # Заказы (канбан): свадебные/обычные, бюджет, предоплата, референсы
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS orders (
+                id SERIAL PRIMARY KEY,
+                date TEXT NOT NULL,
+                time TEXT DEFAULT '15:00',
+                type TEXT DEFAULT 'regular',
+                client TEXT NOT NULL,
+                phone TEXT DEFAULT '',
+                delivery TEXT DEFAULT 'Самовывоз · Студия',
+                refs TEXT DEFAULT '[]',
+                composition TEXT DEFAULT '',
+                has_card INTEGER DEFAULT 0,
+                card_text TEXT DEFAULT '',
+                call_note TEXT DEFAULT '',
+                comment TEXT DEFAULT '',
+                budget_mode TEXT DEFAULT 'exact',
+                amount INTEGER DEFAULT 0,
+                amount_max INTEGER,
+                prepaid INTEGER DEFAULT 0,
+                created_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS'))
+            )""")
+
         # Миграции — добавляем колонки, если старая БД их ещё не имеет
         migrations = [
             "ALTER TABLE shifts ADD COLUMN IF NOT EXISTS open_receipt_photo TEXT",
@@ -207,6 +230,9 @@ async def init_db():
             "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS points INTEGER DEFAULT 0",
             "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS template_id INTEGER",
             "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS assign_mode TEXT DEFAULT 'fixed'",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS duration_min INTEGER DEFAULT 30",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS visibility TEXT DEFAULT 'all'",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS carried INTEGER DEFAULT 0",
         ]
         for sql in migrations:
             await conn.execute(sql)
@@ -877,3 +903,94 @@ async def update_idea(idea_id: int, **kwargs):
     async with pool().acquire() as conn:
         await conn.execute(f"UPDATE kaizen_ideas SET {sets} WHERE id = ${len(kwargs) + 1}",
                            *kwargs.values(), idea_id)
+
+
+# ── Заказы ─────────────────────────────────────────────────
+
+async def get_orders(date_from: str, date_to: str) -> list:
+    import json
+    async with pool().acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT * FROM orders WHERE date >= $1 AND date <= $2 ORDER BY date, time",
+            date_from, date_to)
+    result = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["refs"] = json.loads(d.get("refs") or "[]")
+        except Exception:
+            d["refs"] = []
+        result.append(d)
+    return result
+
+
+async def create_order(date, time, otype, client, phone="", delivery="Самовывоз · Студия",
+                       refs=None, composition="", has_card=False, card_text="",
+                       call_note="", comment="", budget_mode="exact",
+                       amount=0, amount_max=None, prepaid=0) -> int:
+    import json
+    async with pool().acquire() as conn:
+        row = await conn.fetchrow(
+            "INSERT INTO orders (date, time, type, client, phone, delivery, refs, composition, "
+            "has_card, card_text, call_note, comment, budget_mode, amount, amount_max, prepaid) "
+            "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id",
+            date, time, otype, client, phone, delivery,
+            json.dumps(refs or []), composition,
+            1 if has_card else 0, card_text, call_note, comment,
+            budget_mode, amount, amount_max, prepaid)
+    return row["id"]
+
+
+async def get_order(order_id: int) -> dict | None:
+    import json
+    async with pool().acquire() as conn:
+        d = row_to_dict(await conn.fetchrow("SELECT * FROM orders WHERE id = $1", order_id))
+    if d:
+        try:
+            d["refs"] = json.loads(d.get("refs") or "[]")
+        except Exception:
+            d["refs"] = []
+    return d
+
+
+async def update_order(order_id: int, **kwargs):
+    if not kwargs:
+        return
+    sets = ", ".join(f"{k} = ${i + 1}" for i, k in enumerate(kwargs))
+    async with pool().acquire() as conn:
+        await conn.execute(f"UPDATE orders SET {sets} WHERE id = ${len(kwargs) + 1}",
+                           *kwargs.values(), order_id)
+
+
+# ── Продажи и стата для премии ─────────────────────────────
+
+SOLD_STATUSES = ("sold_studio", "sold_flowwow", "sold_discount")
+
+
+async def get_sales_for_date(date_str: str) -> list:
+    """Продажи за день: букеты и композиции с ценой и флористом."""
+    async with pool().acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT b.id, 'Букет' AS kind_name, u.id AS florist_id, u.name AS florist_name, "
+            "COALESCE(b.sold_price, b.price) AS price "
+            "FROM bouquets b JOIN users u ON b.florist_id = u.id "
+            "WHERE b.sold_at LIKE $1 AND b.status = ANY($2) "
+            "UNION ALL "
+            "SELECT c.id, 'Композиция', u.id, u.name, COALESCE(c.sold_price, c.price) "
+            "FROM compositions c JOIN users u ON c.florist_id = u.id "
+            "WHERE c.sold_at LIKE $1 AND c.status = ANY($2) "
+            "ORDER BY 5 DESC",
+            f"{date_str}%", list(SOLD_STATUSES))
+    return [dict(r) for r in rows]
+
+
+async def get_shift_points(florist_id: int, year_month: str) -> list:
+    """Баллы по сменам (дням) за месяц — для графика темпа."""
+    async with pool().acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT date, SUM(points) AS pts FROM tasks "
+            "WHERE assigned_to = $1 AND date LIKE $2 "
+            "AND status IN ('done','rated','submitted') AND points > 0 "
+            "GROUP BY date ORDER BY date",
+            florist_id, f"{year_month}%")
+    return [{"date": r["date"], "pts": float(r["pts"] or 0)} for r in rows]

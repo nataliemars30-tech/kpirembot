@@ -30,6 +30,8 @@ def build_bot_app() -> Application:
     app.add_handler(CommandHandler("zakryt", h.cmd_zakryt))
     app.add_handler(CommandHandler("zadacha", h.cmd_new_task))
     app.add_handler(CommandHandler("ideya", h.cmd_ideya))
+    app.add_handler(CommandHandler("seed_demo", h.cmd_seed_demo))
+    app.add_handler(CommandHandler("clear_demo", h.cmd_clear_demo))
     app.add_handler(CommandHandler("zadachi", h.cmd_view_tasks))
     app.add_handler(CommandHandler("buket", h.cmd_buket))
     app.add_handler(CommandHandler("vitrina", h.cmd_vitrina))

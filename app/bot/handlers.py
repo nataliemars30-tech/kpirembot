@@ -2125,6 +2125,133 @@ async def cmd_pravila(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines))
 
 
+# ── Демо-данные для наглядности ───────────────────────────
+
+DEMO_TEMPLATES = [
+    # (title, category, kind, config, time, points)
+    ("Топ-18 проверка", "ежедневные", "daily", {}, "20:00", 1),
+    ("Замена воды во всех вазах", "вода", "interval", {"days": 4}, "12:00", 2),
+    ("Инвентаризация", "инвентаризация", "monthdays", {"monthdays": [1, 15]}, "11:00", 3),
+    ("Генеральная холодильников", "уборка", "interval", {"days": 14}, "17:00", 3),
+    ("Пост в IG", "контент", "weekdays", {"weekdays": [0, 3]}, "14:00", 2),
+]
+
+
+async def cmd_seed_demo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Наполняет систему демо-данными (стандарты + история месяца). Только директор."""
+    if not await is_director(update.effective_user.id):
+        return
+    import random
+    from datetime import date as _d, timedelta as _td
+    from app.standards import generate_for_date
+    rng = random.Random(42)
+
+    await update.message.reply_text("Создаю демо-данные: стандарты, история месяца, задачи…")
+
+    # 1. Шаблоны
+    existing = {t["title"] for t in await db.get_templates(active_only=False)}
+    for title, cat, kind, cfg, tme, pts in DEMO_TEMPLATES:
+        if title not in existing:
+            await db.create_template(title, cat, kind, cfg, tme, pts,
+                                     assign_mode="shift", mandatory=True)
+
+    # 2. Экземпляры 1..сегодня
+    today_d = _d.today()
+    first = today_d.replace(day=1)
+    for i in range((today_d - first).days + 1):
+        d = (first + _td(days=i)).isoformat()
+        await generate_for_date(d)
+
+    # 3. Статусы прошедших дней: 78% выполнено, 12% пропущено, 10% «не сделано»
+    async with db.pool().acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id, date FROM tasks WHERE type = 'standard' AND date < $1", today().isoformat())
+        for r in rows:
+            roll = rng.random()
+            if roll < 0.78:
+                await conn.execute(
+                    "UPDATE tasks SET status = 'done', submitted_at = date || ' ' || scheduled_time "
+                    "WHERE id = $1", r["id"])
+            elif roll < 0.90:
+                await conn.execute("UPDATE tasks SET status = 'missed' WHERE id = $1", r["id"])
+            else:
+                await conn.execute(
+                    "UPDATE tasks SET status = 'no', no_reason = 'не успели по клиентам' WHERE id = $1",
+                    r["id"])
+
+    # сегодняшние стандарты — как выполненные (смена заканчивается)
+    async with db.pool().acquire() as conn:
+        await conn.execute(
+            "UPDATE tasks SET status = 'done', submitted_at = $1 WHERE type = 'standard' AND date = $2",
+            now_iso(), today())
+
+    # 4. Разовые задачи (вчера/сегодня выполнены, завтра — открытые)
+    florists = await db.get_florists()
+    if florists:
+        f0 = florists[0]
+        f1 = florists[1] if len(florists) > 1 else florists[0]
+        y = (today_d - _td(days=1)).isoformat()
+        tmrw = (today_d + _td(days=1)).isoformat()
+        customs = [
+            (f0["id"], y, "11:00", "Пересадить фаленопсисы (3 шт.)", "hard", "done", 3),
+            (f0["id"], today(), "10:30", "Принять поставку от поставщика", "normal", "done", 2),
+            (f1["id"], today(), "13:00", "Срочный букет — клиент зашёл", "normal", "done", 2),
+            (f0["id"], tmrw, "10:30", "Пересадить монстеру в большой горшок", "normal", "pending", 2),
+            (f1["id"], tmrw, "16:00", "Собрать заказ Ольге К. — букет 3500", "hard", "pending", 3),
+        ]
+        for fid, d, tme, ttl, diff, st, pts in customs:
+            tid = await db.create_custom_task(fid, fid, d, tme, ttl, diff, False, False)
+            await db.update_task(tid, kind="custom", points=pts,
+                                 status=st, submitted_at=now_iso() if st == "done" else None)
+        # внеплановые за месяц
+        for i in range(3):
+            d = (today_d - _td(days=rng.randint(1, 10))).isoformat()
+            async with db.pool().acquire() as conn:
+                await conn.execute(
+                    "INSERT INTO tasks (type, kind, assigned_to, created_by, date, scheduled_time, title, "
+                    "status, points, submitted_at, difficulty) VALUES "
+                    "('custom','adhoc',$1,$1,$2,'18:00',$3,'done',$4,$5,'normal')",
+                    f0["id"], d, f"Внеплановая помощь клиенту ({i+1})", 2, d + " 18:20")
+
+    # 5. Кайдзен-идеи
+    if florists:
+        await db.create_idea(florists[0]["id"], "Ведро для обрезков у каждого рабочего места")
+        ideas = await db.get_ideas()
+        for idea in ideas:
+            if "Ведро" in idea["text"] and idea["status"] == "pending":
+                await db.update_idea(idea["id"], status="accepted")
+        if len(florists) > 1:
+            await db.create_idea(florists[1]["id"],
+                                 "Переставить стеллаж с упаковкой ближе к столу — экономит минут 10")
+
+    await update.message.reply_text(
+        "✅ Готово!\n\nОткройте приложение (кнопка REN Studio):\n"
+        "• 📋 День — брифинг и закрытые сегодня задачи\n"
+        "• 🗓 Месяц — календарь декабря со всеми задачами\n"
+        "• 🎯 Стандарты — дисциплина и прогресс по каждому\n\n"
+        "Завтра флористам придут реальные уведомления по стандартам в 11:00–20:00. "
+        "Убрать демо-данные: /clear_demo")
+
+
+async def cmd_clear_demo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not await is_director(update.effective_user.id):
+        return
+    async with db.pool().acquire() as conn:
+        titles = [t[0] for t in DEMO_TEMPLATES]
+        await conn.execute(
+            "DELETE FROM tasks WHERE template_id IN (SELECT id FROM task_templates WHERE title = ANY($1))",
+            titles)
+        await conn.execute("DELETE FROM task_templates WHERE title = ANY($1)", titles)
+        await conn.execute(
+            "DELETE FROM tasks WHERE (title LIKE 'Пересадить%' OR title LIKE 'Принять поставку%' "
+            "OR title LIKE 'Срочный букет%' OR title LIKE 'Собрать заказ Ольге%' "
+            "OR title LIKE 'Внеплановая помощь%') AND created_by = assigned_to")
+        await conn.execute(
+            "DELETE FROM kaizen_ideas WHERE text LIKE 'Ведро для обрезков%' "
+            "OR text LIKE 'Переставить стеллаж%'")
+    await update.message.reply_text("🧹 Демо-данные удалены. Стандарты и задачи из демо сняты.")
+
+
 # ── Служебные команды директора ───────────────────────────
 
 async def cmd_reset_users(update: Update, ctx: ContextTypes.DEFAULT_TYPE):

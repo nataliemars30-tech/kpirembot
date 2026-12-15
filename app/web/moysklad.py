@@ -1,4 +1,5 @@
 """Director-only preview of shipments and their positions from MoySklad."""
+import asyncio
 import os
 from datetime import date, timedelta
 from uuid import UUID
@@ -17,21 +18,26 @@ def _configured_token() -> str:
     return ""
 
 
-async def connection_status() -> str:
+async def connection_status() -> tuple[str, str]:
     if not _configured_token():
-        return "unconfigured"
+        return "unconfigured", "unknown"
     try:
-        await _read_collection("entity/demand", {"limit": 1})
+        payload = await demand_collection({"limit": 10, "order": "moment,desc"})
+        if not any(channel_name(item) for item in payload["rows"]):
+            try:
+                await asyncio.wait_for(shipment_details(payload["rows"][:3]), timeout=2)
+            except TimeoutError:
+                pass
     except HTTPException as error:
         if error.detail == ACCESS_ERROR:
-            return "access-denied"
+            return "access-denied", "unknown"
         if error.status_code == 504:
-            return "timeout"
-        return "unavailable"
-    return "connected"
+            return "timeout", "unknown"
+        return "unavailable", "unknown"
+    return "connected", ("detected" if any(channel_name(item) for item in payload["rows"]) else "unknown")
 
 
-async def _read_collection(path: str, params: dict) -> dict:
+async def _read_json(path: str, params: dict) -> dict:
     token = _configured_token()
     if not token:
         raise HTTPException(503, "МойСклад ещё не подключён")
@@ -55,7 +61,14 @@ async def _read_collection(path: str, params: dict) -> dict:
         raise HTTPException(502, "МойСклад не смог вернуть данные отгрузки") from None
     except (httpx.RequestError, ValueError):
         raise HTTPException(502, "Не удалось получить данные из МойСклад") from None
-    if not isinstance(payload, dict) or not isinstance(payload.get("rows"), list):
+    if not isinstance(payload, dict):
+        raise HTTPException(502, "МойСклад вернул неизвестный формат данных")
+    return payload
+
+
+async def _read_collection(path: str, params: dict) -> dict:
+    payload = await _read_json(path, params)
+    if not isinstance(payload.get("rows"), list):
         raise HTTPException(502, "МойСклад вернул неизвестный формат данных")
     if any(not isinstance(row, dict) for row in payload["rows"]):
         raise HTTPException(502, "МойСклад вернул неизвестный формат строки")
@@ -83,6 +96,107 @@ def _page(payload: dict, rows: list, limit: int, offset: int) -> dict:
     return {"rows": rows, "limit": limit, "offset": offset, "has_more": has_more}
 
 
+def shipment_points(kopecks: int | float) -> float:
+    if kopecks < 200_000:
+        return 0.25
+    if kopecks < 400_000:
+        return 0.5
+    if kopecks < 1_000_000:
+        return 1
+    if kopecks < 2_000_000:
+        return 2
+    return kopecks // 1_000_000
+
+
+def channel_name(item: dict) -> str | None:
+    order = item.get("customerOrder") or {}
+    for source in (item, order):
+        channel = source.get("salesChannel") or {}
+        if isinstance(channel, dict) and channel.get("name"):
+            return channel["name"]
+        for attr in source.get("attributes") or []:
+            if str(attr.get("name", "")).strip().casefold() == "канал продаж":
+                value = attr.get("value")
+                return value.get("name") if isinstance(value, dict) else value if isinstance(value, str) else None
+    return None
+
+
+async def demand_collection(params: dict) -> dict:
+    try:
+        return await _read_collection("entity/demand", {**params, "expand": "salesChannel"})
+    except HTTPException as error:
+        if error.detail != "МойСклад не смог вернуть данные отгрузки":
+            raise
+        return await _read_collection("entity/demand", params)
+
+
+async def shipment_details(rows: list[dict]) -> None:
+    orders = {}
+    channels = {}
+    gate = asyncio.Semaphore(4)
+
+    async def lookup(collection, ref, params):
+        async with gate:
+            try:
+                return await _read_json(f"entity/{collection}/{ref}", params)
+            except HTTPException:
+                return {}
+
+    async def enrich(item):
+        order = item.get("customerOrder") or {}
+        if (order_id := _reference_id(order)) and not order.get("name"):
+            if order_id not in orders:
+                orders[order_id] = asyncio.create_task(lookup("customerorder", order_id, {"expand": "salesChannel"}))
+            item["customerOrder"] = {**order, **await orders[order_id]}
+        if not channel_name(item):
+            order = item.get("customerOrder") or {}
+            ref = _reference_id(item.get("salesChannel")) or _reference_id(order.get("salesChannel"))
+            if ref:
+                if ref not in channels:
+                    channels[ref] = asyncio.create_task(lookup("saleschannel", ref, {}))
+                if (channel := await channels[ref]).get("name"):
+                    item["salesChannel"] = channel
+
+    await asyncio.gather(*(enrich(item) for item in rows))
+
+
+async def shipment_day(day: date, include_summary: bool, limit: int, offset: int) -> dict:
+    next_day = day + timedelta(days=1)
+    query = {"filter": f"moment>={day} 00:00:00;moment<{next_day} 00:00:00", "order": "moment,asc"}
+    params = {**query, "limit": 1000 if include_summary else limit,
+              "offset": 0 if include_summary else offset}
+    payload = await demand_collection(params)
+
+    all_rows = list(payload["rows"])
+    if include_summary:
+        while _page(payload, payload["rows"], params["limit"], params["offset"])["has_more"]:
+            params["offset"] += len(payload["rows"])
+            if not payload["rows"]:
+                break
+            payload = await demand_collection(params)
+            all_rows.extend(payload["rows"])
+
+    selected = all_rows[offset:offset + limit] if include_summary else all_rows
+    await shipment_details(selected)
+    rows = []
+    for item in selected:
+        order = item.get("customerOrder") or {}
+        amount = item.get("sum") or 0
+        rows.append({
+            "id": item.get("id"), "number": item.get("name"), "document_time": item.get("moment"),
+            "created_at": item.get("created"), "conducted": item.get("applicable"),
+            "owner_id": _reference_id(item.get("owner")),
+            "customer_order_id": _reference_id(order), "order_number": order.get("name"),
+            "channel": channel_name(item), "sum_kopecks": amount,
+            "points": shipment_points(amount) if item.get("applicable") and amount > 0 else 0,
+        })
+    page = _page(payload, rows, limit, offset)
+    if include_summary:
+        page["has_more"] = offset + len(rows) < len(all_rows)
+        page["total_kopecks"] = sum((item.get("sum") or 0) for item in all_rows if item.get("applicable"))
+    return page
+
+
 def shipment_router(current_user, registered_user) -> APIRouter:
     router = APIRouter(prefix="/api/integrations/moysklad")
 
@@ -91,32 +205,26 @@ def shipment_router(current_user, registered_user) -> APIRouter:
         if employee["role"] != "director":
             raise HTTPException(403, "Этот раздел доступен только директору")
 
-    @router.get("/shipments", dependencies=[Depends(require_director)])
+    @router.get("/shipments")
     async def shipments(
         day: date,
         limit: int = Query(25, ge=1, le=100),
         offset: int = Query(0, ge=0),
+        include_summary: bool = False,
+        florist_id: int | None = None,
+        user=Depends(current_user),
     ):
+        employee = await registered_user(user)
+        if employee["role"] != "director":
+            raise HTTPException(403, "Этот раздел доступен только директору")
         if day == date.max:
             raise HTTPException(422, "Выберите дату в рабочем диапазоне")
-        next_day = day + timedelta(days=1)
-        payload = await _read_collection("entity/demand", {
-            "filter": f"moment>={day} 00:00:00;moment<{next_day} 00:00:00",
-            "order": "moment,asc",
-            "limit": limit,
-            "offset": offset,
-        })
-        rows = [{
-            "id": item.get("id"),
-            "number": item.get("name"),
-            "document_time": item.get("moment"),
-            "created_at": item.get("created"),
-            "conducted": item.get("applicable"),
-            "owner_id": _reference_id(item.get("owner")),
-            "customer_order_id": _reference_id(item.get("customerOrder")),
-            "sum_kopecks": item.get("sum"),
-        } for item in payload["rows"]]
-        return _page(payload, rows, limit, offset)
+        if florist_id is not None:
+            from app import db
+            staff = await db.get_scheduled_florists(day.isoformat())
+            if len(staff) != 1 or staff[0]["id"] != florist_id:
+                return {"rows": [], "limit": limit, "offset": offset, "has_more": False, "total_kopecks": 0}
+        return await shipment_day(day, include_summary, limit, offset)
 
     @router.get("/shipments/{shipment_id}/positions", dependencies=[Depends(require_director)])
     async def positions(

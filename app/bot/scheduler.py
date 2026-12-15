@@ -1,4 +1,5 @@
 """Планировщик периодических задач бота."""
+import json
 import logging
 from datetime import date as _date, datetime, timedelta
 
@@ -47,8 +48,13 @@ async def is_flowwow_day() -> bool:
 
 async def job_generate_standards(app):
     """Генерирует задачи-стандарты из шаблонов на сегодня (и догоняет пропуски)."""
-    from app.standards import generate_for_date
-    n = await generate_for_date(today_msk())
+    from app.standards import generate_for_date, generate_occurrence
+    today_s = today_msk()
+    n = await generate_for_date(today_s)
+    horizon = _date.fromisoformat(today_s) + timedelta(days=61)
+    for template in await db.get_templates(active_only=True):
+        if json.loads(template.get("config") or "{}").get("start_date"):
+            await generate_occurrence(template, horizon)
     if n:
         log.info(f"[standards] создано {n} задач-стандартов на {today_msk()}")
 
@@ -309,6 +315,21 @@ async def job_composition_check_4day(app):
 
 # ── Разовые задачи ─────────────────────────────────────────
 
+async def job_explicit_task_reminders(app):
+    for task in await db.get_explicit_task_reminders(now_msk()):
+        if not await db.claim_task_reminder(task):
+            continue
+        try:
+            await app.bot.send_message(
+                task["telegram_id"],
+                f"Напоминание · {task['title']}\n{task['date']} в {task['scheduled_time']}",
+                reply_markup=kb.custom_task_kb(task["id"], require_photo=bool(task["require_photo"])),
+            )
+        except Exception:
+            await db.release_task_reminder(task)
+            log.exception("Could not deliver task reminder %s", task["id"])
+
+
 async def job_custom_tasks(app):
     """Каждые 5 минут — отправка разовых задач, время которых наступило + повторы."""
     today_s = today_msk()
@@ -537,6 +558,7 @@ def setup_scheduler(app) -> AsyncIOScheduler:
         scheduler.add_job(wrapn(job_composition_check_4day), CronTrigger(hour=12, minute=0, timezone=tz),
                           misfire_grace_time=3600)
         scheduler.add_job(wrapn(job_custom_tasks), "interval", minutes=5)
+        scheduler.add_job(wrapn(job_explicit_task_reminders), "interval", seconds=30)
         scheduler.add_job(wrapn(job_mandatory_task_deadline), CronTrigger(hour=0, minute=5, timezone=tz),
                           misfire_grace_time=3600)
         scheduler.add_job(wrapn(job_shift_report), CronTrigger(hour=20, minute=50, timezone=tz))

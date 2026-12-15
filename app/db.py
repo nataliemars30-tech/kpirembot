@@ -6,7 +6,7 @@
 import urllib.parse
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import asyncpg
 
@@ -258,6 +258,49 @@ async def init_db():
         ]
         for sql in migrations:
             await conn.execute(sql)
+
+        await conn.execute("""
+            ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reminder_minutes INTEGER[];
+            ALTER TABLE tasks ADD COLUMN IF NOT EXISTS attachment_id UUID;
+            CREATE TABLE IF NOT EXISTS task_attachments (
+                id UUID PRIMARY KEY, media_type TEXT NOT NULL, content BYTEA NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS task_reminder_delivery (
+                task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                scheduled TEXT NOT NULL, offset_minutes INTEGER NOT NULL,
+                PRIMARY KEY (task_id, scheduled, offset_minutes)
+            );
+            CREATE TABLE IF NOT EXISTS task_history (
+                id BIGSERIAL PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                changed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                before_values JSONB, after_values JSONB NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS task_history_task_id ON task_history (task_id, id);
+            CREATE OR REPLACE FUNCTION record_ren_task_change() RETURNS TRIGGER AS $$
+            DECLARE
+                ignored TEXT[] := ARRAY['sent_at','florist_msg_id','director_msg_id',
+                    'ack_alert_sent','reason_3h_sent','photo_file_id'];
+                old_data JSONB;
+                new_data JSONB := to_jsonb(NEW) - ignored;
+            BEGIN
+                IF TG_OP = 'UPDATE' THEN
+                    old_data := to_jsonb(OLD) - ignored;
+                    IF old_data = new_data THEN RETURN NEW; END IF;
+                END IF;
+                INSERT INTO task_history (task_id, before_values, after_values)
+                  VALUES (NEW.id, old_data, new_data);
+                RETURN NEW;
+            END;
+            $$ LANGUAGE plpgsql SET search_path FROM CURRENT;
+            DO $$
+            BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_trigger
+                              WHERE tgrelid = 'tasks'::regclass AND tgname = 'ren_task_change') THEN
+                    CREATE TRIGGER ren_task_change AFTER INSERT OR UPDATE ON tasks
+                    FOR EACH ROW EXECUTE FUNCTION record_ren_task_change();
+                END IF;
+            END $$;
+        """)
 
         defaults = {
             "vitrina_bouquets_time":     "14:00",
@@ -565,7 +608,7 @@ async def get_due_custom_tasks(date_str: str, time_str: str) -> list:
     async with pool().acquire() as conn:
         return [dict(r) for r in await conn.fetch(
             "SELECT * FROM tasks WHERE type IN ('custom','standard') AND date = $1 AND sent_at IS NULL "
-            "AND scheduled_time <= $2 AND status = 'pending' "
+            "AND scheduled_time <= $2 AND status = 'pending' AND reminder_minutes IS NULL "
             "AND (snoozed_until IS NULL OR snoozed_until <= $2)", date_str, time_str)]
 
 
@@ -573,7 +616,44 @@ async def get_pending_sent_custom_tasks(date_str: str) -> list:
     async with pool().acquire() as conn:
         return [dict(r) for r in await conn.fetch(
             "SELECT * FROM tasks WHERE type IN ('custom','standard') AND date = $1 "
-            "AND status = 'pending' AND sent_at IS NOT NULL", date_str)]
+            "AND status = 'pending' AND sent_at IS NOT NULL AND reminder_minutes IS NULL", date_str)]
+
+
+async def get_explicit_task_reminders(now: datetime) -> list:
+    local = now.replace(tzinfo=None)
+    async with pool().acquire() as conn:
+        return [dict(row) for row in await conn.fetch("""
+            SELECT t.*, u.telegram_id, r.minutes AS offset_minutes,
+                t.date || ' ' || t.scheduled_time AS scheduled,
+                (t.date || ' ' || t.scheduled_time)::timestamp - make_interval(mins => r.minutes) AS due
+            FROM tasks t JOIN users u ON t.assigned_to = u.id
+            CROSS JOIN LATERAL unnest(t.reminder_minutes) AS r(minutes)
+            WHERE t.date BETWEEN $2 AND $3 AND t.status = 'pending' AND u.active = 1
+              AND (t.date || ' ' || t.scheduled_time)::timestamp - make_interval(mins => r.minutes)
+                  BETWEEN $1::timestamp - interval '2 minutes' AND $1
+              AND NOT EXISTS (
+                SELECT 1 FROM task_reminder_delivery d WHERE d.task_id = t.id
+                  AND d.scheduled = t.date || ' ' || t.scheduled_time AND d.offset_minutes = r.minutes
+              )
+            ORDER BY due
+        """, local, str((local - timedelta(days=1)).date()), str((local + timedelta(days=1)).date()))]
+
+
+async def claim_task_reminder(task: dict) -> bool:
+    async with pool().acquire() as conn:
+        return bool(await conn.fetchval("""
+            INSERT INTO task_reminder_delivery (task_id, scheduled, offset_minutes)
+            SELECT id, $2, $3 FROM tasks WHERE id = $1 AND status = 'pending'
+               AND date || ' ' || scheduled_time = $2 AND $3 = ANY(reminder_minutes)
+            ON CONFLICT DO NOTHING RETURNING task_id
+        """, task["id"], task["scheduled"], task["offset_minutes"]))
+
+
+async def release_task_reminder(task: dict):
+    async with pool().acquire() as conn:
+        await conn.execute("""
+            DELETE FROM task_reminder_delivery WHERE task_id = $1 AND scheduled = $2 AND offset_minutes = $3
+        """, task["id"], task["scheduled"], task["offset_minutes"])
 
 
 async def get_missed_mandatory_tasks(date_str: str) -> list:
@@ -827,19 +907,32 @@ async def has_task_for_template(template_id: int, date_str: str) -> bool:
             template_id, date_str) is not None
 
 
-async def create_task_instance(template: dict, date_str: str, assignee_id: int) -> int:
-    """Создаёт задачу-экземпляр из шаблона на дату."""
-    async with pool().acquire() as conn:
-        row = await conn.fetchrow(
-            "INSERT INTO tasks (type, kind, title, category, assigned_to, date, scheduled_time, "
-            "status, points, template_id, assign_mode, require_photo, mandatory, created_by) "
-            "VALUES ('standard', 'standard', $1, $2, $3, $4, $5, 'pending', $6, $7, $8, $9, $10, NULL) "
-            "RETURNING id",
-            template["title"], template.get("category") or "общее", assignee_id,
-            date_str, template["scheduled_time"], template.get("points") or 1,
-            template["id"], template.get("assign_mode") or "shift",
-            template.get("require_photo") or 0, template.get("mandatory") if template.get("mandatory") is not None else 1)
-    return row["id"]
+async def create_task_instance(template: dict, date_str: str, assignee_id: int) -> int | None:
+    """Insert a recurring occurrence, serialized with other writers for the same template."""
+    import json
+    from uuid import UUID
+
+    config = json.loads(template.get("config") or "{}")
+    details = config.get("task") or {}
+    kind = details.get("kind", "standard")
+    attachment_id = UUID(details["attachment_id"]) if details.get("attachment_id") else None
+    async with pool().acquire() as conn, conn.transaction():
+        if not await conn.fetchval("SELECT id FROM task_templates WHERE id = $1 FOR UPDATE", template["id"]):
+            return None
+        return await conn.fetchval("""
+            INSERT INTO tasks (type, kind, title, category, assigned_to, date, scheduled_time,
+                status, points, template_id, assign_mode, require_photo, mandatory, created_by,
+                duration_min, visibility, difficulty, reminder_minutes, attachment_id)
+            SELECT $1,$1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17
+            WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE template_id = $8 AND date = $5)
+              AND NOT EXISTS (SELECT 1 FROM deleted_task_occurrences WHERE template_id = $8 AND date = $5)
+            RETURNING id
+        """, kind, template["title"], template.get("category") or "общее", assignee_id,
+            date_str, template["scheduled_time"], template.get("points") or 1, template["id"],
+            template.get("assign_mode") or "shift", template.get("require_photo") or 0,
+            template["mandatory"], details.get("created_by"), details.get("duration_min", 30),
+            details.get("visibility", "all"), details.get("difficulty", "normal"),
+            details.get("reminder_minutes"), attachment_id)
 
 
 async def get_tasks_between(date_from: str, date_to: str, florist_id: int | None = None) -> list:
@@ -861,7 +954,8 @@ async def get_template_progress(template_id: int, year_month: str) -> dict:
         row = await conn.fetchrow(
             "SELECT COUNT(*) AS total, "
             "SUM(CASE WHEN status IN ('done','rated','submitted') THEN 1 ELSE 0 END) AS done "
-            "FROM tasks WHERE template_id = $1 AND date LIKE $2",
+            "FROM tasks WHERE template_id = $1 AND date LIKE $2 AND status != 'cancelled' "
+            "AND date <= to_char(now() AT TIME ZONE 'Europe/Moscow', 'YYYY-MM-DD')",
             template_id, f"{year_month}%")
     total = row["total"] or 0
     done = row["done"] or 0
@@ -873,7 +967,8 @@ async def get_standards_stats(year_month: str, florist_id: int | None = None) ->
     """Дисциплина месяца: выполнено стандартов из назначенных."""
     q = ("SELECT COUNT(*) AS total, "
          "SUM(CASE WHEN status IN ('done','rated','submitted') THEN 1 ELSE 0 END) AS done "
-         "FROM tasks WHERE type = 'standard' AND date LIKE $1")
+         "FROM tasks WHERE type = 'standard' AND date LIKE $1 AND status != 'cancelled' "
+         "AND date <= to_char(now() AT TIME ZONE 'Europe/Moscow', 'YYYY-MM-DD')")
     params: list = [f"{year_month}%"]
     if florist_id:
         q += " AND assigned_to = $2"

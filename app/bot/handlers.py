@@ -7,6 +7,7 @@ from telegram.ext import ContextTypes, ConversationHandler
 
 from app import db
 from app.bot import keyboards as kb
+from app.roster import name_key
 from app.config import ANTHROPIC_API_KEY, PUBLIC_URL, REGISTER_NAME
 from app.kpi import (TASK_LABELS, RATING_LABELS, LATE_LABELS, calc_kpi, format_custom_tasks_stats,
                      format_kpi, format_sales_report, get_late_type)
@@ -116,9 +117,9 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = await db.get_user(update.effective_user.id)
     if user:
         await set_user_commands(ctx.bot, update.effective_user.id, user["role"])
-        role = "директор" if user["role"] == "director" else "флорист"
+        role = "директор" if user["role"] == "director" else ("сотрудник" if name_key(user["name"]) == "арсен" else "флорист")
         await update.message.reply_text(
-            f"Привет, {user['name']}! Ты зарегистрирована как {role}.\n\n"
+            f"Привет, {user['name']}! Твоя роль в REN — {role}.\n\n"
             + (_director_help() if user["role"] == "director" else _florist_help()),
             reply_markup=kb.miniapp_kb())
         return
@@ -138,11 +139,14 @@ async def register_name(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"{name}, ты зарегистрирована как директор!\n\n" + _director_help(),
             reply_markup=kb.miniapp_kb())
     else:
+        is_helper = name_key(name) == "арсен"
+        label = "сотрудник" if is_helper else "флорист"
         await update.message.reply_text(
-            f"{name}, ты зарегистрирована как флорист!\n\n" + _florist_help(),
+            f"{name}, регистрация завершена. Твоя роль в REN — {label}.\n\n"
+            + ("Задачи можно открыть в Mini App." if is_helper else _florist_help()),
             reply_markup=kb.miniapp_kb())
         if director:
-            await ctx.bot.send_message(director["telegram_id"], f"Новый флорист: {name}")
+            await ctx.bot.send_message(director["telegram_id"], f"Регистрация · {label}: {name}")
     return ConversationHandler.END
 
 

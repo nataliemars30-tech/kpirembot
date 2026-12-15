@@ -14,6 +14,7 @@ log = logging.getLogger(__name__)
 def build_bot_app() -> Application:
     from app import db
     from app.bot import handlers as h
+    from app.bot import notification_pilot
     from app.config import BOT_TOKEN, REGISTER_NAME
 
     app = Application.builder().token(BOT_TOKEN).build()
@@ -25,6 +26,9 @@ def build_bot_app() -> Application:
         per_message=False,
     )
     app.add_handler(reg_conv)
+    app.add_handler(CallbackQueryHandler(notification_pilot.callback, pattern=r"^renpilot:[0-9a-f]{8}:(15|30|work|done)$"))
+    app.add_handler(CommandHandler("test_notifications", notification_pilot.start))
+    app.add_handler(CommandHandler("stop_test_notifications", notification_pilot.stop))
     app.add_handler(CallbackQueryHandler(h.callback_handler))
     app.add_handler(CommandHandler("otkryt", h.cmd_otkryt))
     app.add_handler(CommandHandler("zakryt", h.cmd_zakryt))

@@ -84,7 +84,7 @@ def create_app() -> FastAPI:
 
     @app.get("/")
     async def index():
-        return FileResponse(STATIC_DIR / "index.html")
+        return FileResponse(STATIC_DIR / "index.html", headers={"X-REN-Notification-Pilot": "1"})
 
     # ── Общее ─────────────────────────────────────────────
 

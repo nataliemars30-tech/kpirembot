@@ -302,6 +302,20 @@ async def init_db():
             END $$;
         """)
 
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS moysklad_sales (
+                id UUID PRIMARY KEY, sale_day DATE NOT NULL, moment TEXT NOT NULL,
+                number TEXT NOT NULL, channel TEXT, amount_kopecks BIGINT NOT NULL,
+                points NUMERIC(10,2) NOT NULL, minutes INTEGER NOT NULL,
+                florist_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                seen_at TIMESTAMPTZ NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS moysklad_sales_by_day ON moysklad_sales (sale_day, florist_id);
+            CREATE TABLE IF NOT EXISTS moysklad_sales_sync (
+                month DATE PRIMARY KEY, refreshed_at TIMESTAMPTZ NOT NULL
+            );
+        """)
+
         defaults = {
             "vitrina_bouquets_time":     "14:00",
             "min_vitrina_bouquets":      "6",
@@ -967,7 +981,7 @@ async def get_standards_stats(year_month: str, florist_id: int | None = None) ->
     """Дисциплина месяца: выполнено стандартов из назначенных."""
     q = ("SELECT COUNT(*) AS total, "
          "SUM(CASE WHEN status IN ('done','rated','submitted') THEN 1 ELSE 0 END) AS done "
-         "FROM tasks WHERE type = 'standard' AND date LIKE $1 AND status != 'cancelled' "
+         "FROM tasks WHERE mandatory = 1 AND assigned_to IS NOT NULL AND date LIKE $1 AND status != 'cancelled' "
          "AND date <= to_char(now() AT TIME ZONE 'Europe/Moscow', 'YYYY-MM-DD')")
     params: list = [f"{year_month}%"]
     if florist_id:
@@ -981,33 +995,42 @@ async def get_standards_stats(year_month: str, florist_id: int | None = None) ->
             "pct": round(done / total * 100) if total else 0}
 
 
+# Use the same task credits in the monthly summary and in the shift chart.
+_TASK_CREDIT = """CASE
+    WHEN status = 'missed_mandatory' THEN -3
+    WHEN status NOT IN ('done','rated','submitted') THEN 0
+    WHEN kind IN ('custom','standard','project','adhoc') OR type = 'standard' THEN COALESCE(points, 0)
+    ELSE 0 END"""
+
+
 async def get_points_stats(year_month: str, florist_id: int) -> dict:
-    """Баллы флориста за месяц: разовые + внеплановые + кайдзен."""
+    month = date.fromisoformat(year_month + "-01")
     async with pool().acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT "
-            "COALESCE(SUM(CASE WHEN kind IN ('custom','project') "
-            "  AND status IN ('done','rated') THEN points ELSE 0 END),0) AS custom_pts, "
-            "COALESCE(SUM(CASE WHEN kind = 'adhoc' THEN points ELSE 0 END),0) AS adhoc_pts, "
-            "COALESCE(SUM(CASE WHEN type = 'standard' "
-            "  AND status IN ('done','rated','submitted') THEN points ELSE 0 END),0) AS standard_pts, "
-            "COALESCE(SUM(CASE WHEN status = 'missed_mandatory' THEN 3 ELSE 0 END),0) AS penalty "
-            "FROM tasks WHERE assigned_to = $1 AND date LIKE $2",
+        row = await conn.fetchrow(f"""
+            WITH credits AS (
+                SELECT ({_TASK_CREDIT}) AS pts,
+                    CASE WHEN mandatory = 1 OR type = 'standard' THEN 'standard'
+                         WHEN kind = 'adhoc' THEN 'adhoc' ELSE 'custom' END AS category
+                FROM tasks WHERE assigned_to = $1 AND date LIKE $2
+            )
+            SELECT
+                COALESCE(SUM(pts) FILTER (WHERE pts > 0 AND category = 'custom'), 0) AS custom,
+                COALESCE(SUM(pts) FILTER (WHERE pts > 0 AND category = 'standard'), 0) AS standard,
+                COALESCE(SUM(pts) FILTER (WHERE pts > 0 AND category = 'adhoc'), 0) AS adhoc,
+                -COALESCE(SUM(pts) FILTER (WHERE pts < 0), 0) AS penalty
+            FROM credits
+        """, florist_id, f"{year_month}%")
+        kaizen = await conn.fetchval(
+            """SELECT COALESCE(SUM(points),0) FROM kaizen_ideas
+               WHERE user_id = $1 AND status = 'accepted' AND created_at LIKE $2""",
             florist_id, f"{year_month}%")
-        kz = await conn.fetchval(
-            "SELECT COALESCE(SUM(points),0) FROM kaizen_ideas "
-            "WHERE user_id = $1 AND status = 'accepted' AND created_at LIKE $2",
-            florist_id, f"{year_month}%")
-    custom = row["custom_pts"] or 0
-    adhoc = row["adhoc_pts"] or 0
-    standard = row["standard_pts"] or 0
-    penalty = row["penalty"] or 0
-    kaizen = kz or 0
-    return {
-        "custom": custom, "adhoc": adhoc, "standard": standard,
-        "kaizen": kaizen, "penalty": penalty,
-        "total": custom + adhoc + kaizen - penalty,
-    }
+        sales = await conn.fetchval("""
+            SELECT COALESCE(SUM(points), 0) FROM moysklad_sales
+            WHERE florist_id = $1 AND sale_day >= $2 AND sale_day < $2 + interval '1 month'
+        """, florist_id, month)
+    result = {**dict(row), "kaizen": kaizen, "sales": float(sales)}
+    result["total"] = result["custom"] + result["standard"] + result["adhoc"] + kaizen + float(sales) - result["penalty"]
+    return result
 
 
 # ── Кайдзен-идеи ───────────────────────────────────────────
@@ -1121,12 +1144,62 @@ async def get_sales_for_date(date_str: str) -> list:
 
 
 async def get_shift_points(florist_id: int, year_month: str) -> list:
-    """Баллы по сменам (дням) за месяц — для графика темпа."""
+    """Daily totals from the same three sources as the monthly progress."""
+    month = date.fromisoformat(year_month + "-01")
     async with pool().acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT date, SUM(points) AS pts FROM tasks "
-            "WHERE assigned_to = $1 AND date LIKE $2 "
-            "AND status IN ('done','rated','submitted') AND points > 0 "
-            "GROUP BY date ORDER BY date",
-            florist_id, f"{year_month}%")
-    return [{"date": r["date"], "pts": float(r["pts"] or 0)} for r in rows]
+        rows = await conn.fetch(f"""
+            WITH credits AS (
+                SELECT date AS day, ({_TASK_CREDIT}) AS pts FROM tasks
+                WHERE assigned_to = $1 AND date LIKE $2
+                UNION ALL
+                SELECT left(created_at, 10), points FROM kaizen_ideas
+                WHERE user_id = $1 AND status = 'accepted' AND created_at LIKE $2
+                UNION ALL
+                SELECT sale_day::text, points FROM moysklad_sales
+                WHERE florist_id = $1 AND sale_day >= $3 AND sale_day < $3 + interval '1 month'
+            )
+            SELECT day AS date, SUM(pts) AS pts FROM credits WHERE pts != 0
+            GROUP BY day ORDER BY day
+        """, florist_id, f"{year_month}%", month)
+    return [{"date": row["date"], "pts": float(row["pts"])} for row in rows]
+
+
+async def moysklad_last_sync(month: date) -> datetime | None:
+    async with pool().acquire() as conn:
+        return await conn.fetchval("SELECT refreshed_at FROM moysklad_sales_sync WHERE month = $1", month)
+
+
+async def replace_moysklad_sales(start: date, end: date, observed: datetime, rows: list[tuple]) -> None:
+    async with pool().acquire() as conn, conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock(1598794301)")
+        current = await conn.fetchval("SELECT refreshed_at FROM moysklad_sales_sync WHERE month = $1", start)
+        if current and current >= observed:
+            return
+        await conn.executemany("""
+            INSERT INTO moysklad_sales
+                (id, sale_day, moment, number, channel, amount_kopecks, points, minutes, florist_id, seen_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+            ON CONFLICT (id) DO UPDATE SET sale_day=excluded.sale_day, moment=excluded.moment,
+                number=excluded.number, channel=COALESCE(excluded.channel,moysklad_sales.channel),
+                amount_kopecks=excluded.amount_kopecks, points=excluded.points,
+                minutes=excluded.minutes, florist_id=excluded.florist_id, seen_at=excluded.seen_at
+                WHERE moysklad_sales.seen_at <= excluded.seen_at
+        """, [(*row, observed) for row in rows])
+        await conn.execute("""
+            DELETE FROM moysklad_sales WHERE sale_day >= $1 AND sale_day < $2 AND seen_at <= $3
+               AND NOT (id = ANY($4::uuid[]))
+        """, start, end, observed, [row[0] for row in rows])
+        await conn.execute("""
+            INSERT INTO moysklad_sales_sync (month, refreshed_at) VALUES ($1,$2)
+            ON CONFLICT (month) DO UPDATE SET refreshed_at=excluded.refreshed_at
+        """, start, observed)
+
+
+async def get_moysklad_sales_for_day(day: date, florist_id: int | None = None) -> list[dict]:
+    async with pool().acquire() as conn:
+        return [dict(row) for row in await conn.fetch("""
+            SELECT s.*, u.name AS florist_name FROM moysklad_sales s
+            LEFT JOIN users u ON u.id = s.florist_id AND u.active = 1
+            WHERE s.sale_day = $1 AND ($2::integer IS NULL OR u.id = $2)
+            ORDER BY s.moment, s.id
+        """, day, florist_id)]

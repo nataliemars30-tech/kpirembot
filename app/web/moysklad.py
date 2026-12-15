@@ -2,6 +2,7 @@
 import asyncio
 import os
 from datetime import date, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 from uuid import UUID
 
 import httpx
@@ -96,6 +97,13 @@ def _page(payload: dict, rows: list, limit: int, offset: int) -> dict:
     return {"rows": rows, "limit": limit, "offset": offset, "has_more": has_more}
 
 
+def shipment_amount(value) -> int:
+    amount = Decimal(str(value))
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("Invalid shipment amount")
+    return int(amount.to_integral_value(rounding=ROUND_HALF_UP))
+
+
 def shipment_points(kopecks: int | float) -> float:
     if kopecks < 200_000:
         return 0.25
@@ -106,6 +114,18 @@ def shipment_points(kopecks: int | float) -> float:
     if kopecks < 2_000_000:
         return 2
     return kopecks // 1_000_000
+
+
+def estimated_minutes(kopecks: int) -> int:
+    if kopecks < 200_000:
+        return 20
+    if kopecks < 400_000:
+        return 25
+    if kopecks < 1_000_000:
+        return 30
+    if kopecks < 2_000_000:
+        return 40
+    return 45
 
 
 def channel_name(item: dict) -> str | None:
@@ -181,7 +201,7 @@ async def shipment_day(day: date, include_summary: bool, limit: int, offset: int
     rows = []
     for item in selected:
         order = item.get("customerOrder") or {}
-        amount = item.get("sum") or 0
+        amount = shipment_amount(item.get("sum") or 0)
         rows.append({
             "id": item.get("id"), "number": item.get("name"), "document_time": item.get("moment"),
             "created_at": item.get("created"), "conducted": item.get("applicable"),
@@ -189,11 +209,12 @@ async def shipment_day(day: date, include_summary: bool, limit: int, offset: int
             "customer_order_id": _reference_id(order), "order_number": order.get("name"),
             "channel": channel_name(item), "sum_kopecks": amount,
             "points": shipment_points(amount) if item.get("applicable") and amount > 0 else 0,
+            "minutes": estimated_minutes(amount) if item.get("applicable") and amount > 0 else 0,
         })
     page = _page(payload, rows, limit, offset)
     if include_summary:
         page["has_more"] = offset + len(rows) < len(all_rows)
-        page["total_kopecks"] = sum((item.get("sum") or 0) for item in all_rows if item.get("applicable"))
+        page["total_kopecks"] = sum(shipment_amount(item.get("sum") or 0) for item in all_rows if item.get("applicable"))
     return page
 
 

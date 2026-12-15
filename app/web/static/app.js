@@ -34,8 +34,6 @@ const state = {
   viewVersion: 0,
   calCellHeight: 92,
   tasks: [],            // на выбранный день
-  sales: [],
-  statsCache: {},
 };
 
 // ── Утилиты ───────────────────────────────────────────────
@@ -55,7 +53,6 @@ async function api(path, options = {}) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || `Ошибка ${res.status}`);
   }
-  if (options.method && options.method !== "GET") state.statsCache = {};
   return res.json();
 }
 
@@ -86,7 +83,16 @@ function rawBonusByPoints(points) {
   for (const s of BONUS_STEPS) if (points >= s.pts) bonus = s.rub;
   return bonus;
 }
-function saleMins(price) { return 15 + Math.round((price || 0) / 300); }
+function hoursAndMinutes(minutes) {
+  const hours = Math.floor(minutes / 60), remainder = minutes % 60;
+  return [hours ? hours + " ч" : "", remainder ? remainder + " мин" : ""].filter(Boolean).join(" ") || "0 мин";
+}
+
+function salesSyncNotice(status) {
+  if (status === "stale") return '<div class="summary-stat-label">МойСклад временно недоступен. Показаны последние подтверждённые данные.</div>';
+  if (status === "unavailable") return '<div class="summary-stat-label">Данные продаж ещё не получены из МоегоСклада.</div>';
+  return "";
+}
 
 // назначение срочности карточки
 function urgencyOf(t) {
@@ -150,12 +156,13 @@ async function loadDayData(ds, fid) {
     api(`/api/sales?date=${ds}`),
   ]);
   const tasks = data.day_tasks.filter(t => ["standard", "custom", "project", "adhoc"].includes(t.kind));
-  return { ...data, tasks, sales: fid ? salesData.sales.filter(s => s.florist_id === fid) : salesData.sales };
+  const sales = fid ? salesData.sales.filter(s => s.florist_id === fid)
+    : state.role === "my" ? [] : salesData.sales;
+  return { ...data, tasks, sales, salesSync: salesData.sync };
 }
 
-async function loadStats(fid) {
-  if (!state.statsCache[fid]) state.statsCache[fid] = await api(`/api/stats?florist_id=${fid}`);
-  return state.statsCache[fid];
+function loadStats(fid) {
+  return api(`/api/stats?florist_id=${fid}`);
 }
 
 // ── ВИД: День ─────────────────────────────────────────────
@@ -173,12 +180,12 @@ async function renderDay(version = state.viewVersion) {
   tasks.sort((a, b) => Number(a.done) - Number(b.done) || a.scheduled_time.localeCompare(b.scheduled_time));
   const isOff = isFlorist && !data.shift_ids?.includes(fid || ME.id);
   state.tasks = tasks;
-  state.sales = data.sales;
-  state.statsCache = {};
+  const sales = data.sales;
   const doneCount = tasks.filter(t => t.done).length;
   const pctDone = tasks.length ? Math.round((doneCount / tasks.length) * 100) : 0;
   const taskMins = tasks.reduce((a, t) => a + (t.duration_min || 30), 0);
-  const salesMins = state.sales.reduce((a, s) => a + saleMins(s.price), 0);
+  const salesMins = sales.reduce((a, sale) => a + (sale.minutes || 0), 0);
+  const salesPoints = sales.reduce((a, sale) => a + (sale.points || 0), 0);
   const planHours = ((taskMins + salesMins) / 60).toFixed(1).replace(".0", "");
 
   let headerHtml = "";
@@ -195,39 +202,42 @@ async function renderDay(version = state.viewVersion) {
         </div>
       </div>`;
   } else {
-    const shiftMins = 660, breakMins = 60;
-    const tPct = Math.min(60, Math.round((taskMins / shiftMins) * 100));
-    const sPct = Math.min(30, Math.round((salesMins / shiftMins) * 100));
-    const bPct = Math.round((breakMins / shiftMins) * 100);
+    const shiftMins = isOff ? 0 : 660;
+    const breakMins = isOff ? 0 : 60;
+    const freeMins = Math.max(0, shiftMins - breakMins - taskMins - salesMins);
+    const overMins = Math.max(0, breakMins + taskMins + salesMins - shiftMins);
+    const percentBase = Math.max(1, shiftMins, taskMins + salesMins + breakMins);
+    const pct = minutes => minutes / percentBase * 100;
+    const showLocalList = ME.role !== "director" || data.salesSync === "test" ||
+      data.salesSync === "unconfigured" || isOff;
 
     headerHtml = `
       <div class="card">
         <div class="mini-box" style="margin-bottom:10px">
-          <div class="summary-stat-label">Выполнено задач сегодня</div>
+          <div class="summary-stat-label">Выполнено задач${ds === ME.today ? " сегодня" : ""}</div>
           <div class="summary-stat-val">${doneCount} из ${tasks.length} (${pctDone}%)</div>
         </div>
-        <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;">
-          <span>Смена 11 ч</span><span>Задачи ${taskMins} мин · Продажи ${salesMins} мин · Перерыв 1 ч</span>
+        <div class="shipments-head">
+          <strong>${isOff ? "Выходной по графику" : "Смена 11 ч"}</strong>
+          ${isOff ? "" : `<strong>${overMins ? "Сверх плана " + hoursAndMinutes(overMins) : "Свободно " + hoursAndMinutes(freeMins)}</strong>`}
         </div>
         <div class="shift-timeline-bar">
-          <div class="bar-tasks" style="width:${tPct}%"></div>
-          <div class="bar-sales" style="width:${sPct}%"></div>
-          <div class="bar-break" style="width:${bPct}%"></div>
+          <div class="bar-tasks" style="width:${pct(taskMins)}%"></div>
+          <div class="bar-sales" style="width:${pct(salesMins)}%"></div>
+          <div class="bar-break" style="width:${pct(breakMins)}%"></div>
         </div>
         <div class="legend-inline">
-          <span class="legend-item"><span class="sq" style="background:var(--task-bar)"></span>Задачи</span>
-          <span class="legend-item"><span class="sq" style="background:var(--sale-bar)"></span>Продажи (по сумме)</span>
-          <span class="legend-item"><span class="sq" style="background:var(--break-bar)"></span>Перерыв 1 ч</span>
+          <span class="legend-item"><span class="sq" style="background:var(--task-bar)"></span>Задачи · ${hoursAndMinutes(taskMins)}</span>
+          <span class="legend-item"><span class="sq" style="background:var(--sale-bar)"></span>Продажи · ${hoursAndMinutes(salesMins)}</span>
+          ${breakMins ? '<span class="legend-item"><span class="sq" style="background:var(--break-bar)"></span>Перерыв · 1 ч</span>' : ""}
         </div>
-        ${state.sales.length ? `
-          <div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--line);">
-            <div class="summary-stat-label" style="margin-bottom:4px;">Продажи за смену</div>
-            ${state.sales.map(s => `
-              <div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0;">
-                <span><span class="sq" style="background:var(--sale-bar);margin-right:6px;"></span>${esc(s.kind)} №${s.id} (${fmt(s.price)} ₽)</span>
-                <span style="color:var(--muted);font-weight:600;">~${saleMins(s.price)} мин</span>
-              </div>`).join("")}
-          </div>` : ""}
+        ${sales.length ? `
+          <div class="summary-stat-label" style="margin-top:8px">Продажи за смену · ${fmt(salesPoints)} б. · время расчётное</div>
+          ${showLocalList ? sales.map(s => `
+            <div class="shipment-row"><span>${esc(s.kind)} №${esc(s.number)}<small>${esc(s.channel || "")}</small></span>
+              <span class="shipment-amount"><strong>${fmt(s.price)} ₽</strong><small>${hoursAndMinutes(s.minutes)}${s.points ? " · " + fmt(s.points) + " б." : ""}</small></span>
+            </div>`).join("") : ""}` : ""}
+        ${salesSyncNotice(data.salesSync)}
       </div>`;
   }
 
@@ -253,8 +263,8 @@ async function renderDay(version = state.viewVersion) {
       <button class="btn-secondary" onclick="shiftDay(-1)">‹ ${esc(shortDay(addDays(ds, -1)))}</button>
       <button class="btn-secondary" onclick="shiftDay(1)">${esc(shortDay(addDays(ds, 1)))} ›</button>
     </div>
-    ${isOff && tasks.length ? '<div class="summary-stat-label" style="margin-bottom:8px">Выходной по графику</div>' : ""}
     ${headerHtml}
+    ${!isFlorist ? salesSyncNotice(data.salesSync) : ""}
     ${notificationTest && !fid ? notificationTestCard(notificationTest) : ""}
     <div class="section-head">
       <div class="section-title">Задачи · ${esc(shortDay(ds))}</div>
@@ -268,14 +278,14 @@ async function renderDay(version = state.viewVersion) {
         <div class="summary-stat-label">Загрузка…</div>
       </section>` : ""}`;
 
-  if (container.querySelector("#shipmentPanel")) loadShipments(ds, fid);
+  if (container.querySelector("#shipmentPanel")) loadShipments(ds, fid, sales);
   const testButton = container.querySelector("[data-complete-notification-test]");
   if (testButton) testButton.onclick = () => completeNotificationTest(notificationTest, testButton);
   container.querySelectorAll("[data-toggle]").forEach(b => b.onclick = (e) => { e.stopPropagation(); toggleTaskDone(b.dataset.toggle); });
   container.querySelectorAll("[data-taskmodal]").forEach(elm => elm.onclick = () => openTaskModal(elm.dataset.taskmodal));
 }
 
-async function loadShipments(day, fid, offset = 0) {
+async function loadShipments(day, fid, accounted, offset = 0) {
   const panel = document.getElementById("shipmentPanel");
   if (!panel) return;
   const title = "<strong>Отгрузки МойСклад</strong>";
@@ -284,21 +294,26 @@ async function loadShipments(day, fid, offset = 0) {
   try {
     const page = await api(`/api/integrations/moysklad/shipments?${query}`);
     if (!panel.isConnected) return;
-    panel.innerHTML = `<div class="shipments-head">${title}<strong>${fmt(page.total_kopecks / 100)} ₽</strong></div>` + (page.rows.length ? page.rows.map((item, index) => `
-      <button class="shipment-row" data-shipment-index="${index}">
+    const credits = new Map(accounted.filter(sale => sale.source === "moysklad").map(sale => [sale.id, sale]));
+    panel.innerHTML = `<div class="shipments-head">${title}<strong>${fmt(page.total_kopecks / 100)} ₽</strong></div>` + (page.rows.length ? page.rows.map((item, index) => {
+      const credit = credits.get(item.id);
+      const note = !item.conducted ? " · Черновик" : !credit || credit.price !== item.sum_kopecks / 100
+        ? " · Ожидает учёта" : !credit.florist_id ? " · Сотрудник не определён" : "";
+      return `<button class="shipment-row" data-shipment-index="${index}">
         <span>${esc(item.document_time?.slice(11, 16))} · №${esc(item.number)}
-          <small>${esc(item.channel || "Канал не указан")}${item.order_number ? " · Заказ №" + esc(item.order_number) : ""}${item.conducted ? "" : " · Черновик"}</small></span>
-        <span class="shipment-amount"><strong>${fmt(item.sum_kopecks / 100)} ₽</strong><small>${fmt(item.points)} б.</small></span>
-      </button>`).join("") : '<div class="summary-stat-label">На эту дату отгрузок нет.</div>');
+          <small>${esc(item.channel || "Канал не указан")}${item.order_number ? " · Заказ №" + esc(item.order_number) : ""}${note}</small></span>
+        <span class="shipment-amount"><strong>${fmt(item.sum_kopecks / 100)} ₽</strong><small>${fmt(item.points)} б.${item.minutes ? " · " + hoursAndMinutes(item.minutes) : ""}</small></span>
+      </button>`;
+    }).join("") : '<div class="summary-stat-label">На эту дату отгрузок нет.</div>');
     panel.querySelectorAll("[data-shipment-index]").forEach(button => {
       button.onclick = () => openShipment(page.rows[Number(button.dataset.shipmentIndex)]);
     });
-    if (offset > 0) addPageButton(panel, "Назад", () => loadShipments(day, fid, Math.max(0, offset - page.limit)));
-    if (page.has_more) addPageButton(panel, "Дальше", () => loadShipments(day, fid, offset + page.limit));
+    if (offset > 0) addPageButton(panel, "Назад", () => loadShipments(day, fid, accounted, Math.max(0, offset - page.limit)));
+    if (page.has_more) addPageButton(panel, "Дальше", () => loadShipments(day, fid, accounted, offset + page.limit));
   } catch (e) {
     if (!panel.isConnected || e.message === "auth") return;
     panel.innerHTML = title + `<div class="summary-stat-label">${esc(e.message)}</div>`;
-    addPageButton(panel, "Обновить", () => loadShipments(day, fid, offset));
+    addPageButton(panel, "Обновить", () => loadShipments(day, fid, accounted, offset));
   }
 }
 
@@ -766,7 +781,7 @@ async function renderProgress(version) {
   const avgShift = shifts.length ? (shifts.reduce((a, s) => a + s.pts, 0) / shifts.length).toFixed(1) : "0";
   const nextStep = BONUS_STEPS.find(s => s.pts > p.total && s.rub <= cap);
   const needPts = nextStep ? Math.max(0, nextStep.pts - p.total) : 0;
-  const maxScale = 15;
+  const maxScale = Math.max(15, ...shifts.map(shift => Math.ceil(shift.pts)));
   const ringDeg = Math.min(360, Math.round((basePct / 100) * 360));
 
   container.innerHTML = `
@@ -775,12 +790,13 @@ async function renderProgress(version) {
         ${shiftStaff.map(f => `<button class="seg-btn ${f.id === fid ? "active" : ""}" data-pfid="${f.id}">${esc(f.name)}</button>`).join("")}
       </div>` : ""}
 
+    ${salesSyncNotice(stats.sales_sync)}
     <div class="hero-bonus">
       <div>
         <div class="summary-stat-label">Премия за месяц · ${esc(stats.florist)}</div>
         <div class="hero-amount">${fmt(bonus)} ₽</div>
         <div style="font-size:12px;color:var(--muted);">
-          Набрано ${p.total} б. · ${nextStep ? `до ${fmt(nextStep.rub)} ₽ («${nextStep.name}») осталось ${needPts} б.` : `максимум для базы (${fmt(cap)} ₽)`}
+          Набрано ${fmt(p.total)} б. · ${nextStep ? `до ${fmt(nextStep.rub)} ₽ («${nextStep.name}») осталось ${fmt(needPts)} б.` : `максимум для базы (${fmt(cap)} ₽)`}
         </div>
       </div>
       <div style="text-align:right;">
@@ -794,7 +810,7 @@ async function renderProgress(version) {
       <div class="card" style="margin-bottom:0;display:flex;align-items:center;gap:10px;">
         <div class="ring-wrap" style="background:conic-gradient(#1b6b3a ${ringDeg}deg, #ece7df 0deg);border-radius:50%;padding:7px;">
           <div style="width:100%;height:100%;background:#fff;border-radius:50%;display:flex;align-items:center;justify-content:center;">
-            <span class="ring-label">${fmt(Math.floor(basePct * 10) / 10)}%</span>
+            <span class="ring-label">${base.total ? fmt(Math.floor(basePct * 10) / 10) + "%" : "—"}</span>
           </div>
         </div>
         <div>
@@ -805,10 +821,15 @@ async function renderProgress(version) {
       </div>
       <div class="card" style="margin-bottom:0;">
         <div style="font-size:12px;font-weight:700;margin-bottom:6px;">Баллы по источникам</div>
-        <div style="font-size:11px;margin-bottom:4px;">Разовые и проекты: <strong>${p.custom}</strong></div>
-        <div style="font-size:11px;margin-bottom:4px;">Стандарты: <strong>${p.standard}</strong></div>
-        <div style="font-size:11px;margin-bottom:4px;">Внеплановые: <strong>+${p.adhoc}</strong> · Кайдзен: <strong>+${p.kaizen}</strong></div>
-        <div style="font-size:11px;">Штрафы: <strong>−${p.penalty}</strong></div>
+        ${[
+          ["Продажи · МойСклад", p.sales],
+          ["Обязательная база", p.standard],
+          ["Дополнительные дела", p.custom + p.adhoc + p.kaizen],
+        ].map(([label, points]) => {
+          const earned = p.total + p.penalty;
+          return `<div style="font-size:11px;margin-bottom:4px;">${label} · <strong>${fmt(points)} б.</strong>${earned > 0 ? " (" + Math.round(points / earned * 100) + "%)" : ""}</div>`;
+        }).join("")}
+        ${p.penalty ? `<div style="font-size:11px;">Снижения · −${fmt(p.penalty)} б.</div>` : ""}
       </div>
     </div>
 
@@ -819,19 +840,19 @@ async function renderProgress(version) {
       </div>
       ${shifts.length ? `
       <div class="chart-box">
-        <div class="target-line-10"><span>10 б.</span></div>
+        <div class="target-line-10" style="bottom: ${10 / maxScale * 100}%"><span>10 б.</span></div>
         ${shifts.map(sh => {
-          const hPct = Math.max(8, Math.min(100, Math.round((sh.pts / maxScale) * 100)));
+          const hPct = Math.max(0, Math.round((sh.pts / maxScale) * 100));
           const color = sh.pts >= 10 ? "#1b6b3a" : sh.pts >= 9 ? "#d9822b" : "#b8b2a8";
           const dLbl = new Date(sh.date + "T00:00:00").toLocaleDateString("ru-RU", { day: "numeric", month: "short" });
           return `
             <div class="bar-col">
-              <div class="bar-val">${sh.pts}</div>
+              <div class="bar-val">${fmt(sh.pts)}</div>
               <div class="bar-fill" style="height:${hPct}%;background:${color};"></div>
               <div class="bar-day">${dLbl}</div>
             </div>`;
         }).join("")}
-      </div>` : `<div class="empty-state">Пока нет закрытых задач в этом месяце</div>`}
+      </div>` : `<div class="empty-state">В этом месяце пока нет начислений</div>`}
       <div style="font-size:11px;color:var(--muted);margin-top:8px;">
         Смены выше 10 б. дают запас, просадки ниже 9 б. — сколько нужно добрать в следующих сменах.
       </div>
@@ -1229,7 +1250,7 @@ document.getElementById("modalBackdrop").addEventListener("click", e => {
 });
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && ME?.role === "director" && state.tab === "day") {
+  if (!document.hidden && ME && ["day", "progress"].includes(state.tab)) {
     render();
   }
 });

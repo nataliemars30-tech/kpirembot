@@ -709,7 +709,9 @@ function assigneeOptions(current) {
 function showTaskDetails(task) {
   const statuses = { waiting_photo: "Ожидает фото", cancelled: "Отменено", missed: "Просрочено",
     missed_mandatory: "Пропущено", no: "Не выполнено", in_hour: "Отложено" };
-  const status = task.done ? "Выполнено" : statuses[task.status] || "Ожидает выполнения";
+  const status = task.done ? "Выполнено" :
+    task.remind_at ? `Напомнить в ${task.remind_at.slice(11, 16)}` :
+    task.in_work ? "В работе" : statuses[task.status] || "Ожидает выполнения";
   const canComplete = !task.done && ["pending", "in_hour", "missed", "waiting_photo"].includes(task.status);
   openModal(`
     <div class="section-title">${esc(task.title)}</div>

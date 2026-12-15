@@ -1,4 +1,5 @@
 """FastAPI: раздача Mini App и JSON API для него."""
+import json
 import logging
 from datetime import date as _date, datetime, timedelta
 from pathlib import Path
@@ -10,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from app import db
 from app.bot.claude_ai import ai_enabled, ask_claude
 from app.bot.task_completion import notify_completion
+from app.bot.task_reminders import answer_reminder, reminder_state
 from app.kpi import calc_kpi
 from app.standards import describe_template, generate_for_date
 from app.utils import MSK, now_iso, now_time, today, year_month
@@ -53,6 +55,7 @@ def _kind_label(t: dict) -> str:
 
 def _task_json(t: dict) -> dict:
     k = t.get("kind") or ("standard" if t.get("type") == "standard" else "custom")
+    reminder = reminder_state(t)
     return {
         "id": t["id"],
         "type": t["type"],
@@ -74,6 +77,8 @@ def _task_json(t: dict) -> dict:
         "carried": t.get("carried") or 0,
         "template_id": t.get("template_id"),
         "done": t["status"] in DONE_STATUSES,
+        "in_work": t["status"] == "pending" and bool(reminder.get("started_at")),
+        "remind_at": reminder.get("due") if t["status"] == "pending" and reminder.get("phase") == "snoozed" else None,
     }
 
 
@@ -262,7 +267,7 @@ def create_app(bot=None) -> FastAPI:
             except ValueError:
                 raise HTTPException(status_code=400, detail="Неверная дата")
             kw.update(date=new_date, carried=(task.get("carried") or 0) + 1,
-                      status="pending", sent_at=None, snoozed_until=None)
+                      status="pending", sent_at=None, snoozed_until=None, reminder_state=None, ack_at=None)
         else:
             if payload.get("title"):
                 kw["title"] = payload["title"].strip()
@@ -283,6 +288,10 @@ def create_app(bot=None) -> FastAPI:
                     kw.update(assigned_to=fl["id"], assign_mode="fixed")
             if payload.get("visibility") in ("all", "private"):
                 kw["visibility"] = payload["visibility"]
+        if task["status"] == "pending" and any(
+            field in kw and kw[field] != task[field] for field in ("date", "scheduled_time", "assigned_to")
+        ):
+            kw.update(reminder_state=None, sent_at=None, snoozed_until=None, ack_at=None)
         if kw:
             await db.update_task(task_id, **kw)
         return {"ok": True}
@@ -402,9 +411,11 @@ def create_app(bot=None) -> FastAPI:
                         ) else "Задачу нельзя закрыть в текущем статусе"
                         raise HTTPException(status_code=409, detail=detail)
         elif action == "snooze":
-            minutes = int(payload.get("minutes") or 30)
-            snooze_str = (datetime.now(MSK) + timedelta(minutes=minutes)).strftime("%H:%M")
-            await db.update_task(task_id, snoozed_until=snooze_str, sent_at=None)
+            minutes = payload.get("minutes", 30)
+            state = answer_reminder(task, "snooze", datetime.now(MSK), minutes)
+            if task["type"] not in ("custom", "standard") or not state or not await db.change_task_reminder(task, json.dumps(state)):
+                raise HTTPException(status_code=409, detail="Эту задачу сейчас нельзя отложить")
+            task = {**task, "reminder_state": json.dumps(state)}
         elif action == "cancel":
             if u["role"] != "director":
                 raise HTTPException(status_code=403, detail="Только директор")

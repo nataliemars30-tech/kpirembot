@@ -469,7 +469,7 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                     if db.is_scheduled_today(fl, d):
                         days.append(d[8:] + "." + d[5:7])
                 hint = f"График {fl['name']}: " + (", ".join(days[:6]) if days else "смен не запланировано") \
-                    + ("" if await db.is_scheduled_today(fl, today()) else " ⚠️ сегодня выходной")
+                    + ("" if db.is_scheduled_today(fl, today()) else " ⚠️ сегодня выходной")
                 await q.message.edit_text(f"Кому: {fl['name']}\n{hint}\n\nКакой вид задачи?",
                                           reply_markup=kb.task_kind_kb(is_director=True))
                 return

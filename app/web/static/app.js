@@ -29,6 +29,8 @@ const state = {
   role: "all",          // 'all' | 'my' | florist_id
   selectedDay: null,    // 'YYYY-MM-DD'
   calendarMode: "month",
+  calendarDay: null,
+  viewVersion: 0,
   calCellHeight: 92,
   tasks: [],            // на выбранный день
   sales: [],
@@ -93,13 +95,10 @@ function urgencyOf(t) {
   return { label: "Важно", cls: "urg-imp" };
 }
 
-function isWorkingDay(fid, ds) {
-  const fl = (ME.florists || []).find(f => f.id === fid);
-  if (!fl || !fl.schedule_start) return true;
-  const start = fl.schedule_start;
-  const a = new Date(start + "T00:00:00"), b = new Date(ds + "T00:00:00");
-  const diff = Math.round((b - a) / 86400000);
-  return diff >= 0 && diff % 2 === 0;
+function matchesTaskRole(task) {
+  if (state.role === "all" || ME.role !== "director") return true;
+  if (state.role === "my") return task.florist_id === ME.id || task.visibility === "private";
+  return task.florist_id === roleFloristId();
 }
 
 function openModal(html) {
@@ -112,7 +111,7 @@ function closeModal() { document.getElementById("modalBackdrop").classList.remov
 
 function renderHeader() {
   document.getElementById("currentDateLabel").textContent =
-    dayLabel(state.selectedDay || ME.today);
+    dayLabel((state.tab === "calendar" ? state.calendarDay : state.selectedDay) || ME.today);
   document.getElementById("on-shift").textContent =
     ME.on_shift?.length ? "На смене: " + ME.on_shift.join(", ") : "Смена не открыта";
 
@@ -144,22 +143,13 @@ function roleFloristId() {
 
 // ── Загрузка данных ───────────────────────────────────────
 
-async function loadDayData() {
-  const ds = state.selectedDay;
-  const data = await api(`/api/tasks?date=${ds}`);
-  let tasks = data.day_tasks.filter(t => ["standard", "custom", "project", "adhoc"].includes(t.kind));
-  const fid = roleFloristId();
-  if (state.role === "my") tasks = tasks.filter(t => t.florist_id === ME.id || t.visibility === "private");
-  else if (fid) tasks = tasks.filter(t => t.florist_id === fid);
-  tasks = tasks.filter(t => fid && !isWorkingDay(fid, ds) ? false : true);
-  tasks.sort((a, b) => Number(a.done) - Number(b.done) || a.scheduled_time.localeCompare(b.scheduled_time));
-  state.tasks = tasks;
-
-  const sdata = await api(`/api/sales?date=${ds}`);
-  state.sales = fid ? sdata.sales.filter(s => s.florist_id === fid) : sdata.sales;
-
-  state.statsCache = {};
-  return data.notification_test;
+async function loadDayData(ds, fid) {
+  const [data, salesData] = await Promise.all([
+    api(`/api/tasks?date=${ds}`),
+    api(`/api/sales?date=${ds}`),
+  ]);
+  const tasks = data.day_tasks.filter(t => ["standard", "custom", "project", "adhoc"].includes(t.kind));
+  return { ...data, tasks, sales: fid ? salesData.sales.filter(s => s.florist_id === fid) : salesData.sales };
 }
 
 async function loadStats(fid) {
@@ -169,15 +159,21 @@ async function loadStats(fid) {
 
 // ── ВИД: День ─────────────────────────────────────────────
 
-async function renderDay() {
+async function renderDay(version = state.viewVersion) {
   const container = document.getElementById("viewContainer");
   const ds = state.selectedDay;
   const fid = roleFloristId();
   const isFlorist = ME.role !== "director" || (fid && ME.florists.find(f => f.id === fid)?.shift_staff !== false);
 
-  const notificationTest = await loadDayData();
-
-  const tasks = state.tasks;
+  const data = await loadDayData(ds, fid);
+  if (version !== state.viewVersion) return;
+  const { notification_test: notificationTest } = data;
+  const tasks = data.tasks.filter(matchesTaskRole);
+  tasks.sort((a, b) => Number(a.done) - Number(b.done) || a.scheduled_time.localeCompare(b.scheduled_time));
+  const isOff = isFlorist && !data.shift_ids?.includes(fid || ME.id);
+  state.tasks = tasks;
+  state.sales = data.sales;
+  state.statsCache = {};
   const doneCount = tasks.filter(t => t.done).length;
   const pctDone = tasks.length ? Math.round((doneCount / tasks.length) * 100) : 0;
   const taskMins = tasks.reduce((a, t) => a + (t.duration_min || 30), 0);
@@ -250,7 +246,7 @@ async function renderDay() {
 
   let tasksHtml = "";
   if (!tasks.length) {
-    tasksHtml = `<div class="empty-state">${isFlorist && fid && !isWorkingDay(fid, ds) ? "Выходной день — задач нет" : "На этот день задач нет"}</div>`;
+    tasksHtml = `<div class="empty-state">${isOff ? "Выходной день — задач нет" : "На этот день задач нет"}</div>`;
   } else if (ME.role === "director" && state.role === "all") {
     const myTasks = tasks.filter(t => t.visibility === "private");
     const teamTasks = tasks.filter(t => t.visibility !== "private");
@@ -264,24 +260,82 @@ async function renderDay() {
     tasksHtml = tasks.map(taskCardHtml).join("");
   }
 
-  if (state.tab !== "day" || state.selectedDay !== ds || roleFloristId() !== fid) return;
+  if (version !== state.viewVersion) return;
   container.innerHTML = `
     <div style="display:flex;justify-content:space-between;margin-bottom:10px;">
       <button class="btn-secondary" onclick="shiftDay(-1)">‹ ${esc(shortDay(addDays(ds, -1)))}</button>
       <button class="btn-secondary" onclick="shiftDay(1)">${esc(shortDay(addDays(ds, 1)))} ›</button>
     </div>
+    ${isOff && tasks.length ? '<div class="summary-stat-label" style="margin-bottom:8px">Выходной по графику</div>' : ""}
     ${headerHtml}
     ${notificationTest && !fid ? notificationTestCard(notificationTest) : ""}
     <div class="section-head">
       <div class="section-title">Задачи · ${esc(shortDay(ds))}</div>
       ${ME.role === "director" ? `<button class="btn-primary" onclick="openNewTaskModal('${ds}')">+ Задача</button>` : ""}
     </div>
-    ${tasksHtml}`;
+    ${tasksHtml}
+    ${!testMode && ME.role === "director" && state.role === "all" ? `
+      <section class="card" id="shipmentPanel" aria-label="Отгрузки МойСклад">
+        <strong>Отгрузки МойСклад</strong>
+        <div class="summary-stat-label">Загрузка…</div>
+      </section>` : ""}`;
 
+  if (container.querySelector("#shipmentPanel")) loadShipments(ds);
   const testButton = container.querySelector("[data-complete-notification-test]");
   if (testButton) testButton.onclick = () => completeNotificationTest(notificationTest, testButton);
   container.querySelectorAll("[data-toggle]").forEach(b => b.onclick = (e) => { e.stopPropagation(); toggleTaskDone(b.dataset.toggle); });
   container.querySelectorAll("[data-taskmodal]").forEach(elm => elm.onclick = () => openTaskModal(elm.dataset.taskmodal));
+}
+
+async function loadShipments(day, offset = 0) {
+  const panel = document.getElementById("shipmentPanel");
+  if (!panel) return;
+  const title = "<strong>Отгрузки МойСклад</strong>";
+  try {
+    const page = await api(`/api/integrations/moysklad/shipments?day=${day}&offset=${offset}`);
+    if (!panel.isConnected) return;
+    panel.innerHTML = title + (page.rows.length ? page.rows.map((item, index) => `
+      <button class="shipment-row" data-shipment-index="${index}">
+        <span>${esc(item.document_time?.slice(11, 16))} · №${esc(item.number)}${item.conducted ? "" : " · Черновик"}</span>
+        <strong>${fmt(item.sum_kopecks / 100)} ₽</strong>
+      </button>`).join("") : '<div class="summary-stat-label">На эту дату отгрузок нет.</div>');
+    panel.querySelectorAll("[data-shipment-index]").forEach(button => {
+      button.onclick = () => openShipment(page.rows[Number(button.dataset.shipmentIndex)]);
+    });
+    if (offset > 0) addPageButton(panel, "Назад", () => loadShipments(day, Math.max(0, offset - page.limit)));
+    if (page.has_more) addPageButton(panel, "Дальше", () => loadShipments(day, offset + page.limit));
+  } catch (e) {
+    if (!panel.isConnected || e.message === "auth") return;
+    panel.innerHTML = title + `<div class="summary-stat-label">${esc(e.message)}</div>`;
+    addPageButton(panel, "Обновить", () => loadShipments(day, offset));
+  }
+}
+
+function addPageButton(container, text, action) {
+  const button = document.createElement("button");
+  button.className = "btn-secondary";
+  button.textContent = text;
+  button.onclick = action;
+  container.append(button);
+}
+
+async function openShipment(shipment, offset = 0) {
+  openModal(`<div class="section-title">Отгрузка №${esc(shipment.number)}</div>
+    <div id="shipmentPositions" class="summary-stat-label">Загрузка…</div>
+    <div class="modal-actions"><button class="btn-primary" onclick="closeModal()">Закрыть</button></div>`);
+  const positions = document.getElementById("shipmentPositions");
+  try {
+    const page = await api(`/api/integrations/moysklad/shipments/${encodeURIComponent(shipment.id)}/positions?offset=${offset}`);
+    if (!positions.isConnected) return;
+    positions.innerHTML = page.rows.map(item => `
+      <div class="shipment-row"><span>${esc(item.name || "Позиция")}</span>
+        <strong>${fmt(item.quantity)} × ${fmt(item.unit_price_kopecks / 100)} ₽</strong>
+      </div>`).join("") || "Позиций нет.";
+    if (offset > 0) addPageButton(positions, "Назад", () => openShipment(shipment, Math.max(0, offset - page.limit)));
+    if (page.has_more) addPageButton(positions, "Дальше", () => openShipment(shipment, offset + page.limit));
+  } catch (e) {
+    if (positions.isConnected) positions.textContent = e.message;
+  }
 }
 
 function notificationTestCard(test) {
@@ -305,7 +359,7 @@ async function completeNotificationTest(test, button) {
       method: "POST",
       body: JSON.stringify({ token: test.token }),
     });
-    if (state.tab === "day") await renderDay();
+    if (state.tab === "day") render();
   } catch (e) {
     if (tg?.showAlert) tg.showAlert(e.message);
     else window.alert(e.message);
@@ -388,11 +442,12 @@ async function submitTestPhoto(id, button) {
 
 // ── ВИД: Заказы ───────────────────────────────────────────
 
-async function renderOrders() {
+async function renderOrders(version) {
   const container = document.getElementById("viewContainer");
   const from = state.selectedDay;
   const to = addDays(from, 5);
   const data = await api(`/api/orders?date_from=${from}&date_to=${to}`);
+  if (version !== state.viewVersion) return;
   const byDay = {};
   data.orders.forEach(o => (byDay[o.date] = byDay[o.date] || []).push(o));
 
@@ -478,30 +533,39 @@ function orderCardHtml(o) {
 
 // ── ВИД: Календарь ────────────────────────────────────────
 
-async function renderCalendar() {
+async function renderCalendar(version) {
   const container = document.getElementById("viewContainer");
-  const ds = state.selectedDay;
+  const ds = state.calendarDay;
   const fid = roleFloristId();
 
+  const calendarPerson = fid || (ME.role !== "director" ? ME.id : null);
+  const shiftStaff = ME.role !== "director" || ME.florists.some(f => f.id === calendarPerson && f.shift_staff);
+
   if (state.calendarMode === "week") {
-    const last = addDays(ds, 6);
-    const [month, lastMonth] = [ds.slice(0, 7), last.slice(0, 7)];
+    const dayOfWeek = new Date(ds + "T12:00:00").getDay();
+    const start = addDays(ds, -((dayOfWeek + 6) % 7));
+    const last = addDays(start, 6);
+    const [month, lastMonth] = [start.slice(0, 7), last.slice(0, 7)];
     const [data, next, odata] = await Promise.all([
       api(`/api/month?month=${month}`),
       month !== lastMonth ? api(`/api/month?month=${lastMonth}`) : null,
-      api(`/api/orders?date_from=${ds}&date_to=${last}`),
+      api(`/api/orders?date_from=${start}&date_to=${last}`),
     ]);
-    if (next) Object.assign(data.days, next.days);
+    if (version !== state.viewVersion) return;
+    if (next) {
+      Object.assign(data.days, next.days);
+      Object.assign(data.shift_days, next.shift_days);
+    }
     const ordersByDay = {};
     odata.orders.forEach(o => (ordersByDay[o.date] = ordersByDay[o.date] || []).push(o));
 
     let days = [];
-    for (let i = 0; i < 7; i++) days.push(addDays(ds, i));
+    for (let i = 0; i < 7; i++) days.push(addDays(start, i));
 
     container.innerHTML = `
       ${calendarNavigation()}
       <div class="cal-toolbar">
-        <div class="section-title" style="margin:0">Неделя · ${esc(shortDay(ds))} — ${esc(shortDay(addDays(ds, 6)))}</div>
+        <div class="section-title" style="margin:0">Неделя · ${esc(shortDay(start))} — ${esc(shortDay(last))}</div>
         <div class="seg-switch">
           <button class="seg-btn" onclick="setCalMode('month')">Месяц</button>
           <button class="seg-btn active" onclick="setCalMode('week')">Неделя</button>
@@ -510,13 +574,16 @@ async function renderCalendar() {
       ${days.map(d => {
         const items = [];
         (ordersByDay[d] || []).forEach(o => items.push({ kind: "order", id: o.id, time: o.time, title: `${o.type_label}: ${o.client} (${formatBudget(o)})`, done: false }));
-        (data.days[d] || []).filter(t => state.role === "all" || t.florist_id === fid || (state.role === "my" && t.visibility === "private")).forEach(t => {
+        (data.days[d] || []).filter(matchesTaskRole).forEach(t => {
           items.push({ kind: "task", id: t.id, time: t.scheduled_time, title: `${t.title}${t.template_id ? " ↻" : ""}`, done: t.done });
         });
         items.sort((a, b) => a.time.localeCompare(b.time));
         return `
           <div class="card" style="padding:10px;">
-            <div style="font-weight:700;font-size:13px;margin-bottom:6px;">${esc(shortDay(d))}${d === ME.today ? " · сегодня" : ""}</div>
+            <div style="font-weight:700;font-size:13px;margin-bottom:6px;">${esc(shortDay(d))}${d === ME.today ? " · сегодня" : ""}
+              ${shiftStaff && calendarPerson && !data.shift_days[d]?.includes(calendarPerson)
+                ? '<span class="summary-stat-label"> · Выходной</span>' : ""}
+            </div>
             ${items.length ? items.map(it => `
               <div class="week-row ${it.kind === "order" ? "is-order" : ""} ${it.done ? "is-done" : ""}"
                    data-${it.kind}id="${it.id}">
@@ -532,19 +599,25 @@ async function renderCalendar() {
   }
 
   // Месяц
-  const data = await api(`/api/month?month=${ds.slice(0, 7)}`);
   const [y, m] = ds.slice(0, 7).split("-").map(Number);
   const first = new Date(y, m - 1, 1);
   const offset = (first.getDay() + 6) % 7;
   const dim = new Date(y, m, 0).getDate();
 
-  const odata = await api(`/api/orders?date_from=${ds.slice(0, 7)}-01&date_to=${ds.slice(0, 7)}-${String(dim).padStart(2, "0")}`);
+  const month = ds.slice(0, 7);
+  const [data, odata] = await Promise.all([
+    api(`/api/month?month=${month}`),
+    api(`/api/orders?date_from=${month}-01&date_to=${month}-${String(dim).padStart(2, "0")}`),
+  ]);
+  if (version !== state.viewVersion) return;
   const ordersByDay = {};
   odata.orders.forEach(o => (ordersByDay[o.date] = ordersByDay[o.date] || []).push(o));
 
   let cells = [];
   for (let i = 0; i < offset; i++) cells.push(null);
   for (let d = 1; d <= dim; d++) cells.push(d);
+
+  while (cells.length % 7) cells.push(null);
 
   const activeTopDay = (data.days[ME.today] || []).some(t => t.template_id && !t.done);
 
@@ -568,8 +641,8 @@ async function renderCalendar() {
       ${cells.map(d => {
         if (!d) return `<div class="cal-cell" style="background:#faf8f5;cursor:default;"></div>`;
         const dstr = `${ds.slice(0, 7)}-${String(d).padStart(2, "0")}`;
-        const off = fid && !isWorkingDay(fid, dstr);
-        const dayTasks = (data.days[dstr] || []).filter(t => state.role === "all" || t.florist_id === fid);
+        const off = shiftStaff && calendarPerson && !data.shift_days[dstr]?.includes(calendarPerson);
+        const dayTasks = (data.days[dstr] || []).filter(matchesTaskRole);
         const dayOrders = ordersByDay[dstr] || [];
         const score = dayTasks.length + dayOrders.length * 2;
         const load = score >= 4 ? "high" : score >= 2 ? "mid" : "low";
@@ -594,10 +667,10 @@ async function renderCalendar() {
       <div class="section-title">${esc(shortDay(ds))}</div>
       ${ME.role === "director" ? `<button class="btn-primary" onclick="openNewTaskModal('${ds}')">+ Задача на день</button>` : ""}
     </div>
-    ${await renderDayEventsList(ds, data, ordersByDay)}`;
+    ${renderDayEventsList(ds, data, ordersByDay)}`;
 
   attachPinchZoom(document.getElementById("monthGrid"));
-  container.querySelectorAll("[data-calday]").forEach(elm => elm.onclick = () => { state.selectedDay = elm.dataset.calday; render(); });
+  container.querySelectorAll("[data-calday]").forEach(elm => elm.onclick = () => { state.calendarDay = elm.dataset.calday; render(); });
   container.querySelectorAll("[data-orderid]").forEach(elm => elm.onclick = () => openEditOrderModal(elm.dataset.orderid));
   container.querySelectorAll("[data-taskid]").forEach(elm => elm.onclick = () => openTaskModal(elm.dataset.taskid));
 }
@@ -613,25 +686,24 @@ function calendarNavigation() {
 
 function shiftCalendar(step) {
   if (state.calendarMode === "week") {
-    state.selectedDay = addDays(state.selectedDay, step * 7);
+    state.calendarDay = addDays(state.calendarDay, step * 7);
   } else {
-    const [year, month] = state.selectedDay.split("-").map(Number);
+    const [year, month] = state.calendarDay.split("-").map(Number);
     const next = new Date(year, month - 1 + step, 1);
-    state.selectedDay = `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, "0")}-01`;
+    state.calendarDay = `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, "0")}-01`;
   }
   render();
 }
 
 function goToToday() {
-  state.selectedDay = ME.today;
+  state.calendarDay = ME.today;
   render();
 }
 
-async function renderDayEventsList(ds, monthData, ordersByDay) {
-  const fid = roleFloristId();
+function renderDayEventsList(ds, monthData, ordersByDay) {
   const items = [];
   (ordersByDay[ds] || []).forEach(o => items.push({ kind: "order", id: o.id, time: o.time, title: `${o.type_label} · ${o.client} (${formatBudget(o)})`, done: false }));
-  (monthData.days[ds] || []).filter(t => state.role === "all" || t.florist_id === fid || (state.role === "my" && t.visibility === "private")).forEach(t => {
+  (monthData.days[ds] || []).filter(matchesTaskRole).forEach(t => {
     items.push({ kind: "task", id: t.id, time: t.scheduled_time, title: `${t.title}${t.template_id ? " ↻" : ""}`, done: t.done });
   });
   items.sort((a, b) => a.time.localeCompare(b.time));
@@ -666,7 +738,7 @@ function attachPinchZoom(el) {
 
 // ── ВИД: Прогресс ─────────────────────────────────────────
 
-async function renderProgress() {
+async function renderProgress(version) {
   const container = document.getElementById("viewContainer");
   const shiftStaff = (ME.florists || []).filter(f => f.shift_staff !== false);
   let fid = roleFloristId();
@@ -675,6 +747,7 @@ async function renderProgress() {
   if (!fid) { container.innerHTML = `<div class="empty-state">Нет флористов</div>`; return; }
 
   const stats = await loadStats(fid);
+  if (version !== state.viewVersion) return;
   const p = stats.points, base = stats.base;
   const basePct = base.total ? (base.done / base.total) * 100 : 100;
   const cap = getBaseCap(basePct);
@@ -791,7 +864,7 @@ async function renderProgress() {
 // ── Модалки: задачи ───────────────────────────────────────
 
 function assigneeOptions(current) {
-  let opts = `<option value="my" ${String(current) === "my" ? "selected" : ""}>Мои (Директор)</option>`;
+  let opts = `<option value="my" ${(String(current) === "my" || current === ME.id) ? "selected" : ""}>Мои (Директор)</option>`;
   for (const f of ME.florists || []) {
     opts += `<option value="${f.id}" ${String(current) === String(f.id) ? "selected" : ""}>${esc(f.name)}</option>`;
   }
@@ -800,7 +873,7 @@ function assigneeOptions(current) {
 
 function openTaskModal(id) {
   if (ME.role !== "director") return;
-  let t = state.tasks.find(x => x.id === Number(id) && x.date === state.selectedDay);
+  let t = state.tab === "day" ? state.tasks.find(x => x.id === Number(id) && x.date === state.selectedDay) : null;
   const build = () => {
     if (!t) return;
     openModal(`
@@ -825,10 +898,33 @@ function openTaskModal(id) {
       <button class="btn-secondary" onclick="moveTaskTomorrow(${t.id})">На завтра</button>
       <button class="btn-secondary" onclick="closeModal()">Отмена</button>
       <button class="btn-primary" onclick="saveTaskEdit(${t.id})">Сохранить</button>
-    </div>`);
+    </div>
+    <button class="btn-danger" id="deleteTaskButton">Удалить задачу</button>`);
+    document.getElementById("deleteTaskButton").onclick = () => confirmTaskDeletion(t);
   };
   if (t) return build();
   api(`/api/task/${id}`).then(remote => { t = remote; build(); }).catch(() => {});
+}
+
+function confirmTaskDeletion(task) {
+  openModal(`<div class="section-title">Удалить «${esc(task.title)}»?</div>
+    <div class="summary-stat-label">${esc(shortDay(task.date))} · ${esc(task.scheduled_time)}${task.template_id ? " · Только эта дата" : ""}</div>
+    <div class="modal-actions">
+      <button class="btn-secondary" onclick="closeModal()">Отмена</button>
+      <button class="btn-danger" id="confirmTaskDeletion">Удалить</button>
+    </div>`);
+  const button = document.getElementById("confirmTaskDeletion");
+  button.onclick = async () => {
+    button.disabled = true;
+    try {
+      await api(`/api/tasks/${task.id}`, { method: "DELETE" });
+      closeModal();
+      render();
+    } catch (e) {
+      tg?.showAlert?.(e.message);
+      button.disabled = false;
+    }
+  };
 }
 
 async function saveTaskEdit(id) {
@@ -1007,13 +1103,16 @@ async function saveOrder(form, id) {
 // ── Рендер и навигация ────────────────────────────────────
 
 function render() {
+  const version = ++state.viewVersion;
   renderHeader();
   document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === state.tab));
-  const c = document.getElementById("viewContainer");
-  if (state.tab === "day") renderDay();
-  else if (state.tab === "orders") renderOrders();
-  else if (state.tab === "calendar") renderCalendar();
-  else if (state.tab === "progress") renderProgress();
+  const views = { day: renderDay, orders: renderOrders, calendar: renderCalendar, progress: renderProgress };
+  views[state.tab](version).catch(e => {
+    if (version === state.viewVersion && e.message !== "auth") {
+      document.getElementById("viewContainer").innerHTML =
+        `<div class="empty-state">${esc(e.message)} <button class="btn-secondary" onclick="render()">Повторить</button></div>`;
+    }
+  });
 }
 
 document.getElementById("bottomNav").addEventListener("click", e => {
@@ -1028,7 +1127,7 @@ document.getElementById("modalBackdrop").addEventListener("click", e => {
 
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && ME?.role === "director" && state.tab === "day") {
-    renderDay().catch(console.error);
+    render();
   }
 });
 
@@ -1039,7 +1138,7 @@ document.addEventListener("visibilitychange", () => {
   document.getElementById("testWorkspaceLabel").hidden = !testMode;
   document.getElementById("brand-title").textContent =
     "REN flowers · " + (ME.role === "director" ? "Директор" : ME.name);
-  state.selectedDay = ME.test_sample_date || ME.today;
+  state.calendarDay = state.selectedDay = ME.test_sample_date || ME.today;
   if (ME.role !== "director") state.role = "florist";
   render();
 })();

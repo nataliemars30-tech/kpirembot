@@ -51,6 +51,7 @@ class MoySkladAPITest(unittest.TestCase):
             "applicable": True,
             "owner": {"meta": {"href": f"https://api.moysklad.ru/employee/{OWNER_ID}"}},
             "agent": {"name": "Private customer"},
+            "customerOrder": {"name": "0412", "salesChannel": {"name": "Flowwow"}},
         }]})
 
     def client_factory(self, **kwargs):
@@ -80,6 +81,20 @@ class MoySkladAPITest(unittest.TestCase):
         self.assertEqual(parse_qs(self.calls[0].url.query.decode())["filter"], [
             "moment>=2026-12-14 00:00:00;moment<2026-12-15 00:00:00"
         ])
+
+    def test_shipment_points_and_channel_fields(self):
+        for price, score in [(199999, .25), (200000, .5), (400000, 1),
+                             (1000000, 2), (2000000, 2), (3700000, 3)]:
+            self.assertEqual(moysklad.shipment_points(price), score)
+        self.assertEqual(moysklad.channel_name({"attributes": [
+            {"name": "Канал продаж", "value": {"name": "Студия"}}
+        ]}), "Студия")
+        with patch.dict(os.environ, {"MOYSKLAD_TOKEN": "fixture"}), patch.object(
+            moysklad.httpx, "AsyncClient", side_effect=self.client_factory
+        ):
+            response = self.client.get(f"{PREFIX}/shipments?day=2026-12-14", headers=self.director)
+        row = response.json()["rows"][0]
+        self.assertEqual((row["channel"], row["order_number"], row["points"]), ("Flowwow", "0412", 1))
 
     def test_positions_and_upstream_auth_error(self):
         url = f"{PREFIX}/shipments/{SHIPMENT_ID}/positions"

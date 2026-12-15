@@ -1,7 +1,7 @@
 """Генератор задач-стандартов из шаблонов повторений (5S)."""
 import json
 import logging
-from datetime import date as _date
+from datetime import date as _date, timedelta
 
 from app import db
 
@@ -38,10 +38,15 @@ def _matches(t: dict, day: _date) -> bool:
     except Exception:
         cfg = {}
     kind = t.get("kind") or "daily"
+    start = _date.fromisoformat(cfg["start_date"]) if cfg.get("start_date") else None
+    if start and day < start:
+        return False
     if kind == "daily":
         return True
     if kind == "interval":
         days = int(cfg.get("days") or 3)
+        if start:
+            return (day - start).days % days == 0
         last = t.get("last_run_date")
         if not last:
             return True
@@ -65,25 +70,32 @@ async def _pick_assignee(t: dict, date_str: str) -> int | None:
     return scheduled[0]["id"] if scheduled else None
 
 
+async def generate_occurrence(template: dict, day: _date) -> int | None:
+    ds = day.isoformat()
+    if not _matches(template, day) or await db.has_task_for_template(template["id"], ds):
+        return None
+    assignee = await _pick_assignee(template, ds)
+    return await db.create_task_instance(template, ds, assignee) if assignee else None
+
+
 async def generate_for_date(date_str: str) -> int:
-    """Создаёт экземпляры всех подходящих шаблонов на дату. Возвращает число созданных."""
+    """Generate due tasks while respecting deleted occurrences."""
     created = 0
-    try:
-        day = _date.fromisoformat(date_str)
-    except ValueError:
-        return 0
-    for t in await db.get_templates(active_only=True):
-        if not _matches(t, day):
-            continue
-        if await db.has_task_for_template(t["id"], date_str):
-            continue
-        assignee = await _pick_assignee(t, date_str)
-        if not assignee:
-            continue
+    day = _date.fromisoformat(date_str)
+    for template in await db.get_templates(active_only=True):
         try:
-            await db.create_task_instance(t, date_str, assignee)
-            await db.update_template(t["id"], last_run_date=date_str)
-            created += 1
-        except Exception as e:
-            log.error(f"generate template {t['id']}: {e}")
+            if await generate_occurrence(template, day):
+                if not json.loads(template.get("config") or "{}").get("start_date"):
+                    await db.update_template(template["id"], last_run_date=date_str)
+                created += 1
+        except Exception:
+            log.exception("Could not generate template %s", template["id"])
+    return created
+
+
+async def ensure_recurring_range(template: dict, start: _date, length: int) -> list[int]:
+    created = []
+    for offset in range(length):
+        if task_id := await generate_occurrence(template, start + timedelta(days=offset)):
+            created.append(task_id)
     return created

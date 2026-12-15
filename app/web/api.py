@@ -1,19 +1,23 @@
 """FastAPI: раздача Mini App и JSON API для него."""
+import base64
+import binascii
+import json
 import logging
 from contextlib import asynccontextmanager
 from datetime import date as _date, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from app import db
 from app.bot import notification_pilot
 from app.bot.claude_ai import ai_enabled, ask_claude
 from app.kpi import calc_kpi
-from app.roster import studio_team
-from app.standards import describe_template, generate_for_date
+from app.roster import NAMES, name_key, studio_team
+from app.standards import describe_template, ensure_recurring_range
 from app.utils import MSK, now_iso, now_time, today, year_month
 from app.web.auth import WebAppUser, validate_init_data
 from app.web.test_workspace import TestWorkspace
@@ -57,7 +61,7 @@ def _task_json(t: dict) -> dict:
         "category": t.get("category") or "общее",
         "title": t.get("title") or t["type"],
         "florist_id": t.get("assigned_to"),
-        "florist_name": t.get("florist_name", ""),
+        "florist_name": staff_name(t.get("florist_name") or ""),
         "date": t["date"],
         "scheduled_time": t["scheduled_time"],
         "status": t["status"],
@@ -69,8 +73,57 @@ def _task_json(t: dict) -> dict:
         "visibility": t.get("visibility") or "all",
         "carried": t.get("carried") or 0,
         "template_id": t.get("template_id"),
+        "has_attachment": bool(t.get("attachment_id")),
+        "reminder_minutes": t.get("reminder_minutes"),
         "done": t["status"] in DONE_STATUSES,
     }
+
+
+def staff_name(name: str) -> str:
+    return NAMES.get(name_key(name), name)
+
+
+def task_reminders(payload: dict) -> list[int]:
+    offsets = payload.get("reminder_minutes", [])
+    if not isinstance(offsets, list) or len(offsets) > 2 or any(
+        type(minutes) is not int or not 0 <= minutes <= 1440 for minutes in offsets
+    ):
+        raise HTTPException(400, "Укажите до двух напоминаний от 0 до 1440 минут")
+    if len(set(offsets)) != len(offsets):
+        raise HTTPException(400, "Время напоминаний должно отличаться")
+    return sorted(offsets, reverse=True)
+
+
+async def store_task_photo(photo) -> str | None:
+    if photo is None:
+        return None
+    if not isinstance(photo, str) or len(photo) > 4_000_000:
+        raise HTTPException(413, "Фото должно быть до 3 МБ")
+    try:
+        content = base64.b64decode(photo, validate=True)
+    except (ValueError, binascii.Error):
+        raise HTTPException(400, "Не удалось прочитать фото") from None
+    if content.startswith(b"\xff\xd8\xff"):
+        media_type = "image/jpeg"
+    elif content.startswith(b"\x89PNG\r\n\x1a\n"):
+        media_type = "image/png"
+    elif content.startswith(b"RIFF") and content[8:12] == b"WEBP":
+        media_type = "image/webp"
+    else:
+        raise HTTPException(415, "Выберите фото JPG, PNG или WebP")
+    attachment_id = uuid4()
+    async with db.pool().acquire() as conn:
+        await conn.execute("INSERT INTO task_attachments (id, media_type, content) VALUES ($1,$2,$3)",
+                           attachment_id, media_type, content)
+    return str(attachment_id)
+
+
+async def visible_task(task_id: int, user: WebAppUser):
+    employee = await _registered_user(user)
+    task = await db.get_task(task_id)
+    if not task or (employee["role"] != "director" and task["assigned_to"] != employee["id"]):
+        raise HTTPException(404, "Задача не найдена")
+    return task
 
 
 def _is_overdue(t: dict) -> bool:
@@ -85,7 +138,8 @@ def _is_overdue(t: dict) -> bool:
 def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app):
-        app.state.moysklad = await connection_status() if not test_mode else "test"
+        if not test_mode:
+            app.state.moysklad, app.state.moysklad_channels = await connection_status()
         yield
 
     app = FastAPI(title="REN Florist App", docs_url=None, redoc_url=None, lifespan=lifespan)
@@ -100,7 +154,10 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         return FileResponse(STATIC_DIR / "index.html", headers={
             "X-REN-Notification-Pilot": "2",
             "X-REN-Mini-App": "test" if test_mode else "live",
-            **({"X-REN-MoySklad": getattr(app.state, "moysklad", "unknown")} if not test_mode else {}),
+            **({
+                "X-REN-MoySklad": getattr(app.state, "moysklad", "unknown"),
+                "X-REN-MoySklad-Channels": getattr(app.state, "moysklad_channels", "unknown"),
+            } if not test_mode else {}),
             "Cache-Control": "no-cache",
         })
 
@@ -124,7 +181,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         on_shift = [f for f in florists if db.is_scheduled_today(f, today())]
         return {
             "id": u["id"],
-            "name": u["name"],
+            "name": staff_name(u["name"]),
             "role": u["role"],
             "today": today(),
             **({"test_sample_date": await db.get_setting("test_sample_date")} if test_mode else {}),
@@ -219,25 +276,55 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             if not fl or (fl["role"] != "florist" and assigned_to != u["id"]):
                 raise HTTPException(status_code=400, detail="Флорист не найден")
 
-        if kind == "standard":
-            rec = payload.get("recurrence") or {}
+        try:
+            start = _date.fromisoformat(payload.get("date") or today())
+            hour, minute = map(int, (payload.get("scheduled_time") or "12:00").split(":"))
+            time_s = datetime(2000, 1, 1, hour, minute).strftime("%H:%M")
+            duration = int(payload.get("duration_min") or 30)
+            if not 1 <= duration <= 660:
+                raise ValueError()
+        except (ValueError, TypeError):
+            raise HTTPException(400, "Проверьте дату, время и длительность задачи")
+
+        difficulty = payload.get("difficulty") or "normal"
+        points_map = {"light": 1, "normal": 2, "hard": 3}
+        if difficulty not in points_map:
+            difficulty = "normal"
+        visibility = "private" if payload.get("visibility") == "private" else "all"
+        reminder_minutes = task_reminders(payload) if "reminder_minutes" in payload else None
+        recur = payload.get("recurrence")
+        if recur or kind == "standard":
+            rec = recur or {}
             rtype = rec.get("type") or "daily"
-            if rtype == "interval":
-                days = int(rec.get("days") or 3)
-                cfg = {"days": max(1, min(days, 30))}
-            elif rtype == "monthdays":
-                cfg = {"monthdays": [int(n) for n in rec.get("monthdays", [1]) if str(n).isdigit() and 1 <= int(n) <= 31] or [1]}
-            elif rtype == "weekdays":
-                cfg = {"weekdays": [int(n) for n in rec.get("weekdays", [0]) if 0 <= int(n) <= 6]}
-            else:
-                rtype, cfg = "daily", {}
+            cfg = {"start_date": start.isoformat()}
+            try:
+                if rtype == "interval":
+                    cfg["days"] = int(rec.get("days") or 2)
+                    if not 1 <= cfg["days"] <= 365:
+                        raise ValueError()
+                elif rtype == "weekdays":
+                    cfg["weekdays"] = sorted({int(n) for n in rec.get("weekdays", range(5))})
+                    if not cfg["weekdays"] or not set(cfg["weekdays"]) <= set(range(7)):
+                        raise ValueError()
+                elif rtype == "monthdays":
+                    cfg["monthdays"] = sorted({int(n) for n in rec.get("monthdays", [1])})
+                    if not cfg["monthdays"] or not all(1 <= n <= 31 for n in cfg["monthdays"]):
+                        raise ValueError()
+                elif rtype != "daily":
+                    raise ValueError()
+            except (TypeError, ValueError):
+                raise HTTPException(400, "Проверьте период повтора")
+            cfg["task"] = {"kind": "standard" if kind == "standard" or payload.get("mandatory") else "custom",
+                           "created_by": u["id"], "duration_min": duration, "visibility": visibility,
+                           "difficulty": difficulty, "reminder_minutes": reminder_minutes,
+                           "attachment_id": await store_task_photo(payload.get("attachment"))}
             tid = await db.create_template(
-                title, payload.get("category") or "общее", rtype, cfg,
-                payload.get("scheduled_time") or "12:00",
-                int(payload.get("points") or 1), assign_mode, assigned_to,
-                bool(payload.get("require_photo")), mandatory=True)
-            created = await generate_for_date(today())
-            return {"created": [tid], "template": True, "generated_today": created}
+                title, payload.get("category") or "общее", rtype, cfg, time_s,
+                points_map[difficulty], assign_mode, assigned_to,
+                bool(payload.get("require_photo")), mandatory=kind == "standard" or bool(payload.get("mandatory")))
+            template = await db.get_template(tid)
+            created = await ensure_recurring_range(template, max(start, _date.fromisoformat(today())), 62)
+            return {"created": created, "template": tid}
 
         if kind == "adhoc":
             pts = int(payload.get("points") or (await db.get_setting("adhoc_points", "2")))
@@ -249,23 +336,15 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                     assigned_to, u["id"], today(), now_time(), title, pts, now_iso())
             return {"created": [], "adhoc": True}
 
-        # разовая
-        difficulty = payload.get("difficulty") or "normal"
-        if difficulty not in ("light", "normal", "hard"):
-            difficulty = "normal"
-        points_map = {"light": 1, "normal": 2, "hard": 3}
-        date_s = payload.get("date") or today()
+        date_s = start.isoformat()
         if assign_mode == "shift":
             scheduled = await db.get_scheduled_florists(date_s)
             if not scheduled:
-                raise HTTPException(status_code=400,
-                                    detail=f"По графику на {date_s} никто не работает — выбери флориста")
+                raise HTTPException(400, f"На {date_s} смена не указана. Выберите сотрудника.")
             assigned_to = scheduled[0]["id"]
-        time_s = payload.get("scheduled_time") or "12:00"
-        extra = dict(
-            duration_min=int(payload.get("duration_min") or 30),
-            visibility="private" if payload.get("visibility") == "private" else "all",
-        )
+        attachment = await store_task_photo(payload.get("attachment"))
+        extra = dict(duration_min=duration, visibility=visibility, reminder_minutes=reminder_minutes,
+                     attachment_id=attachment)
         created = []
         for line in title.splitlines():
             line = line.strip()
@@ -282,11 +361,49 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
 
     @routes.get("/api/task/{task_id}")
     async def task_by_id(task_id: int, user: WebAppUser = Depends(current_user)):
-        await _registered_user(user)
-        task = await db.get_task(task_id)
-        if not task:
-            raise HTTPException(status_code=404, detail="Задача не найдена")
-        return _task_json(task)
+        return _task_json(await visible_task(task_id, user))
+
+    @routes.get("/api/tasks/{task_id}/attachment")
+    async def task_attachment(task_id: int, user: WebAppUser = Depends(current_user)):
+        task = await visible_task(task_id, user)
+        async with db.pool().acquire() as conn:
+            photo = await conn.fetchrow("SELECT media_type, content FROM task_attachments WHERE id=$1",
+                                        task["attachment_id"])
+        if photo is None:
+            raise HTTPException(404, "Фото не найдено")
+        return Response(photo["content"], media_type=photo["media_type"], headers={"Cache-Control": "private, no-store"})
+
+    @routes.get("/api/tasks/{task_id}/history")
+    async def task_history(task_id: int, user: WebAppUser = Depends(current_user)):
+        await visible_task(task_id, user)
+        async with db.pool().acquire() as conn:
+            rows = await conn.fetch("""
+                SELECT changed_at, before_values, after_values FROM task_history
+                WHERE task_id = $1 ORDER BY id DESC LIMIT 100
+            """, task_id)
+            everyone = await conn.fetch("SELECT id, name FROM users")
+        names = {u["id"]: staff_name(u["name"]) for u in everyone}
+        keys = ("title", "date", "scheduled_time", "duration_min", "assigned_to", "status",
+                "visibility", "reminder_minutes", "attachment_id", "difficulty", "mandatory", "snoozed_until")
+        history = []
+        for row in rows:
+            before = json.loads(row["before_values"]) if row["before_values"] else None
+            after = json.loads(row["after_values"])
+            if before is None:
+                history.append({"at": row["changed_at"], "created": True, "changes": {}})
+                continue
+            changes = {}
+            for key in keys:
+                if before.get(key) != after.get(key):
+                    values = [before.get(key), after.get(key)]
+                    if key == "assigned_to":
+                        values = [names.get(v) for v in values]
+                    if key == "attachment_id":
+                        values = list(map(bool, values))
+                    changes[key] = values
+            if changes:
+                history.append({"at": row["changed_at"], "changes": changes})
+        return {"history": history}
 
     @routes.delete("/api/tasks/{task_id}")
     async def delete_task(task_id: int, user: WebAppUser = Depends(current_user)):
@@ -341,6 +458,10 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                 if not 1 <= duration <= 660:
                     raise HTTPException(status_code=400, detail="Длительность от 1 до 660 минут")
                 kw["duration_min"] = duration
+            if "reminder_minutes" in payload:
+                kw["reminder_minutes"] = task_reminders(payload)
+            if payload.get("attachment"):
+                kw["attachment_id"] = await store_task_photo(payload["attachment"])
             if payload.get("visibility") in ("all", "private"):
                 kw["visibility"] = payload["visibility"]
         if kw:
@@ -433,7 +554,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         rows = await db.get_sales_for_date(date or today())
         return {"date": date or today(), "sales": [
             {"id": r["id"], "kind": r["kind_name"], "florist_id": r["florist_id"],
-             "florist_name": r["florist_name"], "price": r["price"]} for r in rows]}
+             "florist_name": staff_name(r["florist_name"]), "price": r["price"]} for r in rows]}
 
     # ── Статистика флориста для дашборда премии ───────────
 
@@ -448,7 +569,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         base = await db.get_standards_stats(ym, florist_id)
         shifts = await db.get_shift_points(florist_id, ym)
         fl = await db.get_user_by_id(florist_id)
-        return {"florist": fl["name"] if fl else "?", "month": ym,
+        return {"florist": staff_name(fl["name"]) if fl else "?", "month": ym,
                 "points": pts, "base": base, "shifts": shifts}
 
     @routes.post("/api/tasks/{task_id}/status")
@@ -556,7 +677,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             assignee = None
             if t.get("assigned_to"):
                 fl = await db.get_user_by_id(t["assigned_to"])
-                assignee = fl["name"] if fl else None
+                assignee = staff_name(fl["name"]) if fl else None
             templates.append({
                 "id": t["id"], "title": t["title"], "category": t.get("category") or "общее",
                 "schedule": describe_template(t), "points": t.get("points") or 1,

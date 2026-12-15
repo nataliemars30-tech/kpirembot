@@ -1,3 +1,4 @@
+import json
 import logging
 import re
 from datetime import date as _date, datetime, timedelta
@@ -7,6 +8,8 @@ from telegram.ext import ContextTypes, ConversationHandler
 
 from app import db
 from app.bot import keyboards as kb
+from app.bot.task_completion import notify_completion
+from app.bot.task_reminders import answer_reminder, reminder_state, snooze_choices
 from app.config import ANTHROPIC_API_KEY, PUBLIC_URL, REGISTER_NAME
 from app.kpi import (TASK_LABELS, RATING_LABELS, LATE_LABELS, calc_kpi, format_custom_tasks_stats,
                      format_kpi, format_sales_report, get_late_type)
@@ -34,16 +37,16 @@ async def send_to_director(bot, text, reply_markup=None, photo=None, parse_mode=
                                   parse_mode=parse_mode)
 
 
-async def safe_edit(q, text, parse_mode=None):
+async def safe_edit(q, text, parse_mode=None, reply_markup=None):
     try:
         if q.message.photo:
-            await q.message.edit_caption(caption=text, reply_markup=None, parse_mode=parse_mode)
+            await q.message.edit_caption(caption=text, reply_markup=reply_markup, parse_mode=parse_mode)
         else:
-            await q.message.edit_text(text, reply_markup=None, parse_mode=parse_mode)
+            await q.message.edit_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
     except Exception as e:
         log.error(e)
         try:
-            await q.message.reply_text(text, parse_mode=parse_mode)
+            await q.message.reply_text(text, parse_mode=parse_mode, reply_markup=reply_markup)
         except Exception as e2:
             log.error(e2)
 
@@ -208,6 +211,17 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     data = q.data
     user = await db.get_user(q.from_user.id)
+
+    if data.startswith("mtask_"):
+        raw_id = data.rsplit(":", 1)[-1]
+        if not user or not raw_id.isascii() or not raw_id.isdecimal():
+            return
+        current_task = await db.get_task(int(raw_id))
+        if not current_task or current_task["assigned_to"] != user["id"]:
+            return
+        if current_task["status"] in ("done", "rated", "submitted", "ack", "cancelled"):
+            await safe_edit(q, "Статус задачи уже изменился. Открой актуальный список задач.")
+            return
 
     if data.startswith("shift:"):
         florist_id = int(data.split(":")[1])
@@ -603,29 +617,28 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             reply_markup=None)
 
     elif data.startswith("mtask_ack:"):
-        task_id = int(data.split(":")[1])
-        task = await db.get_task(task_id)
-        if not task:
-            return
-        await safe_edit(q, f"👍 Принято — «{task.get('title') or '—'}»")
-        await db.update_task(task_id, ack_at=now_iso())
-        fl = await db.get_user_by_id(task["assigned_to"])
-        await send_to_director(ctx.bot,
-            f"👍 {fl['name'] if fl else '?'} приняла задачу «{task.get('title') or '—'}»")
+        state = answer_reminder(current_task, "ack", datetime.now(MSK))
+        if await db.change_task_reminder(current_task, json.dumps(state)):
+            await safe_edit(q, f"👍 Принято — «{current_task.get('title') or '—'}»")
+
+    elif data.startswith("mtask_work:"):
+        state = answer_reminder(current_task, "work", datetime.now(MSK))
+        if state and await db.change_task_reminder(current_task, json.dumps(state)):
+            mins = max(1, current_task.get("duration_min") or 30)
+            await safe_edit(q, f"В работе: «{current_task.get('title') or 'Задача'}». Напомню через {mins} мин.",
+                            reply_markup=kb.custom_task_kb(
+                                current_task["id"], bool(current_task.get("require_photo")),
+                                available_snoozes=(), work_started=True))
+        else:
+            await q.message.reply_text("Задача уже в работе или её статус изменился.")
 
     elif data.startswith("mtask_done:"):
         task_id = int(data.split(":")[1])
-        task = await db.get_task(task_id)
-        if not task or task["status"] in ("done", "rated"):
+        task = await db.complete_task(task_id, user["id"], now_iso())
+        if not task:
             return
-        await db.update_task(task_id, status="done", submitted_at=now_iso())
         await safe_edit(q, f"✅ {task.get('title') or 'Задача'} — выполнено!")
-        fl = await db.get_user_by_id(task["assigned_to"])
-        diff_label = TASK_DIFFICULTY_LABELS.get(task.get("difficulty") or "normal", "⭐️ Обычная")
-        await send_to_director(ctx.bot,
-            f"✅ <b>{fl['name'] if fl else '?'}</b> выполнила задачу\n"
-            f"«{task.get('title') or '—'}»\n\n<i>{diff_label}</i>",
-            parse_mode="HTML", reply_markup=kb.rating_kb(task_id))
+        await notify_completion(ctx.bot, task)
 
     elif data.startswith("mtask_done_photo:"):
         task_id = int(data.split(":")[1])
@@ -650,18 +663,16 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"«{task.get('title') or '—'}» — ждём причину")
 
     elif data.startswith("mtask_snooze:"):
-        _, minutes, task_id = data.split(":")
-        minutes, task_id = int(minutes), int(task_id)
-        task = await db.get_task(task_id)
-        if not task:
-            return
-        snooze_until = (datetime.now(MSK) + timedelta(minutes=minutes)).strftime("%H:%M")
-        await db.update_task(task_id, snoozed_until=snooze_until, sent_at=None)
-        await safe_edit(q, f"⏰ Напомню в {snooze_until}")
-        fl = await db.get_user_by_id(task["assigned_to"])
-        await send_to_director(ctx.bot,
-            f"⏰ {fl['name'] if fl else '?'} отложила задачу на {minutes} мин\n"
-            f"«{task.get('title') or '—'}» — напомню в {snooze_until}")
+        _, minutes, _ = data.split(":")
+        state = answer_reminder(current_task, "snooze", datetime.now(MSK), int(minutes))
+        if state and await db.change_task_reminder(current_task, json.dumps(state)):
+            await safe_edit(q, f"⏰ «{current_task.get('title') or 'Задача'}» — напомню в "
+                            f"{datetime.fromisoformat(state['due']):%H:%M}",
+                            reply_markup=kb.custom_task_kb(
+                                current_task["id"], bool(current_task.get("require_photo")),
+                                available_snoozes=(), work_started=bool(state.get("started_at"))))
+        else:
+            await q.message.reply_text("Сейчас отложить нельзя. Можно начать работу или отметить выполнение.")
 
     elif data.startswith("mtask_move:"):
         task_id = int(data.split(":")[1])
@@ -972,7 +983,7 @@ async def photo_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     waiting_receipt = "waiting_receipt" in ctx.user_data
-    waiting_task_photo = "pending_task_id" in ctx.user_data
+    waiting_task_photo = "pending_task_id" in ctx.user_data or "pending_custom_task_id" in ctx.user_data
     waiting_manual = "manual_task_type" in ctx.user_data
     adding_bouquet = ctx.user_data.get("bouquet_cost_step") or ctx.user_data.get("adding_bouquet") \
         or "bouquet_photo" in ctx.user_data
@@ -1041,17 +1052,12 @@ async def photo_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     # Фото для разовой задачи с require_photo
     if "pending_custom_task_id" in ctx.user_data:
         task_id = ctx.user_data.pop("pending_custom_task_id")
-        task = await db.get_task(task_id)
-        await db.update_task(task_id, status="done", photo_file_id=file_id, submitted_at=now_iso())
+        task = await db.complete_task(task_id, user["id"], now_iso(), photo_file_id=file_id)
+        if not task:
+            await update.message.reply_text("Задача уже закрыта или недоступна.")
+            return
         await update.message.reply_text("✅ Фото получено, задача засчитана!")
-        fl = await db.get_user_by_id(task["assigned_to"]) if task else None
-        diff_label = TASK_DIFFICULTY_LABELS.get(task.get("difficulty") or "normal", "⭐️ Обычная") if task else ""
-        d = await db.get_director()
-        if d:
-            await ctx.bot.send_photo(d["telegram_id"], photo=file_id,
-                caption=f"✅ {fl['name'] if fl else user['name']} выполнила задачу\n"
-                        f"«{task.get('title') or '—'}» ({diff_label})\n\nОцени:",
-                reply_markup=kb.rating_kb(task_id))
+        await notify_completion(ctx.bot, task, photo=file_id)
         return
 
     # Фото регламентной задачи
@@ -1268,7 +1274,7 @@ async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 ctx.user_data["move_task_date"] = new_date
                 return
         await db.update_task(task_id, date=new_date, scheduled_time=new_time,
-                             sent_at=None, snoozed_until=None, status="pending")
+                             sent_at=None, snoozed_until=None, reminder_state=None, ack_at=None, status="pending")
         await update.message.reply_text(
             f"✅ Задача «{task.get('title') or '—'}» перенесена\n📅 {new_date} в {new_time}")
         fl = await db.get_user_by_id(task["assigned_to"]) if task else None
@@ -1562,16 +1568,7 @@ async def _create_custom_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE, s
             "\n".join(f"• «{t}»" for _, t in created) +
             f"\n{diff_label} · {task_date} в {scheduled_time}{mand_txt}{photo_txt}\n"
             f"Кому: {fl['name'] if fl else '—'}")
-        if assigned_to != created_by and fl:
-            try:
-                for tid, t_title in created:
-                    await ctx.bot.send_message(fl["telegram_id"],
-                        f"Новая задача: <b>«{t_title}»</b>\n🕐 {scheduled_time}\n\n<i>❗ {diff_label}</i>",
-                        parse_mode="HTML",
-                        reply_markup=kb.custom_task_kb(tid, require_photo=require_photo))
-            except Exception as e:
-                log.error(e)
-        elif assigned_to == created_by:
+        if assigned_to == created_by:
             await send_to_director(ctx.bot,
                 f"📝 {fl['name'] if fl else 'Флорист'} поставила себе {len(created)} задач\n" +
                 "\n".join(f"• «{t}»" for _, t in created) +
@@ -1584,15 +1581,7 @@ async def _create_custom_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE, s
             f"✅ Задача создана!\n«{title}»\n"
             f"{diff_label} · {task_date} в {scheduled_time}{mand_txt}{photo_txt}\n"
             f"Кому: {fl['name'] if fl else '—'}")
-        if assigned_to != created_by and fl:
-            try:
-                await ctx.bot.send_message(fl["telegram_id"],
-                    f"Новая задача: <b>«{title}»</b>\n🕐 {scheduled_time}\n\n<i>❗ {diff_label}</i>",
-                    parse_mode="HTML",
-                    reply_markup=kb.custom_task_kb(task_id, require_photo=require_photo))
-            except Exception as e:
-                log.error(e)
-        else:
+        if assigned_to == created_by:
             await send_to_director(ctx.bot,
                 f"📝 {fl['name'] if fl else 'Флорист'} поставила себе задачу\n"
                 f"«{title}» · {diff_label} · {task_date} {scheduled_time}{mand_txt}")
@@ -1851,7 +1840,9 @@ async def cmd_view_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 f"{t['date']} {t['scheduled_time']} · {diff}{mand}{photo}")
         if user["role"] == "florist":
             await update.message.reply_text(
-                text, reply_markup=kb.custom_task_kb(t["id"], require_photo=bool(t.get("require_photo"))))
+                text, reply_markup=kb.custom_task_kb(
+                    t["id"], require_photo=bool(t.get("require_photo")),
+                    available_snoozes=snooze_choices(t), work_started=bool(reminder_state(t).get("started_at"))))
         else:
             await update.message.reply_text(text)
 

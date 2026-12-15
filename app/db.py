@@ -233,6 +233,7 @@ async def init_db():
             "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS duration_min INTEGER DEFAULT 30",
             "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS visibility TEXT DEFAULT 'all'",
             "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS carried INTEGER DEFAULT 0",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reminder_state JSONB",
         ]
         for sql in migrations:
             await conn.execute(sql)
@@ -444,6 +445,24 @@ async def get_task(task_id: int) -> dict | None:
         return row_to_dict(await conn.fetchrow("SELECT * FROM tasks WHERE id = $1", task_id))
 
 
+async def complete_task(task_id: int, assignee_id: int | None, submitted_at: str,
+                        photo_file_id: str | None = None) -> dict | None:
+    """Claim the transition once, even if the web and bot actions race."""
+    async with pool().acquire() as conn:
+        row = await conn.fetchrow("""
+            UPDATE tasks
+               SET status = 'done', submitted_at = $3,
+                   photo_file_id = COALESCE($4::text, photo_file_id), snoozed_until = NULL
+             WHERE id = $1 AND ($2::integer IS NULL OR assigned_to = $2)
+               AND status IN ('pending', 'in_hour', 'missed', 'waiting_photo')
+               AND (COALESCE(require_photo, 0) = 0 OR $4::text IS NOT NULL)
+               AND (type NOT IN ('vitrina_bouquets', 'vitrina_compositions', 'flowwow') OR $4::text IS NOT NULL)
+               AND (status <> 'waiting_photo' OR $4::text IS NOT NULL)
+         RETURNING *
+        """, task_id, assignee_id, submitted_at, photo_file_id)
+        return row_to_dict(row)
+
+
 async def update_task(task_id: int, **kwargs):
     sets = ", ".join(f"{k} = ${i + 1}" for i, k in enumerate(kwargs))
     async with pool().acquire() as conn:
@@ -522,20 +541,23 @@ async def get_open_tasks(florist_id: int | None = None) -> list:
         return [dict(r) for r in await conn.fetch(q, *params)]
 
 
-async def get_due_custom_tasks(date_str: str, time_str: str) -> list:
-    """Разовые задачи, время которых наступило и которые ещё не отправлены."""
+async def get_custom_reminder_tasks(date_str: str, time_str: str, now: str) -> list:
     async with pool().acquire() as conn:
         return [dict(r) for r in await conn.fetch(
-            "SELECT * FROM tasks WHERE type IN ('custom','standard') AND date = $1 AND sent_at IS NULL "
-            "AND scheduled_time <= $2 AND status = 'pending' "
-            "AND (snoozed_until IS NULL OR snoozed_until <= $2)", date_str, time_str)]
+            "SELECT * FROM tasks WHERE type IN ('custom','standard') AND status = 'pending' "
+            "AND ((reminder_state IS NULL AND date = $1 AND scheduled_time <= $2 "
+            "AND ack_at IS NULL AND (snoozed_until IS NULL OR snoozed_until <= $2)) "
+            "OR (reminder_state->>'due' <= $3))", date_str, time_str, now)]
 
 
-async def get_pending_sent_custom_tasks(date_str: str) -> list:
+async def change_task_reminder(task, next_state: str | None) -> bool:
+    """Compare-and-set so the scheduler and Telegram buttons cannot claim the same state."""
     async with pool().acquire() as conn:
-        return [dict(r) for r in await conn.fetch(
-            "SELECT * FROM tasks WHERE type IN ('custom','standard') AND date = $1 "
-            "AND status = 'pending' AND sent_at IS NOT NULL", date_str)]
+        return bool(await conn.fetchval(
+            "UPDATE tasks SET reminder_state = $1::jsonb WHERE id = $2 AND status = 'pending' "
+            "AND date = $3 AND assigned_to = $4 "
+            "AND reminder_state IS NOT DISTINCT FROM $5::jsonb RETURNING id",
+            next_state, task["id"], task["date"], task["assigned_to"], task.get("reminder_state")))
 
 
 async def get_missed_mandatory_tasks(date_str: str) -> list:
@@ -559,7 +581,7 @@ async def get_timed_out_tasks(date_str: str, timeout_minutes: int) -> list:
         return [dict(r) for r in await conn.fetch(
             "SELECT t.*, u.name AS florist_name FROM tasks t "
             "JOIN users u ON t.assigned_to = u.id "
-            "WHERE t.status = 'pending' AND t.date = $1 "
+            "WHERE t.status = 'pending' AND t.date = $1 AND t.type NOT IN ('custom','standard') "
             "AND (t.date || ' ' || t.scheduled_time)::timestamp "
             "<= now() - ($2 || ' minutes')::interval", date_str, str(timeout_minutes))]
 

@@ -215,3 +215,6 @@ body {
 .modal-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 12px; }
 
 .hidden { display: none !important; }
+
+.test-workspace-label { color: var(--u-imp-fg); font-size: 12px; font-weight: 700; }
+.field input[type="checkbox"] { width: auto; margin: 0 4px 0 0; vertical-align: middle; }

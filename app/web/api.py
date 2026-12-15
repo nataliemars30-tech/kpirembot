@@ -3,7 +3,7 @@ import logging
 from datetime import date as _date, datetime, timedelta
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -14,6 +14,7 @@ from app.kpi import calc_kpi
 from app.standards import describe_template, generate_for_date
 from app.utils import MSK, now_iso, now_time, today, year_month
 from app.web.auth import WebAppUser, validate_init_data
+from app.web.test_workspace import TestWorkspace
 
 log = logging.getLogger(__name__)
 
@@ -78,29 +79,50 @@ def _is_overdue(t: dict) -> bool:
         return False
 
 
-def create_app(bot_app=None) -> FastAPI:
+def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     app = FastAPI(title="REN Florist App", docs_url=None, redoc_url=None)
 
-    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    if not test_mode:
+        app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+        app.mount("/test", create_app(bot_app, test_mode=True))
 
     @app.get("/")
     async def index():
-        return FileResponse(STATIC_DIR / "index.html", headers={"X-REN-Notification-Pilot": "2"})
+        return FileResponse(STATIC_DIR / "index.html", headers={
+            "X-REN-Notification-Pilot": "2",
+            "X-REN-Mini-App": "test" if test_mode else "live",
+            "Cache-Control": "no-cache",
+        })
+
+    workspace = TestWorkspace() if test_mode else None
+
+    async def test_database(user: WebAppUser = Depends(current_user)):
+        live_user = await _registered_user(user)
+        if live_user["role"] != "director":
+            raise HTTPException(status_code=403, detail="Тест доступен только директору.")
+        async with workspace.open(user.id):
+            yield
+
+    routes = APIRouter(dependencies=[Depends(test_database)] if test_mode else [])
 
     # ── Общее ─────────────────────────────────────────────
 
-    @app.get("/api/me")
+    @routes.get("/api/me")
     async def me(user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         florists = await db.get_florists()
         on_shift = await db.get_scheduled_florists(today())
+        if test_mode:
+            on_shift = [f for f in on_shift if f["telegram_id"] != -3]
         return {
             "id": u["id"],
             "name": u["name"],
             "role": u["role"],
             "today": today(),
+            **({"test_sample_date": await db.get_setting("test_sample_date")} if test_mode else {}),
             "florists": [{"id": f["id"], "name": f["name"],
-                          "schedule_start": f.get("schedule_start_date")}
+                          "schedule_start": f.get("schedule_start_date"),
+                          "shift_staff": not test_mode or f["telegram_id"] != -3}
                          for f in florists] if u["role"] == "director" else [],
             "on_shift": [f["name"] for f in on_shift],
             "ai_enabled": ai_enabled(),
@@ -108,7 +130,7 @@ def create_app(bot_app=None) -> FastAPI:
 
     # ── Задачи (день) ─────────────────────────────────────
 
-    @app.get("/api/tasks")
+    @routes.get("/api/tasks")
     async def tasks(date: str | None = None, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         date = date or today()
@@ -154,7 +176,7 @@ def create_app(bot_app=None) -> FastAPI:
                 response["notification_test"] = snapshot
         return response
 
-    @app.post("/api/notification-test/complete")
+    @routes.post("/api/notification-test/complete")
     async def complete_notification_test(payload: dict, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         pilot = notification_pilot.get_pilot(bot_app, user.id) if u["role"] == "director" else None
@@ -163,7 +185,7 @@ def create_app(bot_app=None) -> FastAPI:
         await notification_pilot.complete(bot_app, user.id, pilot)
         return pilot.snapshot()
 
-    @app.post("/api/tasks")
+    @routes.post("/api/tasks")
     async def create_task(payload: dict, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         if u["role"] != "director":
@@ -181,7 +203,7 @@ def create_app(bot_app=None) -> FastAPI:
             assign_mode = "fixed"
             assigned_to = int(target) if target else u["id"]
             fl = await db.get_user_by_id(assigned_to)
-            if not fl or fl["role"] != "florist":
+            if not fl or (fl["role"] != "florist" and assigned_to != u["id"]):
                 raise HTTPException(status_code=400, detail="Флорист не найден")
 
         if kind == "standard":
@@ -245,7 +267,7 @@ def create_app(bot_app=None) -> FastAPI:
             created.append(tid)
         return {"created": created}
 
-    @app.get("/api/task/{task_id}")
+    @routes.get("/api/task/{task_id}")
     async def task_by_id(task_id: int, user: WebAppUser = Depends(current_user)):
         await _registered_user(user)
         task = await db.get_task(task_id)
@@ -253,7 +275,7 @@ def create_app(bot_app=None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Задача не найдена")
         return _task_json(task)
 
-    @app.put("/api/tasks/{task_id}")
+    @routes.put("/api/tasks/{task_id}")
     async def edit_task(task_id: int, payload: dict, user: WebAppUser = Depends(current_user)):
         """Редактирование/перенос задачи — только директор (директорский контур)."""
         u = await _registered_user(user)
@@ -286,9 +308,17 @@ def create_app(bot_app=None) -> FastAPI:
                     kw["assign_mode"] = "shift"
                 else:
                     fl = await db.get_user_by_id(int(target))
-                    if not fl or fl["role"] != "florist":
+                    if not fl or (fl["role"] != "florist" and fl["id"] != u["id"]):
                         raise HTTPException(status_code=400, detail="Флорист не найден")
                     kw.update(assigned_to=fl["id"], assign_mode="fixed")
+            if "duration_min" in payload:
+                try:
+                    duration = int(payload["duration_min"])
+                except (TypeError, ValueError):
+                    raise HTTPException(status_code=400, detail="Укажите длительность в минутах")
+                if not 1 <= duration <= 660:
+                    raise HTTPException(status_code=400, detail="Длительность от 1 до 660 минут")
+                kw["duration_min"] = duration
             if payload.get("visibility") in ("all", "private"):
                 kw["visibility"] = payload["visibility"]
         if kw:
@@ -297,7 +327,7 @@ def create_app(bot_app=None) -> FastAPI:
 
     # ── Заказы (канбан) ───────────────────────────────────
 
-    @app.get("/api/orders")
+    @routes.get("/api/orders")
     async def orders(date_from: str | None = None, date_to: str | None = None,
                      user: WebAppUser = Depends(current_user)):
         await _registered_user(user)
@@ -306,7 +336,17 @@ def create_app(bot_app=None) -> FastAPI:
         rows = await db.get_orders(date_from, date_to)
         return {"orders": [_order_json(o) for o in rows]}
 
-    @app.post("/api/orders")
+    @routes.get("/api/orders/{order_id}")
+    async def order_by_id(order_id: int, user: WebAppUser = Depends(current_user)):
+        u = await _registered_user(user)
+        if u["role"] != "director":
+            raise HTTPException(status_code=403, detail="Только директор")
+        order = await db.get_order(order_id)
+        if not order:
+            raise HTTPException(status_code=404, detail="Заказ не найден")
+        return _order_json(order)
+
+    @routes.post("/api/orders")
     async def create_order(payload: dict, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         if u["role"] != "director":
@@ -333,7 +373,7 @@ def create_app(bot_app=None) -> FastAPI:
             prepaid=int(payload.get("prepaid") or 0))
         return {"id": oid}
 
-    @app.put("/api/orders/{order_id}")
+    @routes.put("/api/orders/{order_id}")
     async def edit_order(order_id: int, payload: dict, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         if u["role"] != "director":
@@ -365,7 +405,7 @@ def create_app(bot_app=None) -> FastAPI:
 
     # ── Продажи за день ───────────────────────────────────
 
-    @app.get("/api/sales")
+    @routes.get("/api/sales")
     async def sales_day(date: str | None = None, user: WebAppUser = Depends(current_user)):
         await _registered_user(user)
         rows = await db.get_sales_for_date(date or today())
@@ -375,7 +415,7 @@ def create_app(bot_app=None) -> FastAPI:
 
     # ── Статистика флориста для дашборда премии ───────────
 
-    @app.get("/api/stats")
+    @routes.get("/api/stats")
     async def stats(florist_id: int, month: str | None = None,
                     user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
@@ -389,7 +429,7 @@ def create_app(bot_app=None) -> FastAPI:
         return {"florist": fl["name"] if fl else "?", "month": ym,
                 "points": pts, "base": base, "shifts": shifts}
 
-    @app.post("/api/tasks/{task_id}/status")
+    @routes.post("/api/tasks/{task_id}/status")
     async def task_status(task_id: int, payload: dict, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         task = await db.get_task(task_id)
@@ -399,6 +439,8 @@ def create_app(bot_app=None) -> FastAPI:
         if action == "done":
             if task["status"] in ("done", "rated"):
                 raise HTTPException(status_code=400, detail="Уже выполнена")
+            if task.get("require_photo"):
+                raise HTTPException(status_code=400, detail="Для этой задачи нужен фотоотчёт")
             await db.update_task(task_id, status="done", submitted_at=now_iso())
         elif action == "snooze":
             minutes = int(payload.get("minutes") or 30)
@@ -413,9 +455,41 @@ def create_app(bot_app=None) -> FastAPI:
         pts = await db.get_points_stats(year_month(), task["assigned_to"] or 0)
         return {"ok": True, "rating_total": pts["total"]}
 
+    if test_mode:
+        @routes.post("/api/tasks/{task_id}/test-photo")
+        async def submit_test_photo(task_id: int, request: Request):
+            task = await db.get_task(task_id)
+            if not task or not task.get("require_photo"):
+                raise HTTPException(status_code=404, detail="Задача с фотоотчётом не найдена")
+            formats = {
+                "image/jpeg": (0, b"\xff\xd8\xff"),
+                "image/png": (0, b"\x89PNG\r\n\x1a\n"),
+                "image/webp": (8, b"WEBP"),
+                "image/heic": (4, b"ftyp"),
+                "image/heif": (4, b"ftyp"),
+            }
+            signature = formats.get(request.headers.get("content-type"))
+            if not signature:
+                raise HTTPException(status_code=415, detail="Выберите фото JPG, PNG, WebP или HEIC")
+            total, header = 0, bytearray()
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > 10 * 1024 * 1024:
+                    raise HTTPException(status_code=413, detail="Фото должно быть до 10 МБ")
+                header.extend(chunk[:max(0, 16 - len(header))])
+            offset, marker = signature
+            if not header[offset:].startswith(marker):
+                raise HTTPException(status_code=415, detail="Не удалось распознать формат фото")
+            async with db.pool().acquire() as conn:
+                await conn.execute("""
+                    UPDATE tasks SET status = 'submitted', submitted_at = $1
+                    WHERE id = $2 AND status IN ('pending','in_hour','waiting_photo')
+                """, now_iso(), task_id)
+            return {"ok": True}
+
     # ── Месяц (календарь v4) ──────────────────────────────
 
-    @app.get("/api/month")
+    @routes.get("/api/month")
     async def month(month: str | None = None, florist_id: int | None = None,
                     user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
@@ -445,7 +519,7 @@ def create_app(bot_app=None) -> FastAPI:
 
     # ── Стандарты (v6) ────────────────────────────────────
 
-    @app.get("/api/standards")
+    @routes.get("/api/standards")
     async def standards(month: str | None = None, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         ym = month or year_month()
@@ -469,7 +543,7 @@ def create_app(bot_app=None) -> FastAPI:
                            "status": i["status"], "points": i.get("points", 2)} for i in ideas],
                 "is_director": u["role"] == "director"}
 
-    @app.post("/api/kaizen")
+    @routes.post("/api/kaizen")
     async def kaizen(payload: dict, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         text = (payload.get("text") or "").strip()
@@ -480,7 +554,7 @@ def create_app(bot_app=None) -> FastAPI:
 
     # ── KPI ───────────────────────────────────────────────
 
-    @app.get("/api/kpi")
+    @routes.get("/api/kpi")
     async def kpi(month: str | None = None, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         ym = month or year_month()
@@ -495,7 +569,7 @@ def create_app(bot_app=None) -> FastAPI:
 
     # ── Витрина ───────────────────────────────────────────
 
-    @app.get("/api/vitrina")
+    @routes.get("/api/vitrina")
     async def vitrina(user: WebAppUser = Depends(current_user)):
         await _registered_user(user)
         bouquets = await db.get_active_bouquets()
@@ -520,7 +594,7 @@ def create_app(bot_app=None) -> FastAPI:
 
     # ── Продажи ───────────────────────────────────────────
 
-    @app.get("/api/sales")
+    @routes.get("/api/sales")
     async def sales(month: str | None = None, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         ym = month or year_month()
@@ -529,9 +603,11 @@ def create_app(bot_app=None) -> FastAPI:
 
     # ── Фото из Telegram (прокси через Bot API) ───────────
 
-    @app.get("/api/photo/{file_id}")
+    @routes.get("/api/photo/{file_id}")
     async def photo(file_id: str, user: WebAppUser = Depends(current_user)):
         await _registered_user(user)
+        if test_mode:
+            raise HTTPException(status_code=404, detail="Фото из Telegram доступны в рабочем режиме")
         import httpx
         from fastapi.responses import Response
         from app.config import BOT_TOKEN
@@ -547,16 +623,17 @@ def create_app(bot_app=None) -> FastAPI:
 
     # ── AI ────────────────────────────────────────────────
 
-    @app.post("/api/ai")
+    @routes.post("/api/ai")
     async def ai(payload: dict, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
-        if u["role"] != "director":
-            raise HTTPException(status_code=403, detail="Только директор")
+        if test_mode or u["role"] != "director":
+            raise HTTPException(status_code=403, detail="Этот запрос доступен в рабочем режиме директора")
         question = (payload.get("question") or "").strip()
         if not question:
             raise HTTPException(status_code=400, detail="Пустой вопрос")
         return {"answer": await ask_claude(question)}
 
+    app.include_router(routes)
     return app
 
 

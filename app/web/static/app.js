@@ -154,6 +154,7 @@ async function loadDayData() {
   state.sales = fid ? sdata.sales.filter(s => s.florist_id === fid) : sdata.sales;
 
   state.statsCache = {};
+  return data.notification_test;
 }
 
 async function loadStats(fid) {
@@ -169,7 +170,7 @@ async function renderDay() {
   const fid = roleFloristId();
   const isFlorist = ME.role !== "director" || !!fid;
 
-  await loadDayData();
+  const notificationTest = await loadDayData();
 
   const tasks = state.tasks;
   const doneCount = tasks.filter(t => t.done).length;
@@ -258,20 +259,54 @@ async function renderDay() {
     tasksHtml = tasks.map(taskCardHtml).join("");
   }
 
+  if (state.tab !== "day" || state.selectedDay !== ds || roleFloristId() !== fid) return;
   container.innerHTML = `
     <div style="display:flex;justify-content:space-between;margin-bottom:10px;">
       <button class="btn-secondary" onclick="shiftDay(-1)">‹ ${esc(shortDay(addDays(ds, -1)))}</button>
       <button class="btn-secondary" onclick="shiftDay(1)">${esc(shortDay(addDays(ds, 1)))} ›</button>
     </div>
     ${headerHtml}
+    ${notificationTest && !fid ? notificationTestCard(notificationTest) : ""}
     <div class="section-head">
       <div class="section-title">Задачи · ${esc(shortDay(ds))}</div>
       ${ME.role === "director" ? `<button class="btn-primary" onclick="openNewTaskModal('${ds}')">+ Задача</button>` : ""}
     </div>
     ${tasksHtml}`;
 
+  const testButton = container.querySelector("[data-complete-notification-test]");
+  if (testButton) testButton.onclick = () => completeNotificationTest(notificationTest, testButton);
   container.querySelectorAll("[data-toggle]").forEach(b => b.onclick = (e) => { e.stopPropagation(); toggleTaskDone(b.dataset.toggle); });
   container.querySelectorAll("[data-taskmodal]").forEach(elm => elm.onclick = () => openTaskModal(elm.dataset.taskmodal));
+}
+
+function notificationTestCard(test) {
+  return `
+    <div class="task-item ${test.done ? "done" : ""}">
+      <div class="task-row-1">
+        <div class="task-name">${esc(test.scheduled_time)} · ${esc(test.title)}</div>
+      </div>
+      <div class="task-row-2">
+        <span class="task-meta-plain">${test.duration_min} мин · 0 баллов</span>
+        ${test.done ? '<span class="task-meta-plain">✓ Выполнено</span>' :
+          '<button class="btn-secondary" data-complete-notification-test>Выполнено</button>'}
+      </div>
+    </div>`;
+}
+
+async function completeNotificationTest(test, button) {
+  button.disabled = true;
+  try {
+    await api("/api/notification-test/complete", {
+      method: "POST",
+      body: JSON.stringify({ token: test.token }),
+    });
+    if (state.tab === "day") await renderDay();
+  } catch (e) {
+    if (tg?.showAlert) tg.showAlert(e.message);
+    else window.alert(e.message);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function shiftDay(n) {
@@ -923,6 +958,12 @@ document.getElementById("bottomNav").addEventListener("click", e => {
 });
 document.getElementById("modalBackdrop").addEventListener("click", e => {
   if (e.target.id === "modalBackdrop") closeModal();
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && ME?.role === "director" && state.tab === "day") {
+    renderDay().catch(console.error);
+  }
 });
 
 (async function init() {

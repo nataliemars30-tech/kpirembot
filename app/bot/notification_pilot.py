@@ -1,16 +1,21 @@
 """Private, accelerated reminder rehearsal in the director's chat."""
 import asyncio
 import json
+import logging
 import secrets
 from datetime import datetime, timedelta
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+from telegram.error import TelegramError
 
 from app.bot.handlers import is_director
 from app.bot.task_reminders import answer_reminder, next_delivery, snooze_choices
+from app.config import PUBLIC_URL
 from app.utils import MSK
 
+log = logging.getLogger(__name__)
 SESSIONS = "private_notification_pilots"
+TITLE = "Тест · ТОП-18"
 
 
 class Pilot:
@@ -20,6 +25,7 @@ class Pilot:
         self.started = elapsed
         self.token = token
         self.timer = None
+        self.completed = False
         self.task = {"duration_min": 15}
 
     def now(self, elapsed):
@@ -39,6 +45,39 @@ class Pilot:
             actions.insert(0, InlineKeyboardButton("В работе", callback_data=f"renpilot:{self.token}:work"))
         rows.append(actions)
         return InlineKeyboardMarkup([row for row in rows if row])
+
+    def snapshot(self):
+        return {
+            "token": self.token,
+            "title": TITLE,
+            "date": self.reference.date().isoformat(),
+            "scheduled_time": self.reference.strftime("%H:%M"),
+            "duration_min": self.task["duration_min"],
+            "done": self.completed,
+        }
+
+
+def get_pilot(app, chat_id):
+    return app.bot_data.get(SESSIONS, {}).get(chat_id) if app else None
+
+
+async def complete(app, chat_id, pilot):
+    if get_pilot(app, chat_id) is not pilot or pilot.completed:
+        return
+    pilot.completed = True
+    pilot.cancel_timer()
+    markup = None
+    if PUBLIC_URL.startswith("https://"):
+        markup = InlineKeyboardMarkup([[
+            InlineKeyboardButton("Открыть задачу в Mini App", web_app=WebAppInfo(url=PUBLIC_URL))
+        ]])
+    try:
+        await app.bot.send_message(
+            chat_id, "Тест для директора · ТОП-18 выполнено.",
+            reply_markup=markup,
+        )
+    except TelegramError:
+        log.exception("Could not send director's test completion message")
 
 
 async def _director_chat(update):
@@ -62,7 +101,7 @@ def _schedule(app, chat_id, pilot, state):
 
 
 async def _deliver(app, chat_id, pilot):
-    if app.bot_data.get(SESSIONS, {}).get(chat_id) is not pilot:
+    if get_pilot(app, chat_id) is not pilot or pilot.completed:
         return
     now = pilot.now(asyncio.get_running_loop().time())
     delivery = next_delivery(pilot.task, now)
@@ -97,6 +136,7 @@ async def start(update, context):
         prior.cancel_timer()
     await update.effective_message.reply_text(
         "Пробное уведомление только в этом чате. 1 секунда = 1 минута по сценарию. "
+        "Карточка теста появится во вкладке «День» в Mini App. "
         "Чтобы остановить тест, отправь /stop_test_notifications.")
     pilot = Pilot(asyncio.get_running_loop().time(), secrets.token_hex(4))
     sessions[chat_id] = pilot
@@ -118,16 +158,14 @@ async def callback(update, context):
         return
     _, token, action = query.data.split(":")
     chat_id = update.effective_chat.id
-    sessions = context.application.bot_data.get(SESSIONS, {})
-    pilot = sessions.get(chat_id)
-    if not pilot or pilot.token != token:
+    pilot = get_pilot(context.application, chat_id)
+    if not pilot or pilot.token != token or pilot.completed:
         await query.answer("Эта проверка завершилась.")
         return
     if action == "done":
-        sessions.pop(chat_id)
-        pilot.cancel_timer()
+        await complete(context.application, chat_id, pilot)
         await query.answer()
-        await query.edit_message_text("Тест · ТОП-18 выполнено. Директору отправилось бы уведомление. Баллы не начислялись.")
+        await query.edit_message_text(f"{TITLE} выполнено.")
         return
     now = pilot.now(asyncio.get_running_loop().time())
     state = answer_reminder(pilot.task, "work" if action == "work" else "snooze",

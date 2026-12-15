@@ -8,6 +8,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import db
+from app.bot import notification_pilot
 from app.bot.claude_ai import ai_enabled, ask_claude
 from app.kpi import calc_kpi
 from app.standards import describe_template, generate_for_date
@@ -77,14 +78,14 @@ def _is_overdue(t: dict) -> bool:
         return False
 
 
-def create_app() -> FastAPI:
+def create_app(bot_app=None) -> FastAPI:
     app = FastAPI(title="REN Florist App", docs_url=None, redoc_url=None)
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     @app.get("/")
     async def index():
-        return FileResponse(STATIC_DIR / "index.html", headers={"X-REN-Notification-Pilot": "1"})
+        return FileResponse(STATIC_DIR / "index.html", headers={"X-REN-Notification-Pilot": "2"})
 
     # ── Общее ─────────────────────────────────────────────
 
@@ -145,8 +146,22 @@ def create_app() -> FastAPI:
             "discipline": disc,
             "rating": pts["total"],
         }
-        return {"date": date, "day_tasks": day_tasks, "open_custom": open_custom,
-                "quadrants": quadrants, "briefing": briefing}
+        response = {"date": date, "day_tasks": day_tasks, "open_custom": open_custom,
+                    "quadrants": quadrants, "briefing": briefing}
+        if u["role"] == "director":
+            pilot = notification_pilot.get_pilot(bot_app, user.id)
+            if pilot and (snapshot := pilot.snapshot())["date"] == date:
+                response["notification_test"] = snapshot
+        return response
+
+    @app.post("/api/notification-test/complete")
+    async def complete_notification_test(payload: dict, user: WebAppUser = Depends(current_user)):
+        u = await _registered_user(user)
+        pilot = notification_pilot.get_pilot(bot_app, user.id) if u["role"] == "director" else None
+        if not pilot or pilot.token != payload.get("token"):
+            raise HTTPException(status_code=404, detail="Эта проверка завершилась.")
+        await notification_pilot.complete(bot_app, user.id, pilot)
+        return pilot.snapshot()
 
     @app.post("/api/tasks")
     async def create_task(payload: dict, user: WebAppUser = Depends(current_user)):

@@ -13,6 +13,7 @@ from app.kpi import calc_kpi
 from app.standards import describe_template, generate_for_date
 from app.utils import MSK, now_iso, now_time, today, year_month
 from app.web.auth import WebAppUser, validate_init_data
+from app.web.moysklad import shipment_router
 
 log = logging.getLogger(__name__)
 
@@ -81,6 +82,7 @@ def create_app() -> FastAPI:
     app = FastAPI(title="REN Florist App", docs_url=None, redoc_url=None)
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    app.include_router(shipment_router(current_user, _registered_user))
 
     @app.get("/")
     async def index():

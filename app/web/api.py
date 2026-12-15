@@ -1,9 +1,10 @@
 """FastAPI: раздача Mini App и JSON API для него."""
+import asyncio
 import base64
 import binascii
 import json
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import date as _date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -16,12 +17,13 @@ from app import db
 from app.bot import notification_pilot
 from app.bot.claude_ai import ai_enabled, ask_claude
 from app.kpi import calc_kpi
+from app.sales_accounting import refresh_sales
 from app.roster import NAMES, name_key, studio_team
 from app.standards import describe_template, ensure_recurring_range
 from app.utils import MSK, now_iso, now_time, today, year_month
 from app.web.auth import WebAppUser, validate_init_data
 from app.web.test_workspace import TestWorkspace
-from app.web.moysklad import connection_status, shipment_router
+from app.web.moysklad import connection_status, estimated_minutes, shipment_router
 
 log = logging.getLogger(__name__)
 
@@ -136,11 +138,25 @@ def _is_overdue(t: dict) -> bool:
 
 
 def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
+    async def sync_sales_loop(app):
+        while True:
+            app.state.sales_sync = await refresh_sales(_date.fromisoformat(today()))
+            await asyncio.sleep(300)
+
     @asynccontextmanager
     async def lifespan(app):
+        worker = None
         if not test_mode:
             app.state.moysklad, app.state.moysklad_channels = await connection_status()
-        yield
+            if app.state.moysklad != "unconfigured":
+                worker = asyncio.create_task(sync_sales_loop(app))
+        try:
+            yield
+        finally:
+            if worker:
+                worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker
 
     app = FastAPI(title="REN Florist App", docs_url=None, redoc_url=None, lifespan=lifespan)
 
@@ -157,6 +173,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             **({
                 "X-REN-MoySklad": getattr(app.state, "moysklad", "unknown"),
                 "X-REN-MoySklad-Channels": getattr(app.state, "moysklad_channels", "unknown"),
+                "X-REN-Sales-Sync": getattr(app.state, "sales_sync", "pending"),
             } if not test_mode else {}),
             "Cache-Control": "no-cache",
         })
@@ -549,12 +566,31 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     # ── Продажи за день ───────────────────────────────────
 
     @routes.get("/api/sales")
-    async def sales_day(date: str | None = None, user: WebAppUser = Depends(current_user)):
-        await _registered_user(user)
-        rows = await db.get_sales_for_date(date or today())
-        return {"date": date or today(), "sales": [
-            {"id": r["id"], "kind": r["kind_name"], "florist_id": r["florist_id"],
-             "florist_name": staff_name(r["florist_name"]), "price": r["price"]} for r in rows]}
+    async def sales_day(date: _date | None = None, month: str | None = None,
+                        user: WebAppUser = Depends(current_user)):
+        employee = await _registered_user(user)
+        florist_id = None if employee["role"] == "director" else employee["id"]
+        if month and not date:
+            return {"month": month, **await db.get_month_sales(month, florist_id)}
+        date = date or _date.fromisoformat(today())
+        sync = "test" if test_mode else await refresh_sales(date)
+        if sync not in ("unconfigured", "test"):
+            rows = await db.get_moysklad_sales_for_day(date, florist_id)
+            sales = [{
+                "id": str(row["id"]), "kind": "Отгрузка", "number": row["number"],
+                "florist_id": row["florist_id"], "florist_name": staff_name(row["florist_name"] or ""),
+                "price": row["amount_kopecks"] / 100, "points": float(row["points"]),
+                "minutes": row["minutes"], "channel": row["channel"], "source": "moysklad",
+            } for row in rows]
+        else:
+            rows = await db.get_sales_for_date(date.isoformat())
+            sales = [{
+                "id": row["id"], "kind": row["kind_name"], "number": str(row["id"]),
+                "florist_id": row["florist_id"], "florist_name": staff_name(row["florist_name"]),
+                "price": row["price"], "minutes": estimated_minutes(row["price"] * 100),
+                "source": "local",
+            } for row in rows if florist_id is None or row["florist_id"] == florist_id]
+        return {"date": date.isoformat(), "sales": sales, "sync": sync}
 
     # ── Статистика флориста для дашборда премии ───────────
 
@@ -565,18 +601,23 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         if u["role"] != "director" and u["id"] != florist_id:
             raise HTTPException(status_code=403, detail="Нельзя смотреть чужую статистику")
         ym = month or year_month()
+        try:
+            start = _date.fromisoformat(ym + "-01")
+        except ValueError:
+            raise HTTPException(400, "Формат месяца: ГГГГ-ММ")
+        sync = "test" if test_mode else await refresh_sales(start)
         pts = await db.get_points_stats(ym, florist_id)
         base = await db.get_standards_stats(ym, florist_id)
         shifts = await db.get_shift_points(florist_id, ym)
         fl = await db.get_user_by_id(florist_id)
         return {"florist": staff_name(fl["name"]) if fl else "?", "month": ym,
-                "points": pts, "base": base, "shifts": shifts}
+                "points": pts, "base": base, "shifts": shifts, "sales_sync": sync}
 
     @routes.post("/api/tasks/{task_id}/status")
     async def task_status(task_id: int, payload: dict, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         task = await db.get_task(task_id)
-        if not task:
+        if not task or (u["role"] != "director" and task["assigned_to"] != u["id"]):
             raise HTTPException(status_code=404, detail="Задача не найдена")
         action = payload.get("action")
         if action == "done":
@@ -741,13 +782,6 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         }
 
     # ── Продажи ───────────────────────────────────────────
-
-    @routes.get("/api/sales")
-    async def sales(month: str | None = None, user: WebAppUser = Depends(current_user)):
-        u = await _registered_user(user)
-        ym = month or year_month()
-        data = await db.get_month_sales(ym, None if u["role"] == "director" else u["id"])
-        return {"month": ym, **data}
 
     # ── Фото из Telegram (прокси через Bot API) ───────────
 

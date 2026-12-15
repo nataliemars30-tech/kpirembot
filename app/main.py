@@ -97,7 +97,7 @@ async def main():
 
     import uvicorn
     from app.web.api import create_app
-    web_app = create_app()
+    web_app = create_app(bot_app)
     port = int(os.environ.get("PORT", 8000))
     config = uvicorn.Config(web_app, host="0.0.0.0", port=port, log_level="info")
     server = uvicorn.Server(config)

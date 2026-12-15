@@ -1,5 +1,6 @@
 """FastAPI: раздача Mini App и JSON API для него."""
 import logging
+from contextlib import asynccontextmanager
 from datetime import date as _date, datetime, timedelta
 from pathlib import Path
 
@@ -11,10 +12,12 @@ from app import db
 from app.bot import notification_pilot
 from app.bot.claude_ai import ai_enabled, ask_claude
 from app.kpi import calc_kpi
+from app.roster import studio_team
 from app.standards import describe_template, generate_for_date
 from app.utils import MSK, now_iso, now_time, today, year_month
 from app.web.auth import WebAppUser, validate_init_data
 from app.web.test_workspace import TestWorkspace
+from app.web.moysklad import connection_status, shipment_router
 
 log = logging.getLogger(__name__)
 
@@ -80,17 +83,24 @@ def _is_overdue(t: dict) -> bool:
 
 
 def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
-    app = FastAPI(title="REN Florist App", docs_url=None, redoc_url=None)
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.moysklad = await connection_status() if not test_mode else "test"
+        yield
+
+    app = FastAPI(title="REN Florist App", docs_url=None, redoc_url=None, lifespan=lifespan)
 
     if not test_mode:
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
         app.mount("/test", create_app(bot_app, test_mode=True))
+        app.include_router(shipment_router(current_user, _registered_user))
 
     @app.get("/")
     async def index():
         return FileResponse(STATIC_DIR / "index.html", headers={
             "X-REN-Notification-Pilot": "2",
             "X-REN-Mini-App": "test" if test_mode else "live",
+            **({"X-REN-MoySklad": getattr(app.state, "moysklad", "unknown")} if not test_mode else {}),
             "Cache-Control": "no-cache",
         })
 
@@ -110,10 +120,8 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     @routes.get("/api/me")
     async def me(user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
-        florists = await db.get_florists()
-        on_shift = await db.get_scheduled_florists(today())
-        if test_mode:
-            on_shift = [f for f in on_shift if f["telegram_id"] != -3]
+        florists = studio_team(await db.get_florists())
+        on_shift = [f for f in florists if db.is_scheduled_today(f, today())]
         return {
             "id": u["id"],
             "name": u["name"],
@@ -121,8 +129,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             "today": today(),
             **({"test_sample_date": await db.get_setting("test_sample_date")} if test_mode else {}),
             "florists": [{"id": f["id"], "name": f["name"],
-                          "schedule_start": f.get("schedule_start_date"),
-                          "shift_staff": not test_mode or f["telegram_id"] != -3}
+                          "shift_staff": f["name"] in ("Аня", "Кристина")}
                          for f in florists] if u["role"] == "director" else [],
             "on_shift": [f["name"] for f in on_shift],
             "ai_enabled": ai_enabled(),
@@ -134,6 +141,10 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     async def tasks(date: str | None = None, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         date = date or today()
+        try:
+            date = _date.fromisoformat(date).isoformat()
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Выберите корректную дату")
         fid = None if u["role"] == "director" else u["id"]
         rows = await db.get_day_tasks(date, fid)
 
@@ -168,7 +179,9 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             "discipline": disc,
             "rating": pts["total"],
         }
-        response = {"date": date, "day_tasks": day_tasks, "open_custom": open_custom,
+        on_shift = await db.get_scheduled_florists(date)
+        response = {"date": date, "shift_ids": [f["id"] for f in on_shift],
+                    "day_tasks": day_tasks, "open_custom": open_custom,
                     "quadrants": quadrants, "briefing": briefing}
         if u["role"] == "director":
             pilot = notification_pilot.get_pilot(bot_app, user.id)
@@ -274,6 +287,15 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         if not task:
             raise HTTPException(status_code=404, detail="Задача не найдена")
         return _task_json(task)
+
+    @routes.delete("/api/tasks/{task_id}")
+    async def delete_task(task_id: int, user: WebAppUser = Depends(current_user)):
+        u = await _registered_user(user)
+        if u["role"] != "director":
+            raise HTTPException(status_code=403, detail="Удаление доступно только директору")
+        if not await db.delete_task(task_id):
+            raise HTTPException(status_code=404, detail="Задача не найдена")
+        return {"ok": True}
 
     @routes.put("/api/tasks/{task_id}")
     async def edit_task(task_id: int, payload: dict, user: WebAppUser = Depends(current_user)):
@@ -513,8 +535,13 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             days.setdefault(t["date"], []).append(tj)
         done = sum(1 for ts in days.values() for t in ts if t["done"])
         total = sum(len(ts) for ts in days.values())
-        return {"month": ym, "days": days, "done": done, "total": total,
-                "florists": [{"id": f["id"], "name": f["name"]} for f in await db.get_florists()]
+        team = studio_team(await db.get_florists())
+        shift_days = {}
+        for offset in range((last - first).days + 1):
+            day = (first + timedelta(days=offset)).isoformat()
+            shift_days[day] = [f["id"] for f in team if db.is_scheduled_today(f, day)]
+        return {"month": ym, "days": days, "done": done, "total": total, "shift_days": shift_days,
+                "florists": [{"id": f["id"], "name": f["name"]} for f in team]
                 if u["role"] == "director" else []}
 
     # ── Стандарты (v6) ────────────────────────────────────

@@ -6,11 +6,12 @@
 import urllib.parse
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import datetime
+from datetime import date, datetime
 
 import asyncpg
 
 from app.config import DATABASE_URL
+from app.roster import NAMES, name_key, scheduled_name, studio_team
 
 _pool: asyncpg.Pool | None = None
 _request_pool: ContextVar[asyncpg.Pool | None] = ContextVar('request_pool', default=None)
@@ -177,6 +178,13 @@ async def init_db():
                 active INTEGER DEFAULT 1,
                 last_run_date TEXT,
                 created_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS'))
+            )""")
+
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS deleted_task_occurrences (
+                template_id INTEGER NOT NULL REFERENCES task_templates(id) ON DELETE CASCADE,
+                date TEXT NOT NULL,
+                PRIMARY KEY (template_id, date)
             )""")
 
         # Идеи кайдзен от флористов
@@ -414,20 +422,22 @@ async def get_month_lates(user_id: int, year_month: str) -> dict:
 
 
 def is_scheduled_today(florist: dict, date_str: str) -> bool:
-    """Рабочий ли день у флориста по графику 2/2."""
+    """Return whether the employee is scheduled for a florist shift."""
+    day = date.fromisoformat(date_str)
+    key = name_key(florist["name"])
+    name = NAMES.get(key)
+    if name == "Арсен" or key == "флорист":
+        return False
+    if planned := scheduled_name(day):
+        return name == planned
     start = florist.get("schedule_start_date")
-    if not start:
-        return True
-    from datetime import date as _date
-    d0 = _date.fromisoformat(start)
-    d1 = _date.fromisoformat(date_str)
-    diff = (d1 - d0).days
-    return diff >= 0 and diff % 2 == 0
+    return bool(start and day >= date.fromisoformat(start)
+                and (day - date.fromisoformat(start)).days % 4 < 2)
 
 
 async def get_scheduled_florists(date_str: str) -> list:
-    florists = await get_florists()
-    return [f for f in florists if is_scheduled_today(f, date_str)]
+    team = studio_team(await get_florists())
+    return [f for f in team if is_scheduled_today(f, date_str)]
 
 
 # ── Задачи ─────────────────────────────────────────────────
@@ -456,6 +466,20 @@ async def create_custom_task(assigned_to, created_by, date, scheduled_time, titl
 async def get_task(task_id: int) -> dict | None:
     async with pool().acquire() as conn:
         return row_to_dict(await conn.fetchrow("SELECT * FROM tasks WHERE id = $1", task_id))
+
+
+async def delete_task(task_id: int) -> bool:
+    async with pool().acquire() as conn, conn.transaction():
+        task = await conn.fetchrow("DELETE FROM tasks WHERE id = $1 RETURNING template_id, date", task_id)
+        if task is None:
+            return False
+        if task["template_id"]:
+            await conn.execute("""
+                INSERT INTO deleted_task_occurrences (template_id, date)
+                SELECT id, $2 FROM task_templates WHERE id = $1
+                ON CONFLICT DO NOTHING
+            """, task["template_id"], task["date"])
+        return True
 
 
 async def update_task(task_id: int, **kwargs):
@@ -796,7 +820,10 @@ async def update_template(template_id: int, **kwargs):
 async def has_task_for_template(template_id: int, date_str: str) -> bool:
     async with pool().acquire() as conn:
         return await conn.fetchval(
-            "SELECT 1 FROM tasks WHERE template_id = $1 AND date = $2 LIMIT 1",
+            """SELECT 1 FROM tasks WHERE template_id = $1 AND date = $2
+               UNION ALL
+               SELECT 1 FROM deleted_task_occurrences WHERE template_id = $1 AND date = $2
+               LIMIT 1""",
             template_id, date_str) is not None
 
 

@@ -5,6 +5,7 @@ tg?.expand();
 tg?.setHeaderColor?.("#f6f4f1");
 tg?.setBackgroundColor?.("#f6f4f1");
 
+const testMode = window.location.pathname.replace(/\/$/, "") === "/test";
 const initData = tg?.initData || "";
 const H = { "X-Init-Data": initData, "Content-Type": "application/json" };
 
@@ -37,7 +38,10 @@ const state = {
 // ── Утилиты ───────────────────────────────────────────────
 
 async function api(path, options = {}) {
-  const res = await fetch(path, { ...options, headers: H });
+  const res = await fetch((testMode ? "/test" : "") + path, {
+    ...options,
+    headers: { ...H, ...options.headers },
+  });
   if (res.status === 401 || res.status === 403) {
     document.body.innerHTML =
       `<div style="max-width:400px;margin:60px auto;text-align:center;color:#767068;font-family:sans-serif">` +
@@ -48,6 +52,7 @@ async function api(path, options = {}) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || `Ошибка ${res.status}`);
   }
+  if (options.method && options.method !== "GET") state.statsCache = {};
   return res.json();
 }
 
@@ -168,7 +173,7 @@ async function renderDay() {
   const container = document.getElementById("viewContainer");
   const ds = state.selectedDay;
   const fid = roleFloristId();
-  const isFlorist = ME.role !== "director" || !!fid;
+  const isFlorist = ME.role !== "director" || (fid && ME.florists.find(f => f.id === fid)?.shift_staff !== false);
 
   const notificationTest = await loadDayData();
 
@@ -195,7 +200,7 @@ async function renderDay() {
   } else {
     const stats = await loadStats(fid || ME.id);
     const p = stats.points, base = stats.base;
-    const basePct = base.total ? Math.round((base.done / base.total) * 100) : 100;
+    const basePct = base.total ? (base.done / base.total) * 100 : 100;
     const cap = getBaseCap(basePct);
     const bonus = Math.min(rawBonusByPoints(p.total), cap);
 
@@ -210,7 +215,7 @@ async function renderDay() {
           <div class="mini-box">
             <div class="summary-stat-label">Премия (${esc(stats.florist)})</div>
             <div class="summary-stat-val">${fmt(bonus)} ₽</div>
-            <div class="summary-stat-label">потолок базы: ${fmt(cap)} ₽ (${basePct}%)</div>
+            <div class="summary-stat-label">потолок базы: ${fmt(cap)} ₽ (${fmt(Math.floor(basePct * 10) / 10)}%)</div>
           </div>
           <div class="mini-box">
             <div class="summary-stat-label">Задачи выполнено</div>
@@ -341,14 +346,18 @@ function taskCardHtml(t) {
 }
 
 async function toggleTaskDone(id) {
-  const t = state.tasks.find(x => x.id === id);
+  const t = state.tasks.find(x => x.id === Number(id));
   if (!t || t.done) return;
   if (t.require_photo) {
     openModal(`
       <div style="font-weight:700;font-size:15px;margin-bottom:8px;">Фотоотчёт · ${esc(t.title)}</div>
       <div class="field"><label>Эта задача закрывается только с фото.</label>
-      <div style="font-size:12px;color:var(--muted);line-height:1.5">Пришлите фото в чат с ботом — он зачтёт задачу и отправит директору на оценку.</div></div>
-      <div class="modal-actions"><button class="btn-primary" onclick="closeModal()">Понятно</button></div>`);
+      ${testMode ? `<div class="field"><label for="testPhoto">Выберите пробное фото</label>
+        <input id="testPhoto" type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif" /></div>
+        <div class="modal-actions"><button class="btn-secondary" onclick="closeModal()">Отмена</button>
+        <button class="btn-primary" onclick="submitTestPhoto(${t.id}, this)">Подтвердить</button></div>` :
+        `<div class="summary-stat-label">Пришлите фото в чат с ботом для проверки директором.</div>
+        <div class="modal-actions"><button class="btn-primary" onclick="closeModal()">Понятно</button></div>`}`);
     return;
   }
   try {
@@ -356,6 +365,25 @@ async function toggleTaskDone(id) {
     tg?.HapticFeedback?.notificationOccurred("success");
     render();
   } catch (e) { tg?.showAlert?.(e.message); }
+}
+
+async function submitTestPhoto(id, button) {
+  const file = document.getElementById("testPhoto").files[0];
+  if (!file) return tg?.showAlert?.("Выберите пробное фото");
+  button.disabled = true;
+  try {
+    await api(`/api/tasks/${id}/test-photo`, {
+      method: "POST",
+      body: file,
+      headers: { "Content-Type": file.type || "application/octet-stream" },
+    });
+    closeModal();
+    render();
+  } catch (e) {
+    tg?.showAlert?.(e.message);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 // ── ВИД: Заказы ───────────────────────────────────────────
@@ -456,8 +484,14 @@ async function renderCalendar() {
   const fid = roleFloristId();
 
   if (state.calendarMode === "week") {
-    const data = await api(`/api/month?month=${ds.slice(0, 7)}`);
-    const odata = await api(`/api/orders?date_from=${ds}&date_to=${addDays(ds, 6)}`);
+    const last = addDays(ds, 6);
+    const [month, lastMonth] = [ds.slice(0, 7), last.slice(0, 7)];
+    const [data, next, odata] = await Promise.all([
+      api(`/api/month?month=${month}`),
+      month !== lastMonth ? api(`/api/month?month=${lastMonth}`) : null,
+      api(`/api/orders?date_from=${ds}&date_to=${last}`),
+    ]);
+    if (next) Object.assign(data.days, next.days);
     const ordersByDay = {};
     odata.orders.forEach(o => (ordersByDay[o.date] = ordersByDay[o.date] || []).push(o));
 
@@ -465,6 +499,7 @@ async function renderCalendar() {
     for (let i = 0; i < 7; i++) days.push(addDays(ds, i));
 
     container.innerHTML = `
+      ${calendarNavigation()}
       <div class="cal-toolbar">
         <div class="section-title" style="margin:0">Неделя · ${esc(shortDay(ds))} — ${esc(shortDay(addDays(ds, 6)))}</div>
         <div class="seg-switch">
@@ -478,7 +513,7 @@ async function renderCalendar() {
         (data.days[d] || []).filter(t => state.role === "all" || t.florist_id === fid || (state.role === "my" && t.visibility === "private")).forEach(t => {
           items.push({ kind: "task", id: t.id, time: t.scheduled_time, title: `${t.title}${t.template_id ? " ↻" : ""}`, done: t.done });
         });
-        items.sort((a, b) => Number(a.done) - Number(b.done) || a.time.localeCompare(b.time));
+        items.sort((a, b) => a.time.localeCompare(b.time));
         return `
           <div class="card" style="padding:10px;">
             <div style="font-weight:700;font-size:13px;margin-bottom:6px;">${esc(shortDay(d))}${d === ME.today ? " · сегодня" : ""}</div>
@@ -514,6 +549,7 @@ async function renderCalendar() {
   const activeTopDay = (data.days[ME.today] || []).some(t => t.template_id && !t.done);
 
   container.innerHTML = `
+    ${calendarNavigation()}
     <div class="cal-toolbar">
       <div class="section-title" style="margin:0">${first.toLocaleDateString("ru-RU", { month: "long", year: "numeric" })}</div>
       <div class="seg-switch">
@@ -566,6 +602,31 @@ async function renderCalendar() {
   container.querySelectorAll("[data-taskid]").forEach(elm => elm.onclick = () => openTaskModal(elm.dataset.taskid));
 }
 
+function calendarNavigation() {
+  const period = state.calendarMode === "week" ? "неделя" : "месяц";
+  return `<div class="cal-toolbar">
+    <button class="btn-secondary" onclick="shiftCalendar(-1)" aria-label="Назад">‹</button>
+    <button class="btn-secondary" onclick="goToToday()">Сегодня</button>
+    <button class="btn-secondary" onclick="shiftCalendar(1)" aria-label="Вперёд, ${period}">›</button>
+  </div>`;
+}
+
+function shiftCalendar(step) {
+  if (state.calendarMode === "week") {
+    state.selectedDay = addDays(state.selectedDay, step * 7);
+  } else {
+    const [year, month] = state.selectedDay.split("-").map(Number);
+    const next = new Date(year, month - 1 + step, 1);
+    state.selectedDay = `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, "0")}-01`;
+  }
+  render();
+}
+
+function goToToday() {
+  state.selectedDay = ME.today;
+  render();
+}
+
 async function renderDayEventsList(ds, monthData, ordersByDay) {
   const fid = roleFloristId();
   const items = [];
@@ -573,7 +634,7 @@ async function renderDayEventsList(ds, monthData, ordersByDay) {
   (monthData.days[ds] || []).filter(t => state.role === "all" || t.florist_id === fid || (state.role === "my" && t.visibility === "private")).forEach(t => {
     items.push({ kind: "task", id: t.id, time: t.scheduled_time, title: `${t.title}${t.template_id ? " ↻" : ""}`, done: t.done });
   });
-  items.sort((a, b) => Number(a.done) - Number(b.done) || a.time.localeCompare(b.time));
+  items.sort((a, b) => a.time.localeCompare(b.time));
   if (!items.length) return `<div class="empty-state">Событий нет</div>`;
   return items.map(it => `
     <div class="week-row ${it.kind === "order" ? "is-order" : ""} ${it.done ? "is-done" : ""}" data-${it.kind}id="${it.id}">
@@ -607,14 +668,15 @@ function attachPinchZoom(el) {
 
 async function renderProgress() {
   const container = document.getElementById("viewContainer");
+  const shiftStaff = (ME.florists || []).filter(f => f.shift_staff !== false);
   let fid = roleFloristId();
   if (!fid && ME.role !== "director") fid = ME.id;
-  if (!fid && ME.florists?.length) fid = ME.florists[0].id;
+  if (ME.role === "director" && !shiftStaff.some(f => f.id === fid)) fid = shiftStaff[0]?.id;
   if (!fid) { container.innerHTML = `<div class="empty-state">Нет флористов</div>`; return; }
 
   const stats = await loadStats(fid);
   const p = stats.points, base = stats.base;
-  const basePct = base.total ? Math.round((base.done / base.total) * 100) : 100;
+  const basePct = base.total ? (base.done / base.total) * 100 : 100;
   const cap = getBaseCap(basePct);
   const rawBonus = rawBonusByPoints(p.total);
   const bonus = Math.min(rawBonus, cap);
@@ -626,9 +688,9 @@ async function renderProgress() {
   const ringDeg = Math.min(360, Math.round((basePct / 100) * 360));
 
   container.innerHTML = `
-    ${ME.role === "director" && ME.florists?.length ? `
+    ${ME.role === "director" && shiftStaff.length ? `
       <div class="seg-switch" style="margin-bottom:10px;display:flex;">
-        ${ME.florists.map(f => `<button class="seg-btn ${f.id === fid ? "active" : ""}" data-pfid="${f.id}">${esc(f.name)}</button>`).join("")}
+        ${shiftStaff.map(f => `<button class="seg-btn ${f.id === fid ? "active" : ""}" data-pfid="${f.id}">${esc(f.name)}</button>`).join("")}
       </div>` : ""}
 
     <div class="hero-bonus">
@@ -650,7 +712,7 @@ async function renderProgress() {
       <div class="card" style="margin-bottom:0;display:flex;align-items:center;gap:10px;">
         <div class="ring-wrap" style="background:conic-gradient(#1b6b3a ${ringDeg}deg, #ece7df 0deg);border-radius:50%;padding:7px;">
           <div style="width:100%;height:100%;background:#fff;border-radius:50%;display:flex;align-items:center;justify-content:center;">
-            <span class="ring-label">${basePct}%</span>
+            <span class="ring-label">${fmt(Math.floor(basePct * 10) / 10)}%</span>
           </div>
         </div>
         <div>
@@ -738,7 +800,7 @@ function assigneeOptions(current) {
 
 function openTaskModal(id) {
   if (ME.role !== "director") return;
-  let t = state.tasks.find(x => x.id === id);
+  let t = state.tasks.find(x => x.id === Number(id) && x.date === state.selectedDay);
   const build = () => {
     if (!t) return;
     openModal(`
@@ -748,6 +810,8 @@ function openTaskModal(id) {
       <div class="field"><label>Дата</label><input id="edTDate" type="date" value="${t.date}" /></div>
       <div class="field"><label>Время</label><input id="edTTime" type="time" value="${t.scheduled_time}" /></div>
     </div>
+    <div class="field"><label for="edTDur">Длительность (мин)</label>
+      <input id="edTDur" type="number" min="1" max="660" value="${t.duration_min}" /></div>
     <div class="shift-top-grid">
       <div class="field"><label>Исполнитель</label><select id="edTAssignee">${assigneeOptions(t.florist_id)}</select></div>
       <div class="field"><label>Видимость</label>
@@ -773,6 +837,7 @@ async function saveTaskEdit(id) {
       title: document.getElementById("edTTitle").value,
       date: document.getElementById("edTDate").value,
       scheduled_time: document.getElementById("edTTime").value,
+      duration_min: Number(document.getElementById("edTDur").value),
       assigned_to: document.getElementById("edTAssignee").value === "my" ? ME.id : document.getElementById("edTAssignee").value,
       visibility: document.getElementById("edTVis").value,
     })});
@@ -845,97 +910,98 @@ async function createTask() {
 
 // ── Модалки: заказы ───────────────────────────────────────
 
-function openEditOrderModal(id) {
+async function openEditOrderModal(id) {
   if (ME.role !== "director") return;
-  api(`/api/orders?date_from=2020-01-01&date_to=2100-01-01`).then(data => {
-    const o = data.orders.find(x => x.id == id);
-    if (!o) return;
-    openModal(`
-      <div style="font-weight:700;font-size:15px;margin-bottom:10px;">Заказ · ${esc(o.client)}</div>
-      <div class="shift-top-grid">
-        <div class="field"><label>Дата</label><input id="edODate" type="date" value="${o.date}" /></div>
-        <div class="field"><label>Время</label><input id="edOTime" type="time" value="${o.time}" /></div>
-      </div>
-      <div class="field"><label>Клиент и телефон</label><input id="edOClient" value="${esc(o.client)}" /></div>
-      <div class="field"><label>Формат бюджета</label>
-        <select id="edOMode">
-          <option value="exact" ${o.budget_mode === "exact" ? "selected" : ""}>Точная сумма</option>
-          <option value="from" ${o.budget_mode === "from" ? "selected" : ""}>От суммы (+)</option>
-          <option value="up_to" ${o.budget_mode === "up_to" ? "selected" : ""}>Строго до</option>
-          <option value="range" ${o.budget_mode === "range" ? "selected" : ""}>Вилка (от–до)</option>
-        </select>
-      </div>
-      <div class="shift-top-grid">
-        <div class="field"><label>Сумма / от (₽)</label><input id="edOAmt" type="number" value="${o.budget_mode === "range" ? o.amount : o.amount}" /></div>
-        <div class="field"><label>До (для вилки, ₽)</label><input id="edOMax" type="number" value="${o.amount_max || o.amount}" /></div>
-      </div>
-      <div class="field"><label>Предоплата (₽)</label><input id="edOPre" type="number" value="${o.prepaid}" /></div>
-      <div class="modal-actions">
-        <button class="btn-secondary" onclick="closeModal()">Отмена</button>
-        <button class="btn-primary" onclick="saveOrderEdit(${o.id})">Сохранить</button>
-      </div>`);
-  });
-}
-
-async function saveOrderEdit(id) {
   try {
-    await api(`/api/orders/${id}`, { method: "PUT", body: JSON.stringify({
-      date: document.getElementById("edODate").value,
-      time: document.getElementById("edOTime").value,
-      client: document.getElementById("edOClient").value,
-      budget_mode: document.getElementById("edOMode").value,
-      amount: parseInt(document.getElementById("edOAmt").value, 10) || 0,
-      amount_max: parseInt(document.getElementById("edOMax").value, 10) || null,
-      prepaid: parseInt(document.getElementById("edOPre").value, 10) || 0,
-    })});
-    closeModal(); render();
+    const order = await api(`/api/orders/${id}`);
+    showOrderForm(order);
   } catch (e) { tg?.showAlert?.(e.message); }
 }
 
 function openNewOrderModal(ds) {
   if (ME.role !== "director") return;
-  openModal(`
-    <div style="font-weight:700;font-size:15px;margin-bottom:10px;">Новый заказ</div>
-    <div class="shift-top-grid">
-      <div class="field"><label>Дата</label><input id="nwODate" type="date" value="${ds || state.selectedDay}" /></div>
-      <div class="field"><label>Время</label><input id="nwOTime" type="time" value="15:00" /></div>
-    </div>
-    <div class="field"><label>Тип заказа</label>
-      <select id="nwOType">
-        <option value="regular">Обычный</option>
-        <option value="wedding">Свадебный</option>
-      </select>
-    </div>
-    <div class="field"><label>Имя, фамилия и телефон</label><input id="nwOClient" placeholder="Елена Орлова · +7 (921) 000-00-00" /></div>
-    <div class="field"><label>Доставка или самовывоз</label><input id="nwODeliv" placeholder="Самовывоз · Студия" /></div>
-    <div class="field"><label>Состав (цветы)</label><input id="nwOComp" placeholder="Ранункулюсы, эвкалипт…" /></div>
-    <div class="shift-top-grid">
-      <div class="field"><label>Сумма / бюджет (₽)</label><input id="nwOAmt" type="number" value="6500" /></div>
-      <div class="field"><label>Предоплата (₽)</label><input id="nwOPre" type="number" value="3000" /></div>
-    </div>
-    <div class="modal-actions">
-      <button class="btn-secondary" onclick="closeModal()">Отмена</button>
-      <button class="btn-primary" onclick="createOrder()">Создать</button>
-    </div>`);
+  showOrderForm({ date: ds || state.selectedDay, time: "15:00", type: "regular", budget_mode: "exact" });
 }
 
-async function createOrder() {
-  const client = document.getElementById("nwOClient").value.trim();
-  if (!client) { tg?.showAlert?.("Укажите клиента"); return; }
+function showOrderForm(order) {
+  const values = {
+    date: order.date, time: order.time, client: order.client, phone: order.phone,
+    delivery: order.delivery, composition: order.composition, card_text: order.card_text,
+    call_note: order.call_note, comment: order.comment, amount: order.amount,
+    amount_max: order.amount_max, prepaid: order.prepaid,
+    refs: (order.refs || []).join("\n"),
+  };
+  const input = (key, label, type = "text") =>
+    `<div class="field"><label for="order-${key}">${label}</label>
+      <input id="order-${key}" name="${key}" type="${type}" value="${esc(values[key])}" /></div>`;
+  const select = (key, label, options) =>
+    `<div class="field"><label for="order-${key}">${label}</label>
+      <select id="order-${key}" name="${key}">${Object.entries(options).map(([v, text]) =>
+        `<option value="${v}" ${order[key] === v ? "selected" : ""}>${text}</option>`).join("")}</select></div>`;
+  openModal(`
+    <div style="font-weight:700;font-size:15px;margin-bottom:10px;">${order.id ? "Редактирование заказа" : "Новый заказ"}</div>
+    <form id="orderForm">
+      <div class="shift-top-grid">${input("date", "Дата", "date")}${input("time", "Время", "time")}</div>
+      ${select("type", "Тип заказа", { regular: "Обычный", wedding: "Свадебный" })}
+      ${input("client", "Клиент")}
+      ${input("phone", "Телефон", "tel")}
+      ${input("delivery", "Доставка или самовывоз")}
+      ${input("composition", "Состав")}
+      <div class="field"><label for="order-refs">Ссылки на фото, по одной на строку</label>
+        <textarea id="order-refs" name="refs" rows="2">${esc(values.refs)}</textarea></div>
+      <div class="field"><label for="order-has-card"><input id="order-has-card" name="has_card" type="checkbox"
+        ${order.has_card ? "checked" : ""} /> Открытка</label></div>
+      ${input("card_text", "Текст открытки")}
+      ${input("call_note", "Звонок")}
+      ${input("comment", "Комментарий")}
+      ${select("budget_mode", "Формат бюджета", { exact: "Точная сумма", from: "От суммы", up_to: "До суммы", range: "Вилка" })}
+      <div class="shift-top-grid">
+        ${input("amount", "Сумма (₽)", "number")}
+        ${input("amount_max", "Верхняя граница вилки (₽)", "number")}
+      </div>
+      ${input("prepaid", "Предоплата (₽)", "number")}
+      <div class="modal-actions">
+        <button type="button" class="btn-secondary" onclick="closeModal()">Отмена</button>
+        <button type="submit" class="btn-primary">${order.id ? "Сохранить" : "Создать"}</button>
+      </div>
+    </form>`);
+  const form = document.getElementById("orderForm");
+  const mode = form.elements.budget_mode;
+  const maxAmount = form.elements.amount_max;
+  const updateBudget = () => { maxAmount.closest(".field").hidden = mode.value !== "range"; };
+  mode.onchange = updateBudget;
+  updateBudget();
+  form.onsubmit = (e) => { e.preventDefault(); saveOrder(form, order.id); };
+}
+
+async function saveOrder(form, id) {
+  const payload = Object.fromEntries(new FormData(form));
+  payload.client = payload.client.trim();
+  payload.refs = payload.refs.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  payload.has_card = form.elements.has_card.checked;
+  payload.amount = Number(payload.amount);
+  payload.amount_max = payload.budget_mode === "range" ? Number(payload.amount_max) : 0;
+  payload.prepaid = Number(payload.prepaid);
+  if (!payload.client) return tg?.showAlert?.("Укажите клиента");
+  if (payload.refs.some(ref => !ref.startsWith("https://") && !ref.startsWith("/static/test-bouquet-"))) {
+    return tg?.showAlert?.("Ссылки на фото должны начинаться с https://");
+  }
+  if (payload.budget_mode === "range" && payload.amount_max < payload.amount) {
+    return tg?.showAlert?.("Верхняя граница должна быть не меньше начальной суммы");
+  }
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
   try {
-    await api("/api/orders", { method: "POST", body: JSON.stringify({
-      date: document.getElementById("nwODate").value,
-      time: document.getElementById("nwOTime").value,
-      type: document.getElementById("nwOType").value,
-      client,
-      delivery: document.getElementById("nwODeliv").value,
-      composition: document.getElementById("nwOComp").value,
-      amount: parseInt(document.getElementById("nwOAmt").value, 10) || 0,
-      prepaid: parseInt(document.getElementById("nwOPre").value, 10) || 0,
-      budget_mode: "exact",
-    })});
-    closeModal(); render();
-  } catch (e) { tg?.showAlert?.(e.message); }
+    await api(id ? `/api/orders/${id}` : "/api/orders", {
+      method: id ? "PUT" : "POST", body: JSON.stringify(payload),
+    });
+    closeModal();
+    render();
+  } catch (e) {
+    tg?.showAlert?.(e.message);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 // ── Рендер и навигация ────────────────────────────────────
@@ -970,9 +1036,10 @@ document.addEventListener("visibilitychange", () => {
   try {
     ME = await api("/api/me");
   } catch (e) { return; }
+  document.getElementById("testWorkspaceLabel").hidden = !testMode;
   document.getElementById("brand-title").textContent =
     "REN flowers · " + (ME.role === "director" ? "Директор" : ME.name);
-  state.selectedDay = ME.today;
+  state.selectedDay = ME.test_sample_date || ME.today;
   if (ME.role !== "director") state.role = "florist";
   render();
 })();

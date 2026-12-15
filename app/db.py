@@ -4,6 +4,8 @@
 существующую PostgreSQL — init_db() доведёт её до актуального состояния.
 """
 import urllib.parse
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 
 import asyncpg
@@ -11,6 +13,7 @@ import asyncpg
 from app.config import DATABASE_URL
 
 _pool: asyncpg.Pool | None = None
+_request_pool: ContextVar[asyncpg.Pool | None] = ContextVar('request_pool', default=None)
 
 # Лимиты параметров asyncpg — обрезаем IN-списки
 _STATUSES_OPEN = ("pending", "in_hour", "missed", "waiting_photo")
@@ -19,8 +22,8 @@ _STATUSES_FAIL = ("no", "missed", "missed_mandatory")
 _STATUSES_SOLD = ("sold_studio", "sold_flowwow", "sold_discount")
 
 
-def _parse_url(url: str) -> dict:
-    p = urllib.parse.urlparse(url)
+def connection_options() -> dict:
+    p = urllib.parse.urlparse(DATABASE_URL)
     return dict(
         host=p.hostname,
         port=p.port or 5432,
@@ -33,11 +36,22 @@ def _parse_url(url: str) -> dict:
 async def init_pool():
     global _pool
     if _pool is None:
-        _pool = await asyncpg.create_pool(min_size=1, max_size=10, **_parse_url(DATABASE_URL))
+        _pool = await asyncpg.create_pool(min_size=1, max_size=10, **connection_options())
     return _pool
 
 
+@contextmanager
+def use_pool(request_pool: asyncpg.Pool):
+    token = _request_pool.set(request_pool)
+    try:
+        yield
+    finally:
+        _request_pool.reset(token)
+
+
 def pool() -> asyncpg.Pool:
+    if (request_pool := _request_pool.get()) is not None:
+        return request_pool
     assert _pool is not None, "init_pool() не вызван"
     return _pool
 

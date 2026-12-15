@@ -1,0 +1,144 @@
+"""Private, accelerated reminder rehearsal in the director's chat."""
+import asyncio
+import json
+import secrets
+from datetime import datetime, timedelta
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+from app.bot.handlers import is_director
+from app.bot.task_reminders import answer_reminder, next_delivery, snooze_choices
+from app.utils import MSK
+
+SESSIONS = "private_notification_pilots"
+
+
+class Pilot:
+    def __init__(self, elapsed, token):
+        self.reference = MSK.localize(datetime.combine(datetime.now(MSK).date(), datetime.min.time()))
+        self.reference += timedelta(hours=11)
+        self.started = elapsed
+        self.token = token
+        self.timer = None
+        self.task = {"duration_min": 15}
+
+    def now(self, elapsed):
+        return self.reference + timedelta(minutes=max(0, elapsed - self.started))
+
+    def cancel_timer(self):
+        if self.timer:
+            self.timer.cancel()
+            self.timer = None
+
+    def keyboard(self):
+        rows = [[InlineKeyboardButton(f"Отложить на {n} мин", callback_data=f"renpilot:{self.token}:{n}")
+                 for n in snooze_choices(self.task)]]
+        state = self.task.get("reminder_state") or "{}"
+        actions = [InlineKeyboardButton("Выполнено", callback_data=f"renpilot:{self.token}:done")]
+        if not json.loads(state).get("started_at"):
+            actions.insert(0, InlineKeyboardButton("В работе", callback_data=f"renpilot:{self.token}:work"))
+        rows.append(actions)
+        return InlineKeyboardMarkup([row for row in rows if row])
+
+
+async def _director_chat(update):
+    chat, user = update.effective_chat, update.effective_user
+    return bool(chat and user and chat.type == "private" and chat.id == user.id
+                and await is_director(user.id))
+
+
+def _schedule(app, chat_id, pilot, state):
+    pilot.cancel_timer()
+    if not state.get("due"):
+        return
+    loop = asyncio.get_running_loop()
+    delay = max(0, (datetime.fromisoformat(state["due"]) - pilot.now(loop.time())).total_seconds() / 60)
+
+    def wake():
+        if app.running and app.bot_data.get(SESSIONS, {}).get(chat_id) is pilot:
+            app.create_task(_deliver(app, chat_id, pilot))
+
+    pilot.timer = loop.call_later(delay + 0.05, wake)
+
+
+async def _deliver(app, chat_id, pilot):
+    if app.bot_data.get(SESSIONS, {}).get(chat_id) is not pilot:
+        return
+    now = pilot.now(asyncio.get_running_loop().time())
+    delivery = next_delivery(pilot.task, now)
+    if delivery is None:
+        _schedule(app, chat_id, pilot, json.loads(pilot.task.get("reminder_state") or "{}"))
+        return
+    kind, state = delivery
+    pilot.task["reminder_state"] = json.dumps(state)
+    _schedule(app, chat_id, pilot, state)
+    if kind == "stop":
+        return
+    if kind == "director":
+        await app.bot.send_message(
+            chat_id, f"Тест · {now:%H:%M} по сценарию. Директору: нет ответа на задачу «ТОП-18». Повторы остановлены.")
+        return
+    heading = {
+        "initial": "Новая задача",
+        "retry": "Напоминание",
+        "snoozed": f"Прошло {state.get('last_snooze', 0)} мин",
+        "work_finished": "Плановое время работы истекло",
+    }[kind]
+    await app.bot.send_message(chat_id, f"Тест · {now:%H:%M} по сценарию\n{heading}: ТОП-18 · 15 мин",
+                               reply_markup=pilot.keyboard())
+
+
+async def start(update, context):
+    if not await _director_chat(update):
+        return
+    chat_id = update.effective_chat.id
+    sessions = context.application.bot_data.setdefault(SESSIONS, {})
+    if prior := sessions.pop(chat_id, None):
+        prior.cancel_timer()
+    await update.effective_message.reply_text(
+        "Пробное уведомление только в этом чате. 1 секунда = 1 минута по сценарию. "
+        "Чтобы остановить тест, отправь /stop_test_notifications.")
+    pilot = Pilot(asyncio.get_running_loop().time(), secrets.token_hex(4))
+    sessions[chat_id] = pilot
+    await _deliver(context.application, chat_id, pilot)
+
+
+async def stop(update, context):
+    if not await _director_chat(update):
+        return
+    if pilot := context.application.bot_data.get(SESSIONS, {}).pop(update.effective_chat.id, None):
+        pilot.cancel_timer()
+    await update.effective_message.reply_text("Тест остановлен.")
+
+
+async def callback(update, context):
+    query = update.callback_query
+    if not await _director_chat(update):
+        await query.answer()
+        return
+    _, token, action = query.data.split(":")
+    chat_id = update.effective_chat.id
+    sessions = context.application.bot_data.get(SESSIONS, {})
+    pilot = sessions.get(chat_id)
+    if not pilot or pilot.token != token:
+        await query.answer("Эта проверка завершилась.")
+        return
+    if action == "done":
+        sessions.pop(chat_id)
+        pilot.cancel_timer()
+        await query.answer()
+        await query.edit_message_text("Тест · ТОП-18 выполнено. Директору отправилось бы уведомление. Баллы не начислялись.")
+        return
+    now = pilot.now(asyncio.get_running_loop().time())
+    state = answer_reminder(pilot.task, "work" if action == "work" else "snooze",
+                            now, int(action) if action.isdecimal() else None)
+    if not state:
+        await query.answer("Это действие сейчас недоступно.")
+        return
+    pilot.task["reminder_state"] = json.dumps(state)
+    _schedule(context.application, chat_id, pilot, state)
+    await query.answer()
+    due = datetime.fromisoformat(state["due"])
+    text = "В работе" if action == "work" else "Отложено"
+    await query.edit_message_text(f"Тест · {text}. Напомню в {due:%H:%M} по сценарию.",
+                                  reply_markup=pilot.keyboard())

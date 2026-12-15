@@ -325,12 +325,12 @@ async def job_custom_tasks(app):
             diff_key = "hard" if is_mandatory else (t.get("difficulty") or "normal")
             diff_emoji = {"light": "🌱 Когда-нибудь", "normal": "⭐️ Обычная",
                           "hard": "❗️ Срочная"}.get(diff_key, "⭐️")
-            await app.bot.send_message(fl["telegram_id"],
+            message = await app.bot.send_message(fl["telegram_id"],
                 f"Новая задача: <b>«{t.get('title') or '—'}»</b>\n"
                 f"🕐 {t.get('scheduled_time', '')}\n\n<i>{diff_emoji}</i>",
                 parse_mode="HTML",
                 reply_markup=kb.custom_task_kb(t["id"], require_photo=bool(t.get("require_photo"))))
-            await db.update_task(t["id"], sent_at=now_msk().isoformat())
+            await db.update_task(t["id"], sent_at=now_msk().isoformat(), florist_msg_id=message.message_id)
         except Exception as e:
             log.error(e)
 
@@ -353,11 +353,12 @@ async def job_custom_tasks(app):
             diff_label = {"light": "🌱 Когда-нибудь", "normal": "⭐️ Обычная",
                           "hard": "❗️ Срочная"}.get(t.get("difficulty") or "normal", "⭐️")
             if int(elapsed) % 10 < 5:
-                await app.bot.send_message(fl["telegram_id"],
+                message = await app.bot.send_message(fl["telegram_id"],
                     f"Напоминание: <b>«{t.get('title') or '—'}»</b>\n"
                     f"🕐 {t.get('scheduled_time', '')}\n\n<i>{diff_label}</i>",
                     parse_mode="HTML",
                     reply_markup=kb.custom_task_kb(t["id"], require_photo=bool(t.get("require_photo"))))
+                await db.update_task(t["id"], florist_msg_id=message.message_id)
             if director and int(elapsed) % 60 < 5:
                 await app.bot.send_message(director["telegram_id"],
                     f"⏳ <b>{fl['name']}</b> не отвечает на задачу\n"

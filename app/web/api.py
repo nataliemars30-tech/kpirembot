@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app import db
 from app.bot.claude_ai import ai_enabled, ask_claude
+from app.bot.task_completion import notify_completion
 from app.kpi import calc_kpi
 from app.standards import describe_template, generate_for_date
 from app.utils import MSK, now_iso, now_time, today, year_month
@@ -20,6 +21,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 DONE_STATUSES = ("done", "rated", "submitted", "ack")
 OPEN_STATUSES = ("pending", "in_hour")
+LEGACY_PHOTO_TASKS = ("vitrina_bouquets", "vitrina_compositions", "flowwow")
 
 
 async def current_user(x_init_data: str = Header(default="", alias="X-Init-Data")) -> WebAppUser:
@@ -34,6 +36,13 @@ async def _registered_user(tg_user: WebAppUser) -> dict:
     if not user:
         raise HTTPException(status_code=403, detail="Зарегистрируйтесь через бота: /start")
     return user
+
+
+async def _visible_task(task_id: int, employee: dict) -> dict:
+    task = await db.get_task(task_id)
+    if not task or (employee["role"] != "director" and task["assigned_to"] != employee["id"]):
+        raise HTTPException(status_code=404, detail="Задача не найдена")
+    return task
 
 
 def _kind_label(t: dict) -> str:
@@ -59,7 +68,7 @@ def _task_json(t: dict) -> dict:
         "difficulty": t.get("difficulty") or "normal",
         "points": t.get("points") or 0,
         "mandatory": bool(t.get("mandatory")),
-        "require_photo": bool(t.get("require_photo")),
+        "require_photo": bool(t.get("require_photo")) or t["type"] in LEGACY_PHOTO_TASKS or t["status"] == "waiting_photo",
         "duration_min": t.get("duration_min") or 30,
         "visibility": t.get("visibility") or "all",
         "carried": t.get("carried") or 0,
@@ -77,7 +86,7 @@ def _is_overdue(t: dict) -> bool:
         return False
 
 
-def create_app() -> FastAPI:
+def create_app(bot=None) -> FastAPI:
     app = FastAPI(title="REN Florist App", docs_url=None, redoc_url=None)
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -232,10 +241,8 @@ def create_app() -> FastAPI:
 
     @app.get("/api/task/{task_id}")
     async def task_by_id(task_id: int, user: WebAppUser = Depends(current_user)):
-        await _registered_user(user)
-        task = await db.get_task(task_id)
-        if not task:
-            raise HTTPException(status_code=404, detail="Задача не найдена")
+        u = await _registered_user(user)
+        task = await _visible_task(task_id, u)
         return _task_json(task)
 
     @app.put("/api/tasks/{task_id}")
@@ -377,14 +384,23 @@ def create_app() -> FastAPI:
     @app.post("/api/tasks/{task_id}/status")
     async def task_status(task_id: int, payload: dict, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
-        task = await db.get_task(task_id)
-        if not task:
-            raise HTTPException(status_code=404, detail="Задача не найдена")
+        task = await _visible_task(task_id, u)
         action = payload.get("action")
         if action == "done":
-            if task["status"] in ("done", "rated"):
-                raise HTTPException(status_code=400, detail="Уже выполнена")
-            await db.update_task(task_id, status="done", submitted_at=now_iso())
+            if task["status"] not in DONE_STATUSES:
+                assignee_id = None if u["role"] == "director" else u["id"]
+                completed = await db.complete_task(task_id, assignee_id, now_iso())
+                if completed:
+                    task = completed
+                    if bot:
+                        await notify_completion(bot, task, update_original=True)
+                else:
+                    task = await _visible_task(task_id, u)
+                    if task["status"] not in DONE_STATUSES:
+                        detail = "Закройте задачу с фото в Telegram" if (
+                            _task_json(task)["require_photo"]
+                        ) else "Задачу нельзя закрыть в текущем статусе"
+                        raise HTTPException(status_code=409, detail=detail)
         elif action == "snooze":
             minutes = int(payload.get("minutes") or 30)
             snooze_str = (datetime.now(MSK) + timedelta(minutes=minutes)).strftime("%H:%M")
@@ -396,7 +412,7 @@ def create_app() -> FastAPI:
         else:
             raise HTTPException(status_code=400, detail="Неизвестное действие")
         pts = await db.get_points_stats(year_month(), task["assigned_to"] or 0)
-        return {"ok": True, "rating_total": pts["total"]}
+        return {"ok": True, "rating_total": pts["total"], "task": _task_json(task)}
 
     # ── Месяц (календарь v4) ──────────────────────────────
 

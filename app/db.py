@@ -444,6 +444,24 @@ async def get_task(task_id: int) -> dict | None:
         return row_to_dict(await conn.fetchrow("SELECT * FROM tasks WHERE id = $1", task_id))
 
 
+async def complete_task(task_id: int, assignee_id: int | None, submitted_at: str,
+                        photo_file_id: str | None = None) -> dict | None:
+    """Claim the transition once, even if the web and bot actions race."""
+    async with pool().acquire() as conn:
+        row = await conn.fetchrow("""
+            UPDATE tasks
+               SET status = 'done', submitted_at = $3,
+                   photo_file_id = COALESCE($4::text, photo_file_id), snoozed_until = NULL
+             WHERE id = $1 AND ($2::integer IS NULL OR assigned_to = $2)
+               AND status IN ('pending', 'in_hour', 'missed', 'waiting_photo')
+               AND (COALESCE(require_photo, 0) = 0 OR $4::text IS NOT NULL)
+               AND (type NOT IN ('vitrina_bouquets', 'vitrina_compositions', 'flowwow') OR $4::text IS NOT NULL)
+               AND (status <> 'waiting_photo' OR $4::text IS NOT NULL)
+         RETURNING *
+        """, task_id, assignee_id, submitted_at, photo_file_id)
+        return row_to_dict(row)
+
+
 async def update_task(task_id: int, **kwargs):
     sets = ", ".join(f"{k} = ${i + 1}" for i, k in enumerate(kwargs))
     async with pool().acquire() as conn:

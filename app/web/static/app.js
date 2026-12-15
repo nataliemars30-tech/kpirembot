@@ -287,7 +287,7 @@ function taskCardHtml(t) {
   const carryText = t.carried > 0 ? `<span class="carry-note">перенос ${t.carried}/1</span>` : "";
   const repeatMark = t.template_id ? `<span class="task-repeat" title="Повторяющаяся задача">↻</span>` : "";
   const pts = t.points ? ` · ${t.points} б.` : "";
-  const clickable = ME.role === "director" ? `data-taskmodal="${t.id}"` : "";
+  const clickable = `data-taskmodal="${t.id}"`;
 
   return `
     <div class="task-item ${t.done ? "done" : ""}" ${clickable}>
@@ -306,18 +306,23 @@ function taskCardHtml(t) {
 }
 
 async function toggleTaskDone(id) {
-  const t = state.tasks.find(x => x.id === id);
+  const t = state.tasks.find(x => x.id === Number(id));
+  await completeVisibleTask(t);
+}
+
+async function completeVisibleTask(t) {
   if (!t || t.done) return;
   if (t.require_photo) {
     openModal(`
       <div style="font-weight:700;font-size:15px;margin-bottom:8px;">Фотоотчёт · ${esc(t.title)}</div>
       <div class="field"><label>Эта задача закрывается только с фото.</label>
-      <div style="font-size:12px;color:var(--muted);line-height:1.5">Пришлите фото в чат с ботом — он зачтёт задачу и отправит директору на оценку.</div></div>
+      <div style="font-size:12px;color:var(--muted);line-height:1.5">В сообщении о задаче нажмите «Сделано» и пришлите фото в чат с ботом.</div></div>
       <div class="modal-actions"><button class="btn-primary" onclick="closeModal()">Понятно</button></div>`);
     return;
   }
   try {
-    await api(`/api/tasks/${id}/status`, { method: "POST", body: JSON.stringify({ action: "done" }) });
+    await api(`/api/tasks/${t.id}/status`, { method: "POST", body: JSON.stringify({ action: "done" }) });
+    closeModal();
     tg?.HapticFeedback?.notificationOccurred("success");
     render();
   } catch (e) { tg?.showAlert?.(e.message); }
@@ -701,9 +706,37 @@ function assigneeOptions(current) {
   return opts;
 }
 
+function showTaskDetails(task) {
+  const statuses = { waiting_photo: "Ожидает фото", cancelled: "Отменено", missed: "Просрочено",
+    missed_mandatory: "Пропущено", no: "Не выполнено", in_hour: "Отложено" };
+  const status = task.done ? "Выполнено" : statuses[task.status] || "Ожидает выполнения";
+  const canComplete = !task.done && ["pending", "in_hour", "missed", "waiting_photo"].includes(task.status);
+  openModal(`
+    <div class="section-title">${esc(task.title)}</div>
+    <p>${esc(dayLabel(task.date))} · ${esc(task.scheduled_time)} · ${esc(task.duration_min)} мин</p>
+    <p>${esc(status)}</p>
+    <div class="modal-actions">
+      <button class="btn-secondary" onclick="closeModal()">Закрыть</button>
+      ${canComplete ? `<button id="linkedTaskAction" class="btn-primary">${task.require_photo ? "Как отправить фото" : "Выполнено"}</button>` : ""}
+    </div>`);
+  const action = document.getElementById("linkedTaskAction");
+  if (action) action.onclick = () => completeVisibleTask(task);
+}
+
+async function openLinkedTask(id) {
+  try {
+    const task = await api(`/api/task/${id}`);
+    showTaskDetails(task);
+  } catch (error) {
+    if (error.message !== "auth") {
+      openModal(`<p>${esc(error.message)}</p><button class="btn-secondary" onclick="closeModal()">Закрыть</button>`);
+    }
+  }
+}
+
 function openTaskModal(id) {
-  if (ME.role !== "director") return;
-  let t = state.tasks.find(x => x.id === id);
+  if (ME.role !== "director") return openLinkedTask(id);
+  let t = state.tasks.find(x => x.id === Number(id));
   const build = () => {
     if (!t) return;
     openModal(`
@@ -934,4 +967,8 @@ document.getElementById("modalBackdrop").addEventListener("click", e => {
   state.selectedDay = ME.today;
   if (ME.role !== "director") state.role = "florist";
   render();
+  const linkedTaskId = new URLSearchParams(location.search).get("task");
+  if (linkedTaskId && /^[1-9]\d{0,9}$/.test(linkedTaskId) && Number(linkedTaskId) <= 2147483647) {
+    await openLinkedTask(linkedTaskId);
+  }
 })();

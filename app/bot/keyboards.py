@@ -1,3 +1,5 @@
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
 from app.config import PUBLIC_URL
@@ -8,6 +10,16 @@ def miniapp_kb():
     return InlineKeyboardMarkup([[
         InlineKeyboardButton("📱 Открыть приложение", web_app=WebAppInfo(url=PUBLIC_URL))
     ]])
+
+
+def _task_link_row(task_id):
+    url = urlsplit(PUBLIC_URL)
+    if url.scheme != "https" or not url.netloc:
+        return []
+    query = [(key, value) for key, value in parse_qsl(url.query, keep_blank_values=True) if key != "task"]
+    query.append(("task", str(task_id)))
+    link = urlunsplit(url._replace(query=urlencode(query)))
+    return [[InlineKeyboardButton("📱 Открыть задачу", web_app=WebAppInfo(url=link))]]
 
 
 def task_kind_kb(is_director=True):
@@ -62,14 +74,14 @@ def task_response_kb(task_id, task_type):
         [InlineKeyboardButton("✅ Сделано", callback_data=f"task_done:{task_id}:{task_type}")],
         [InlineKeyboardButton("⏳ Буду готово через час", callback_data=f"task_hour:{task_id}:{task_type}")],
         [InlineKeyboardButton("❌ Не готово", callback_data=f"task_no:{task_id}:{task_type}")],
-    ])
+    ] + _task_link_row(task_id))
 
 
 def task_after_hour_kb(task_id, task_type):
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("✅ Готово!", callback_data=f"task_done:{task_id}:{task_type}")],
         [InlineKeyboardButton("❌ Не готово", callback_data=f"task_no:{task_id}:{task_type}")],
-    ])
+    ] + _task_link_row(task_id))
 
 
 def task_florist_pick_kb(florists):
@@ -116,7 +128,7 @@ def custom_task_kb(task_id, require_photo=False):
         [InlineKeyboardButton("30 мин", callback_data=f"mtask_snooze:30:{task_id}"),
          InlineKeyboardButton("1 час", callback_data=f"mtask_snooze:60:{task_id}"),
          InlineKeyboardButton("Перенести", callback_data=f"mtask_move:{task_id}")],
-    ])
+    ] + _task_link_row(task_id))
 
 
 def rating_kb(task_id):

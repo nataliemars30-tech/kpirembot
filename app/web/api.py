@@ -635,7 +635,13 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                 created.append(order_id)
                 if not time_text:
                     needs_time.append(order_id)
-        return {"created": created, "duplicates": duplicates, "needs_time": needs_time}
+        async with db.pool().acquire() as conn:
+            dates = await conn.fetch("""
+                SELECT date, count(*) AS count FROM orders
+                WHERE reminder_source_id = ANY($1::text[]) GROUP BY date ORDER BY date
+            """, [item[0] for item in prepared])
+        return {"created": created, "duplicates": duplicates, "needs_time": needs_time,
+                "dates": [dict(row) for row in dates]}
 
     @routes.post("/api/orders/{order_id}/status")
     async def set_order_status(order_id: int, payload: dict, user: WebAppUser = Depends(current_user)):

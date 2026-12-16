@@ -1366,7 +1366,19 @@ async function importReminderFile(button) {
   try {
     const content=JSON.parse(await file.text());
     const report=await api("/api/orders/import/reminders", {method:"POST",body:JSON.stringify(Array.isArray(content)?{orders:content}:content)});
-    result.textContent=`Добавлено: ${report.created.length}. Дубли: ${report.duplicates.length}. Без времени: ${report.needs_time.length}.`;
+    result.textContent = `Добавлено: ${report.created.length}. Уже есть: ${report.duplicates.length}. Новых без времени: ${report.needs_time.length}.`;
+    if (report.dates?.length) {
+      const heading = document.createElement("p");
+      heading.textContent = "Открыть заказы по дате";
+      result.append(heading);
+      for (const {date, count} of report.dates) {
+        addPageButton(result, `${shortDay(date)} ${date.slice(0, 4)} · ${count}`, () => {
+          state.ordersDay = date;
+          closeModal();
+          render();
+        });
+      }
+    }
     render();
   } catch(error) { result.textContent=error.message; }
   finally {button.disabled=false;}

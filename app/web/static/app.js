@@ -32,7 +32,6 @@ const state = {
   calendarDay: null,
   ordersDay: null,
   viewVersion: 0,
-  calCellHeight: 92,
   tasks: [],            // на выбранный день
 };
 
@@ -121,7 +120,7 @@ function closeModal() { document.getElementById("modalBackdrop").classList.remov
 
 function renderHeader() {
   document.getElementById("currentDateLabel").textContent =
-    dayLabel((state.tab === "calendar" ? state.calendarDay : state.tab === "orders" ? state.ordersDay : state.selectedDay) || ME.today);
+    dayLabel(ME.today || state.selectedDay);
   document.getElementById("on-shift").textContent =
     ME.on_shift?.length ? "На смене: " + ME.on_shift.join(", ") : "Смена не открыта";
 
@@ -245,8 +244,9 @@ async function renderDay(version = state.viewVersion) {
   if (version !== state.viewVersion) return;
   container.innerHTML = `
     <div style="display:flex;justify-content:space-between;margin-bottom:10px;">
-      <button class="btn-secondary" onclick="shiftDay(-1)">‹ ${esc(shortDay(addDays(ds, -1)))}</button>
-      <button class="btn-secondary" onclick="shiftDay(1)">${esc(shortDay(addDays(ds, 1)))} ›</button>
+      <button class="btn-secondary day-arrow" aria-label="Предыдущий день" onclick="shiftDay(-1)">‹</button>
+      <strong class="day-selected-date">${esc(dayLabel(ds))}</strong>
+      <button class="btn-secondary day-arrow" aria-label="Следующий день" onclick="shiftDay(1)">›</button>
     </div>
     ${tiles}
     ${shiftHtml}
@@ -658,13 +658,24 @@ async function renderCalendar(version) {
   if (state.calendarMode === "year") {
     const year = ds.slice(0, 4);
     const months = Array.from({length: 12}, (_, index) => {
-      const month = String(index + 1).padStart(2, "0");
-      const label = new Date(`${year}-${month}-01T12:00:00`).toLocaleDateString("ru-RU", {month:"long"});
-      return `<button class="btn-secondary" onclick="selectCalendarMonth('${year}-${month}')">${esc(label)}</button>`;
+      const month = `${year}-${String(index + 1).padStart(2, "0")}`;
+      const first = new Date(Number(year), index, 1);
+      const label = first.toLocaleDateString("ru-RU", {month:"long"});
+      const offset = (first.getDay() + 6) % 7;
+      const count = new Date(Number(year), index + 1, 0).getDate();
+      return `<button class="calendar-mini-month" onclick="selectCalendarMonth('${month}')">
+        <strong>${esc(label)}</strong>
+        <span class="calendar-mini-grid" aria-hidden="true">
+          ${Array.from({length: offset}, () => "<span></span>").join("")}
+          ${Array.from({length: count}, (_, i) => {
+            const day = `${month}-${String(i + 1).padStart(2, "0")}`;
+            return `<span class="${day === ME.today ? "mini-today" : ""}">${i + 1}</span>`;
+          }).join("")}
+        </span>
+      </button>`;
     }).join("");
-    container.innerHTML = `${calendarModes()}<label class="calendar-year">Год
-      <input type="number" min="1000" max="9999" value="${year}" onchange="selectCalendarYear(this)"></label>
-      <div class="calendar-year-grid">${months}</div>`;
+    container.innerHTML = `${calendarNavigation(year)}<div class="calendar-year-grid">${months}</div>`;
+
     return;
   }
   if (state.calendarMode === "week") {
@@ -688,16 +699,12 @@ async function renderCalendar(version) {
     for (let i = 0; i < 7; i++) days.push(addDays(start, i));
 
     container.innerHTML = `
-      ${calendarNavigation()}
-      <div class="cal-toolbar">
-        <div class="section-title" style="margin:0">Неделя · ${esc(shortDay(start))} — ${esc(shortDay(last))}</div>
-        ${calendarModes()}
-      </div>
+      ${calendarNavigation(`${shortDay(start)} — ${shortDay(last)}`)}
       ${days.map(d => {
         const items = [];
         (ordersByDay[d] || []).forEach(o => items.push({ kind: "order", id: o.id, time: o.time, title: `${o.type_label}: ${o.client} (${formatBudget(o)})`, done: false }));
-        (data.days[d] || []).filter(matchesTaskRole).forEach(t => {
-          items.push({ kind: "task", id: t.id, time: t.scheduled_time, title: `${t.title}${t.template_id ? " ↻" : ""}`, done: t.done });
+        (data.days[d] || []).filter(calendarTaskVisible).forEach(t => {
+          items.push({ kind: "task", id: t.id, time: t.scheduled_time, title: `${t.title}${t.template_id ? " ↻" : ""}`, done: t.done, tone: taskCardColor(t) });
         });
         items.sort((a, b) => Number(a.done) - Number(b.done) || (a.time || "").localeCompare(b.time || ""));
         const off = shiftStaff && !(data.shift_days[d] || []).includes(calendarPerson);
@@ -707,7 +714,7 @@ async function renderCalendar(version) {
               ${off ? '<span class="calendar-shift-label">Выходной</span>' : ""}
             </div>
             ${items.length ? items.map(it => `
-              <div class="week-row ${it.kind === "order" ? "is-order" : ""} ${it.done ? "is-done" : ""}"
+              <div class="week-row ${it.kind === "order" ? "is-order" : `task-tone-${it.tone}`} ${it.done ? "is-done" : ""}"
                    data-${it.kind}id="${it.id}">
                 <span class="week-time">${esc(it.time)}</span>
                 <span style="flex:1">${esc(it.title)}</span>
@@ -741,35 +748,28 @@ async function renderCalendar(version) {
 
   while (cells.length % 7) cells.push(null);
 
-  const activeTopDay = (data.days[ME.today] || []).some(t => t.template_id && !t.done);
 
   container.innerHTML = `
-    ${calendarNavigation()}
-    <div class="cal-toolbar">
-      <div class="section-title calendar-month-title">${first.toLocaleDateString("ru-RU", { month: "long", year: "numeric" })}</div>
-      ${calendarModes()}
-    </div>
+    ${calendarNavigation(first.toLocaleDateString("ru-RU", {month: "long", year: "numeric"}))}
     <div class="legend-inline" style="margin-bottom:8px;">
       <span class="legend-item"><span class="load-dot load-low"></span>Свободно</span>
       <span class="legend-item"><span class="load-dot load-mid"></span>Средне</span>
       <span class="legend-item"><span class="load-dot load-high"></span>Плотно</span>
-      <span style="margin-left:auto;font-size:11px;color:var(--muted);">Щипок 2 пальцами — масштаб</span>
     </div>
     <div class="cal-weekdays"><span>Пн</span><span>Вт</span><span>Ср</span><span>Чт</span><span>Пт</span><span>Сб</span><span>Вс</span></div>
-    <div class="cal-grid" id="monthGrid" style="--cal-cell-h:${state.calCellHeight}px">
+    <div class="cal-grid" id="monthGrid">
       ${cells.map(d => {
         if (!d) return `<div class="cal-cell" style="background:#faf8f5;cursor:default;"></div>`;
         const dstr = `${ds.slice(0, 7)}-${String(d).padStart(2, "0")}`;
         const off = shiftStaff && !(data.shift_days[dstr] || []).includes(calendarPerson);
-        const dayTasks = (data.days[dstr] || []).filter(matchesTaskRole);
+        const dayTasks = (data.days[dstr] || []).filter(calendarTaskVisible);
         const dayOrders = ordersByDay[dstr] || [];
         const score = dayTasks.length + dayOrders.length * 2;
         const load = score >= 4 ? "high" : score >= 2 ? "mid" : "low";
         const pills = [];
         dayOrders.forEach(o => pills.push(`<div class="cal-pill order-pill">${esc((o.type === "wedding" ? "Свад. " : "") + (o.last_name || o.client?.trim().split(/\s+/)[0] || "Заказ"))}</div>`));
         dayTasks.filter(t => !t.done).slice(0, 3).forEach(t => {
-          const dimmed = t.template_id && dstr !== ME.today && !activeTopDay ? "dimmed" : "";
-          pills.push(`<div class="cal-pill task-tone-${taskCardColor(t)} ${dimmed}" title="${esc(t.title)}">${esc(t.title.split(" · ", 1)[0])}</div>`);
+          pills.push(`<div class="cal-pill task-tone-${taskCardColor(t)}" title="${esc(t.title)}">${esc(t.title.split(" · ", 1)[0])}</div>`);
         });
         return `
           <button type="button" class="cal-cell ${off ? "off-shift" : ""} ${ds === dstr ? "selected" : ""}" data-calday="${dstr}"
@@ -788,24 +788,34 @@ async function renderCalendar(version) {
     </div>
     ${renderDayEventsList(ds, data, ordersByDay)}`;
 
-  attachPinchZoom(document.getElementById("monthGrid"));
   container.querySelectorAll("[data-calday]").forEach(elm => elm.onclick = () => { state.calendarDay = elm.dataset.calday; render(); });
   container.querySelectorAll("[data-orderid]").forEach(elm => elm.onclick = () => openEditOrderModal(elm.dataset.orderid));
   container.querySelectorAll("[data-taskid]").forEach(elm => elm.onclick = () => openTaskModal(elm.dataset.taskid));
 }
 
-function calendarNavigation() {
-  const period = state.calendarMode === "week" ? "неделя" : "месяц";
-  return `<div class="cal-toolbar">
-    <button class="btn-secondary" onclick="shiftCalendar(-1)" aria-label="Назад">‹</button>
-    <button class="btn-secondary" onclick="goToToday()">Сегодня</button>
-    <button class="btn-secondary" onclick="shiftCalendar(1)" aria-label="Вперёд, ${period}">›</button>
+function calendarTaskVisible(task) {
+  return matchesTaskRole(task) && !(task.template_id && task.done);
+}
+
+function calendarNavigation(label) {
+  return `<div class="calendar-controls">
+    <strong class="calendar-period">${esc(label)}</strong>
+    <div class="calendar-controls-row">
+      <button class="btn-secondary" onclick="shiftCalendar(-1)" aria-label="Предыдущий период">‹</button>
+      ${calendarModes()}
+      <button class="btn-secondary" onclick="shiftCalendar(1)" aria-label="Следующий период">›</button>
+    </div>
+    <button class="calendar-today btn-secondary" onclick="goToToday()">Сегодня</button>
   </div>`;
 }
 
 function shiftCalendar(step) {
   if (state.calendarMode === "week") {
     state.calendarDay = addDays(state.calendarDay, step * 7);
+  } else if (state.calendarMode === "year") {
+    const year = Number(state.calendarDay.slice(0, 4)) + step;
+    if (year < 1000 || year > 9999) return;
+    state.calendarDay = `${year}-01-01`;
   } else {
     const [year, month] = state.calendarDay.split("-").map(Number);
     const next = new Date(year, month - 1 + step, 1);
@@ -822,13 +832,13 @@ function goToToday() {
 function renderDayEventsList(ds, monthData, ordersByDay) {
   const items = [];
   (ordersByDay[ds] || []).forEach(o => items.push({ kind: "order", id: o.id, time: o.time, title: `${o.type_label} · ${o.client} (${formatBudget(o)})`, done: false }));
-  (monthData.days[ds] || []).filter(matchesTaskRole).forEach(t => {
-    items.push({ kind: "task", id: t.id, time: t.scheduled_time, title: `${t.title}${t.template_id ? " ↻" : ""}`, done: t.done });
+  (monthData.days[ds] || []).filter(calendarTaskVisible).forEach(t => {
+    items.push({ kind: "task", id: t.id, time: t.scheduled_time, title: `${t.title}${t.template_id ? " ↻" : ""}`, done: t.done, tone: taskCardColor(t) });
   });
   items.sort((a, b) => Number(a.done) - Number(b.done) || (a.time || "").localeCompare(b.time || ""));
   if (!items.length) return `<div class="empty-state">Событий нет</div>`;
   return items.map(it => `
-    <div class="week-row ${it.kind === "order" ? "is-order" : ""} ${it.done ? "is-done" : ""}" data-${it.kind}id="${it.id}">
+    <div class="week-row ${it.kind === "order" ? "is-order" : `task-tone-${it.tone}`} ${it.done ? "is-done" : ""}" data-${it.kind}id="${it.id}">
       <span class="week-time">${esc(it.time)}</span>
       <span style="flex:1">${esc(it.title)}</span>
     </div>`).join("");
@@ -849,31 +859,6 @@ function setCalMode(mode) {
 function selectCalendarMonth(month) {
   state.calendarDay = month + "-01";
   setCalMode("month");
-}
-
-function selectCalendarYear(input) {
-  if (!input.value || !input.reportValidity()) return;
-  state.calendarDay = input.value + "-01-01";
-  render();
-}
-
-function attachPinchZoom(el) {
-  if (!el) return;
-  let startDist = 0, startH = state.calCellHeight;
-  el.addEventListener("touchstart", e => {
-    if (e.touches.length === 2) {
-      startDist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-      startH = state.calCellHeight;
-    }
-  }, { passive: true });
-  el.addEventListener("touchmove", e => {
-    if (e.touches.length === 2 && startDist > 0) {
-      const dist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-      const nextH = Math.max(76, Math.min(138, Math.round(startH * (dist / startDist))));
-      state.calCellHeight = nextH;
-      el.style.setProperty("--cal-cell-h", `${nextH}px`);
-    }
-  }, { passive: true });
 }
 
 // ── ВИД: Прогресс ─────────────────────────────────────────
@@ -1582,7 +1567,9 @@ document.getElementById("navAdd").addEventListener("click", () => {
 document.getElementById("bottomNav").addEventListener("click", e => {
   const btn = e.target.closest(".nav-btn");
   if (!btn) return;
-  state.tab = btn.dataset.tab;
+  const nextTab = btn.dataset.tab;
+  if (nextTab === "day" && state.tab === "day") state.selectedDay = ME.today;
+  state.tab = nextTab;
   render();
 });
 document.getElementById("modalBackdrop").addEventListener("click", e => {

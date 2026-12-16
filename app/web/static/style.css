@@ -403,3 +403,22 @@ button.shipment-row { cursor: pointer; }
 .task-form-flag input { width: 23px; height: 23px; }
 .task-form-actions { position: sticky; bottom: -16px; background: #fffaf1; padding: 10px 0 max(12px, env(safe-area-inset-bottom)); z-index: 1; }
 .task-form-actions button { min-height: 46px; flex: 1; }
+
+.day-arrow { min-width: 46px; min-height: 44px; font-size: 24px; padding: 6px 12px; }
+.day-selected-date { align-self: center; font-size: 16px; font-weight: 600; }
+
+.calendar-controls { display:grid; justify-items:center; gap:4px; margin-bottom:10px; }
+.calendar-period { text-align:center; text-transform:capitalize; font-size:17px; }
+.calendar-controls-row { display:flex; align-items:center; justify-content:space-between; gap:4px; width:100%; }
+.calendar-controls-row > button { min-width:36px; min-height:40px; }
+.calendar-today { min-height:34px; }
+.cal-grid { gap:0; padding:0; border-radius:0; background:var(--surface); }
+.cal-cell { padding:2px; border:0; border-bottom:1px solid var(--line); border-radius:0; }
+.cal-cell.off-shift { opacity:1; }
+.cal-cell.off-shift .cal-day-num { opacity:.5; }
+.cal-pill { padding-inline:2px; }
+.calendar-week-card .week-row.is-order { background:var(--ord-wedding-bg); border-color:#f6c8d8; }
+.calendar-mini-month { display:grid; align-content:start; gap:5px; padding:6px 3px; border:0; border-radius:8px; background:var(--surface); color:var(--ink); text-align:left; }
+.calendar-mini-grid { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); gap:2px 0; text-align:center; font-size:clamp(8px,2.4vw,12px); font-variant-numeric:tabular-nums; }
+.calendar-mini-grid .mini-today { border-radius:50%; color:white; background:#a43f63; }
+.week-row[class*="task-tone-"] { background:var(--task-tint, #fff); border-color:var(--task-border, var(--line)); }

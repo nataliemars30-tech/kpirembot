@@ -3,6 +3,7 @@ import asyncio
 import base64
 import binascii
 import json
+import re
 import logging
 from contextlib import asynccontextmanager, suppress
 from datetime import date as _date, datetime, timedelta
@@ -17,6 +18,7 @@ from app import db
 from app.bot import notification_pilot
 from app.bot.claude_ai import ai_enabled, ask_claude
 from app.kpi import calc_kpi
+from app.order_workflow import order_status, ORDER_STATUSES, approval_assignee, approvals_for_day
 from app.sales_accounting import refresh_sales
 from app.roster import NAMES, name_key, studio_team
 from app.standards import describe_template, ensure_recurring_range
@@ -55,6 +57,14 @@ def _kind_label(t: dict) -> str:
 
 def _task_json(t: dict) -> dict:
     k = t.get("kind") or ("standard" if t.get("type") == "standard" else "custom")
+    repeat_days = None
+    if t.get("recurrence_kind") == "interval":
+        try:
+            days = json.loads(t.get("recurrence_config") or "{}").get("days")
+            if type(days) is int and days > 0:
+                repeat_days = days
+        except (ValueError, AttributeError, TypeError):
+            pass
     return {
         "id": t["id"],
         "type": t["type"],
@@ -75,6 +85,13 @@ def _task_json(t: dict) -> dict:
         "visibility": t.get("visibility") or "all",
         "carried": t.get("carried") or 0,
         "template_id": t.get("template_id"),
+        "repeat_days": repeat_days,
+        "recurrence_kind": t.get("recurrence_kind"),
+        "assign_mode": t.get("assign_mode"),
+        "urgency": t.get("urgency"), "card_color": t.get("card_color"),
+        "move_limit": db.task_move_limit(t),
+        "from_yesterday": bool(t.get("rollover_from")),
+        "needs_assignee": t.get("assigned_to") is None,
         "has_attachment": bool(t.get("attachment_id")),
         "reminder_minutes": t.get("reminder_minutes"),
         "done": t["status"] in DONE_STATUSES,
@@ -83,6 +100,13 @@ def _task_json(t: dict) -> dict:
 
 def staff_name(name: str) -> str:
     return NAMES.get(name_key(name), name)
+
+
+def duration_points(minutes: int) -> float:
+    for limit, points in ((15, .25), (30, .5), (60, 1), (120, 2)):
+        if minutes <= limit:
+            return points
+    return round(minutes / 60, 2)
 
 
 def task_reminders(payload: dict) -> list[int]:
@@ -195,7 +219,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     async def me(user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         florists = studio_team(await db.get_florists())
-        on_shift = [f for f in florists if db.is_scheduled_today(f, today())]
+        on_shift = await db.get_scheduled_florists(today())
         return {
             "id": u["id"],
             "name": staff_name(u["name"]),
@@ -257,6 +281,8 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         response = {"date": date, "shift_ids": [f["id"] for f in on_shift],
                     "day_tasks": day_tasks, "open_custom": open_custom,
                     "quadrants": quadrants, "briefing": briefing}
+        response["order_approvals"] = await approvals_for_day(date, u)
+        response["shift_reports"] = await db.get_shift_summaries(date, fid)
         if u["role"] == "director":
             pilot = notification_pilot.get_pilot(bot_app, user.id)
             if pilot and (snapshot := pilot.snapshot())["date"] == date:
@@ -307,6 +333,12 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         points_map = {"light": 1, "normal": 2, "hard": 3}
         if difficulty not in points_map:
             difficulty = "normal"
+        urgency = payload.get("urgency")
+        if urgency is not None and urgency not in ("today", "important", "window"):
+            raise HTTPException(400, "Выберите срочность")
+        card_color = payload.get("card_color")
+        if card_color is not None and card_color not in ("pink", "yellow", "blue", "green", "neutral"):
+            raise HTTPException(400, "Выберите цвет карточки")
         visibility = "private" if payload.get("visibility") == "private" else "all"
         reminder_minutes = task_reminders(payload) if "reminder_minutes" in payload else None
         recur = payload.get("recurrence")
@@ -332,12 +364,13 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             except (TypeError, ValueError):
                 raise HTTPException(400, "Проверьте период повтора")
             cfg["task"] = {"kind": "standard" if kind == "standard" or payload.get("mandatory") else "custom",
-                           "created_by": u["id"], "duration_min": duration, "visibility": visibility,
+                           "created_by": u["id"], "duration_min": duration, "duration_scored": True, "visibility": visibility,
                            "difficulty": difficulty, "reminder_minutes": reminder_minutes,
+                           "urgency": urgency, "card_color": card_color,
                            "attachment_id": await store_task_photo(payload.get("attachment"))}
             tid = await db.create_template(
                 title, payload.get("category") or "общее", rtype, cfg, time_s,
-                points_map[difficulty], assign_mode, assigned_to,
+                duration_points(duration), assign_mode, assigned_to,
                 bool(payload.get("require_photo")), mandatory=kind == "standard" or bool(payload.get("mandatory")))
             template = await db.get_template(tid)
             created = await ensure_recurring_range(template, max(start, _date.fromisoformat(today())), 62)
@@ -361,7 +394,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             assigned_to = scheduled[0]["id"]
         attachment = await store_task_photo(payload.get("attachment"))
         extra = dict(duration_min=duration, visibility=visibility, reminder_minutes=reminder_minutes,
-                     attachment_id=attachment)
+                     attachment_id=attachment, urgency=urgency, card_color=card_color)
         created = []
         for line in title.splitlines():
             line = line.strip()
@@ -370,7 +403,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             tid = await db.create_custom_task(assigned_to, u["id"], date_s, time_s, line,
                                               difficulty, bool(payload.get("mandatory")),
                                               bool(payload.get("require_photo")))
-            await db.update_task(tid, kind="custom", points=points_map.get(difficulty, 2),
+            await db.update_task(tid, kind="custom", points=duration_points(duration), duration_scored=True,
                                  category=payload.get("category") or "общее",
                                  assign_mode=assign_mode, **extra)
             created.append(tid)
@@ -438,8 +471,14 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         if u["role"] != "director":
             raise HTTPException(status_code=403, detail="Редактирование — только для директора")
         task = await db.get_task(task_id)
-        if not task:
+        if not task or task.get("rollover_missed"):
             raise HTTPException(status_code=404, detail="Задача не найдена")
+        recurrence = payload.get("recurrence")
+        if "recurrence" in payload and recurrence is not None:
+            if not isinstance(recurrence, dict) or recurrence.get("type") not in ("daily", "weekdays", "interval"):
+                raise HTTPException(400, "Проверьте период повтора")
+            if recurrence["type"] == "interval" and (type(recurrence.get("days")) is not int or not 1 <= recurrence["days"] <= 365):
+                raise HTTPException(400, "Интервал повтора от 1 до 365 дней")
         kw = {}
         if payload.get("action") == "move_tomorrow":
             try:
@@ -475,15 +514,67 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                 if not 1 <= duration <= 660:
                     raise HTTPException(status_code=400, detail="Длительность от 1 до 660 минут")
                 kw["duration_min"] = duration
+                if task["status"] not in DONE_STATUSES:
+                    kw["points"] = duration_points(duration)
+                    kw["duration_scored"] = True
+            if payload.get("urgency") in ("today", "important", "window"):
+                kw["urgency"] = payload["urgency"]
+            if "card_color" in payload:
+                color = payload["card_color"]
+                if color not in (None, "pink", "yellow", "blue", "green", "neutral"):
+                    raise HTTPException(400, "Выберите цвет карточки")
+                kw["card_color"] = color
+            if payload.get("category"):
+                kw["category"] = str(payload["category"])[:100]
+            for key in ("mandatory", "require_photo"):
+                if key in payload:
+                    kw[key] = int(bool(payload[key]))
             if "reminder_minutes" in payload:
                 kw["reminder_minutes"] = task_reminders(payload)
             if payload.get("attachment"):
                 kw["attachment_id"] = await store_task_photo(payload["attachment"])
             if payload.get("visibility") in ("all", "private"):
                 kw["visibility"] = payload["visibility"]
-        if kw:
+        if kw.get("date") and kw["date"] != task["date"]:
+            if not await db.move_task_with_limit(task_id, task["date"], **kw):
+                raise HTTPException(409, "Перенос уже выполнен или лимит переносов исчерпан")
+        elif kw:
             await db.update_task(task_id, **kw)
+        if "recurrence" in payload:
+            task = await db.get_task(task_id)
+            await edit_task_recurrence(task, recurrence)
         return {"ok": True}
+
+    async def edit_task_recurrence(task, recurrence):
+        template_id = task.get("template_id")
+        if recurrence is None:
+            if template_id:
+                await db.revise_template_schedule(template_id, task["date"], active=0)
+                await db.update_task(task["id"], template_id=None)
+            return
+        kind = recurrence["type"]
+        config = {"start_date": task["date"]}
+        if kind == "interval":
+            config["days"] = recurrence["days"]
+        if kind == "weekdays":
+            config["weekdays"] = list(range(5))
+        config["task"] = {key: task.get(key) for key in (
+            "kind", "created_by", "duration_min", "duration_scored", "visibility", "difficulty", "reminder_minutes",
+            "urgency", "card_color", "attachment_id")}
+        config["task"]["attachment_id"] = str(task["attachment_id"]) if task.get("attachment_id") else None
+        fields = dict(title=task["title"], category=task.get("category") or "общее", kind=kind,
+                      scheduled_time=task["scheduled_time"], points=task["points"],
+                      assign_mode=task.get("assign_mode") or "fixed", assigned_to=task["assigned_to"],
+                      require_photo=bool(task["require_photo"]), mandatory=bool(task["mandatory"]))
+        if template_id:
+            await db.revise_template_schedule(template_id, task["date"], **{
+                **fields, "config": json.dumps(config, ensure_ascii=False),
+                "require_photo": int(fields["require_photo"]), "mandatory": int(fields["mandatory"])})
+        else:
+            template_id = await db.create_template(**fields, config=config)
+            await db.update_task(task["id"], template_id=template_id)
+        start = max(_date.fromisoformat(task["date"]) + timedelta(days=1), _date.fromisoformat(today()))
+        await ensure_recurring_range(await db.get_template(template_id), start, 62)
 
     # ── Заказы (канбан) ───────────────────────────────────
 
@@ -506,6 +597,148 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             raise HTTPException(status_code=404, detail="Заказ не найден")
         return _order_json(order)
 
+    @routes.post("/api/orders/import/reminders")
+    async def import_reminders(payload: dict, user: WebAppUser = Depends(current_user)):
+        u = await _registered_user(user)
+        if u["role"] != "director":
+            raise HTTPException(403, "Только директор")
+        reminders = payload.get("orders")
+        if not isinstance(reminders, list) or not 1 <= len(reminders) <= 200:
+            raise HTTPException(400, "Передайте от 1 до 200 записей в поле orders")
+        prepared = []
+        for index, record in enumerate(reminders, 1):
+            try:
+                if not isinstance(record, dict):
+                    raise ValueError()
+                source_id = str(record.get("id") or "").strip()
+                title = str(record.get("title") or "").strip()
+                date_text = _date.fromisoformat(record["date"]).isoformat()
+                time_text = record.get("time")
+                if not source_id or not title or len(source_id) > 512:
+                    raise ValueError()
+                if time_text:
+                    time_text = datetime.strptime(time_text, "%H:%M").strftime("%H:%M")
+                prepared.append((source_id, title, date_text, time_text, record))
+            except (TypeError, ValueError, KeyError) as err:
+                raise HTTPException(400, f"Строка {index}: нужны id, title, дата ГГГГ-ММ-ДД и при наличии время ЧЧ:ММ") from err
+        created, duplicates, needs_time = [], [], []
+        for source_id, title, date_text, time_text, record in prepared:
+            order_id = await db.create_order(
+                date_text, time_text or "", "wedding" if record.get("type") == "wedding" or re.search(
+                    r"\bсвадебн\w*\b", f"{title} {record.get('notes') or ''}", re.IGNORECASE) else "regular",
+                title, phone=record.get("phone") or "", delivery=record.get("delivery") or "",
+                composition=record.get("composition") or "", comment=record.get("notes") or "",
+                reminder_source_id=source_id, reminder_original=record)
+            if order_id is None:
+                duplicates.append(source_id)
+            else:
+                created.append(order_id)
+                if not time_text:
+                    needs_time.append(order_id)
+        return {"created": created, "duplicates": duplicates, "needs_time": needs_time}
+
+    @routes.post("/api/orders/{order_id}/status")
+    async def set_order_status(order_id: int, payload: dict, user: WebAppUser = Depends(current_user)):
+        employee = await _registered_user(user)
+        order = await db.get_order(order_id)
+        if order is None:
+            raise HTTPException(404, "Заказ не найден")
+        status = order_status(payload["status"]) if payload.get("status") else None
+        if status not in ORDER_STATUSES:
+            raise HTTPException(400, "Выберите статус заказа")
+        if employee["role"] != "director":
+            if status != "confirmed" or await approval_assignee(order) != employee["id"]:
+                raise HTTPException(403, "Статус доступен директору")
+            changed = await db.confirm_new_order(order_id)
+            if not changed:
+                raise HTTPException(409, "Статус заказа уже изменился")
+        else:
+            await db.update_order(order_id, status=status)
+        return {"ok": True}
+
+    def order_schedule(payload, current=None):
+        current = current or {}
+        try:
+            day = _date.fromisoformat(payload.get("date", current.get("date") or today())).isoformat()
+            raw_time = payload.get("time", current.get("time", "15:00"))
+            clock = datetime.strptime(raw_time, "%H:%M").strftime("%H:%M") if raw_time else ""
+        except (ValueError, TypeError) as err:
+            raise HTTPException(400, "Проверьте дату и время заказа") from err
+        if not clock and payload.get("reminder_minutes", current.get("reminder_minutes")) is not None:
+            raise HTTPException(400, "Для напоминания укажите время заказа")
+        return day, clock
+
+    def order_photos(refs):
+        if not isinstance(refs, list) or len(refs) > 10:
+            raise HTTPException(400, "Можно прикрепить до 10 фото")
+        for ref in refs:
+            if not isinstance(ref, str):
+                raise HTTPException(400, "Некорректное фото")
+            if ref.startswith(("https://", "/static/test-bouquet-")):
+                continue
+            prefix, sep, encoded = ref.partition(",")
+            if not sep or prefix not in ("data:image/jpeg;base64", "data:image/png;base64", "data:image/webp;base64") or len(encoded) > 2_666_672:
+                raise HTTPException(400, "Поддерживаются JPG, PNG и WebP до 2 МБ")
+            try:
+                content = base64.b64decode(encoded, validate=True)
+            except ValueError as err:
+                raise HTTPException(400, "Некорректное фото") from err
+            valid = {
+                "data:image/jpeg;base64": content.startswith(b"\xff\xd8\xff"),
+                "data:image/png;base64": content.startswith(b"\x89PNG\r\n\x1a\n"),
+                "data:image/webp;base64": content.startswith(b"RIFF") and content[8:12] == b"WEBP",
+            }
+            if not valid[prefix] or len(content) > 2_000_000:
+                raise HTTPException(400, "Некорректное фото")
+        return refs
+
+    def order_details(payload, clock, current=None):
+        current = current or {}
+        saved = current.get("details") or {}
+        saved = json.loads(saved) if isinstance(saved, str) else dict(saved)
+        fields = ("end_time", "first_name", "last_name", "delivery_mode", "address",
+                  "boutonniere", "boutonniere_note", "transport_kit", "balance", "balance_paid")
+        if not any(key in payload for key in fields):
+            return None
+        details = {**saved, **{key: payload[key] for key in fields if key in payload}}
+        try:
+            if "end_time" in payload or "time" in payload:
+                start = datetime.strptime(clock, "%H:%M")
+                end = datetime.strptime(details["end_time"], "%H:%M")
+                if (end - start).total_seconds() < 3600:
+                    raise ValueError()
+        except (ValueError, KeyError, TypeError) as err:
+            raise HTTPException(400, "Интервал заказа должен быть не меньше часа") from err
+        if details.get("delivery_mode") == "delivery" and not str(details.get("address") or "").strip():
+            raise HTTPException(400, "Укажите адрес доставки")
+        balance = details.get("balance")
+        if balance is not None and (type(balance) is not int or balance < 0):
+            raise HTTPException(400, "Укажите корректный остаток")
+        if balance != saved.get("balance") and "balance_paid" not in payload:
+            details["balance_paid"] = False
+        return details
+
+    async def order_options(payload):
+        options = {}
+        if "assigned_to" in payload:
+            try:
+                target = int(payload["assigned_to"]) if payload["assigned_to"] else None
+            except (TypeError, ValueError) as err:
+                raise HTTPException(400, "Проверьте исполнителя") from err
+            if target and not await db.get_user_by_id(target):
+                raise HTTPException(400, "Сотрудник не найден")
+            options["assigned_to"] = target
+        if "status" in payload:
+            if not payload["status"] or order_status(payload["status"]) not in ORDER_STATUSES:
+                raise HTTPException(400, "Выберите статус заказа")
+            options["status"] = order_status(payload["status"])
+        if "reminder_minutes" in payload:
+            minutes = payload["reminder_minutes"]
+            if minutes is not None and (type(minutes) is not int or not 0 <= minutes <= 10080):
+                raise HTTPException(400, "Введите число минут от 0 до 10080")
+            options["reminder_minutes"] = minutes
+        return options
+
     @routes.post("/api/orders")
     async def create_order(payload: dict, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
@@ -514,14 +747,16 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         client = (payload.get("client") or "").strip()
         if not client:
             raise HTTPException(status_code=400, detail="Укажите клиента")
+        day, clock = order_schedule(payload)
+        details = order_details(payload, clock)
         oid = await db.create_order(
-            date=payload.get("date") or today(),
-            time=payload.get("time") or "15:00",
+            date=day,
+            time=clock,
             otype="wedding" if payload.get("type") == "wedding" else "regular",
             client=client,
             phone=payload.get("phone", ""),
             delivery=payload.get("delivery") or "Самовывоз · Студия",
-            refs=payload.get("refs") or [],
+            refs=order_photos(payload.get("refs") or []),
             composition=payload.get("composition", ""),
             has_card=bool(payload.get("has_card")),
             card_text=payload.get("card_text", ""),
@@ -530,7 +765,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             budget_mode=payload.get("budget_mode") or "exact",
             amount=int(payload.get("amount") or 0),
             amount_max=int(payload["amount_max"]) if payload.get("amount_max") else None,
-            prepaid=int(payload.get("prepaid") or 0))
+            prepaid=int(payload.get("prepaid") or 0), details=details, **{k: v for k, v in (await order_options(payload)).items() if k != "status"})
         return {"id": oid}
 
     @routes.put("/api/orders/{order_id}")
@@ -550,7 +785,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         if payload.get("type") in ("wedding", "regular"):
             kw["type"] = payload["type"]
         if payload.get("refs") is not None:
-            kw["refs"] = json.dumps(payload["refs"], ensure_ascii=False)
+            kw["refs"] = json.dumps(order_photos(payload["refs"]), ensure_ascii=False)
         if payload.get("has_card") is not None:
             kw["has_card"] = 1 if payload["has_card"] else 0
         if payload.get("amount") is not None:
@@ -559,6 +794,13 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             kw["amount_max"] = int(payload["amount_max"]) or None
         if payload.get("prepaid") is not None:
             kw["prepaid"] = int(payload["prepaid"])
+        kw.update(await order_options(payload))
+        if any(key in payload for key in ("date", "time", "reminder_minutes")):
+            day, clock = order_schedule(payload, order)
+            kw.update(date=day, time=clock)
+        details = order_details(payload, kw.get("time", order["time"]), order)
+        if details is not None:
+            kw["details"] = json.dumps(details, ensure_ascii=False)
         if kw:
             await db.update_order(order_id, **kw)
         return {"ok": True}
@@ -619,6 +861,8 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         task = await db.get_task(task_id)
         if not task or (u["role"] != "director" and task["assigned_to"] != u["id"]):
             raise HTTPException(status_code=404, detail="Задача не найдена")
+        if task.get("rollover_missed"):
+            raise HTTPException(409, "Задача перенесена. Откройте её в новом дне.")
         action = payload.get("action")
         if action == "done":
             if task["status"] in ("done", "rated"):
@@ -698,10 +942,8 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         done = sum(1 for ts in days.values() for t in ts if t["done"])
         total = sum(len(ts) for ts in days.values())
         team = studio_team(await db.get_florists())
-        shift_days = {}
-        for offset in range((last - first).days + 1):
-            day = (first + timedelta(days=offset)).isoformat()
-            shift_days[day] = [f["id"] for f in team if db.is_scheduled_today(f, day)]
+        schedule = await db.roster_for_range(first, last, team)
+        shift_days = {day: [f["id"] for f in entries] for day, entries in schedule.items()}
         return {"month": ym, "days": days, "done": done, "total": total, "shift_days": shift_days,
                 "florists": [{"id": f["id"], "name": f["name"]} for f in team]
                 if u["role"] == "director" else []}
@@ -820,8 +1062,13 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
 
 
 def _order_json(o: dict) -> dict:
+    raw = o.get("details") or {}
+    details = json.loads(raw) if isinstance(raw, str) else raw
     return {
-        "id": o["id"], "date": o["date"], "time": o.get("time") or "15:00",
+        **details,
+        "id": o["id"], "date": o["date"], "time": o.get("time") if o.get("reminder_source_id") else (o.get("time") or "15:00"),
+        "status": order_status(o.get("status")), "assigned_to": o.get("assigned_to"),
+        "reminder_minutes": o.get("reminder_minutes"),
         "type": o.get("type") or "regular",
         "type_label": "Свадебный" if o.get("type") == "wedding" else "Обычный",
         "client": o["client"], "phone": o.get("phone") or "",

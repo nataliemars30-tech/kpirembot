@@ -59,7 +59,7 @@ async def refresh_sales(day: date) -> str:
         try:
             docs = await _conducted_shipments(month, end)
             team = studio_team(await db.get_florists())
-            assignments = {}
+            schedule = await db.roster_for_range(month, end - timedelta(days=1), team)
             rows = []
             for doc in docs:
                 if doc["applicable"] is not True:
@@ -71,13 +71,11 @@ async def refresh_sales(day: date) -> str:
                 kopecks = shipment_amount(doc["sum"])
                 if not kopecks:
                     continue
-                if sale_day not in assignments:
-                    staff = [employee["id"] for employee in team
-                             if db.is_scheduled_today(employee, sale_day.isoformat())]
-                    assignments[sale_day] = staff[0] if len(staff) == 1 else None
+                staff = schedule.get(sale_day.isoformat(), [])
+                assignee = staff[0]["id"] if len(staff) == 1 else None
                 rows.append((UUID(doc["id"]), sale_day, doc["moment"], str(doc.get("name") or ""),
                              channel_name(doc), kopecks, Decimal(str(shipment_points(kopecks))),
-                             estimated_minutes(kopecks), assignments[sale_day]))
+                             estimated_minutes(kopecks), assignee))
             await db.replace_moysklad_sales(month, end, observed, rows)
         except Exception as error:
             log.warning("MoySklad sales refresh failed (%s)", type(error).__name__)

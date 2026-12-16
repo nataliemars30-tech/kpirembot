@@ -9,9 +9,10 @@ from app import db
 from app.bot import keyboards as kb
 from app.roster import name_key
 from app.config import ANTHROPIC_API_KEY, PUBLIC_URL, REGISTER_NAME
-from app.kpi import (TASK_LABELS, RATING_LABELS, LATE_LABELS, calc_kpi, format_custom_tasks_stats,
-                     format_kpi, format_sales_report, get_late_type)
-from app.utils import MSK, fmt_minutes, fmt_money, now_iso, now_time, time_diff_minutes, today, year_month
+from app.bot import shifts
+from app.kpi import (TASK_LABELS, RATING_LABELS, calc_kpi, format_custom_tasks_stats,
+                     format_kpi, format_sales_report)
+from app.utils import MSK, fmt_minutes, fmt_money, now_iso, now_time, today, year_month
 
 log = logging.getLogger(__name__)
 
@@ -121,7 +122,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             f"Привет, {user['name']}! Твоя роль в REN — {role}.\n\n"
             + (_director_help() if user["role"] == "director" else _florist_help()),
-            reply_markup=kb.miniapp_kb())
+            reply_markup=shifts.keyboard() if role == "флорист" else kb.miniapp_kb())
         return
     await update.message.reply_text("Добро пожаловать в REN Bot!\n\nКак тебя зовут?")
     return REGISTER_NAME
@@ -144,7 +145,7 @@ async def register_name(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             f"{name}, регистрация завершена. Твоя роль в REN — {label}.\n\n"
             + ("Задачи можно открыть в Mini App." if is_helper else _florist_help()),
-            reply_markup=kb.miniapp_kb())
+            reply_markup=kb.miniapp_kb() if is_helper else shifts.keyboard())
         if director:
             await ctx.bot.send_message(director["telegram_id"], f"Регистрация · {label}: {name}")
     return ConversationHandler.END
@@ -153,21 +154,13 @@ async def register_name(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # ── Смена ─────────────────────────────────────────────────
 
 async def shift_prompt(bot, florists):
-    for f in florists:
-        if not await db.has_shift(f["id"], today()):
-            try:
-                await bot.send_message(
-                    f["telegram_id"], "Доброе утро! Пора открывать смену:",
-                    reply_markup=InlineKeyboardMarkup([[
-                        InlineKeyboardButton(f"☀️ Начать смену — {f['name']}",
-                                             callback_data=f"shift:{f['id']}")
-                    ]]))
-            except Exception as e:
-                log.error(e)
+    await shifts.notify(bot, "open", today())
 
 
 async def send_task(bot, florist, task_type, scheduled_time, force=False):
     today_s = today()
+    if not await shifts.on_duty(florist, today_s):
+        return
     if not force and await db.get_pending_task(florist["id"], task_type, today_s):
         return
     if not await db.has_shift(florist["id"], today_s):
@@ -214,17 +207,8 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = await db.get_user(q.from_user.id)
 
     if data.startswith("shift:"):
-        florist_id = int(data.split(":")[1])
-        fu = await db.get_user_by_id(florist_id)
-        if not fu or fu["telegram_id"] != q.from_user.id:
-            return
-        if await db.has_shift(florist_id, today()):
-            await q.message.edit_text("Смена уже начата сегодня.")
-            return
-        await db.start_shift(florist_id, today())
-        await q.message.edit_text("Смена начата! Теперь пришли фото чека с терминала:")
-        ctx.user_data["waiting_receipt"] = florist_id
-        ctx.user_data["receipt_shift_date"] = today()
+        if user and user["id"] == int(data.split(":")[1]):
+            await shifts.start_open(update, ctx)
 
     elif data.startswith("task_done:"):
         _, task_id, task_type = data.split(":")
@@ -468,16 +452,17 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             if fl:
                 days = []
                 from datetime import date as _d, timedelta as _td
-                for i in range(0, 14):
-                    d = (_d.today() + _td(days=i)).isoformat()
-                    if db.is_scheduled_today(fl, d):
+                first = _d.fromisoformat(today())
+                roster = await db.roster_for_range(first, first + _td(days=13))
+                for d, staff in roster.items():
+                    if any(member["id"] == fl["id"] for member in staff):
                         days.append(d[8:] + "." + d[5:7])
                 hint = f"График {fl['name']}: " + (", ".join(days[:6]) if days else "смен не запланировано") \
-                    + ("" if db.is_scheduled_today(fl, today()) else " ⚠️ сегодня выходной")
+                    + ("" if await shifts.on_duty(fl, today()) else " ⚠️ сегодня выходной")
                 await q.message.edit_text(f"Кому: {fl['name']}\n{hint}\n\nКакой вид задачи?",
                                           reply_markup=kb.task_kind_kb(is_director=True))
                 return
-        await q.message.edit_text("Кому: 👥 кто в смене (система назначит по графику 2/2)\n\nКакой вид задачи?",
+        await q.message.edit_text("Кому: 👥 кто в смене по «Графику REN»\n\nКакой вид задачи?",
                                   reply_markup=kb.task_kind_kb(is_director=True))
 
     elif data.startswith("tkind:"):
@@ -622,7 +607,9 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         task = await db.get_task(task_id)
         if not task or task["status"] in ("done", "rated"):
             return
-        await db.update_task(task_id, status="done", submitted_at=now_iso())
+        if not await db.update_task(task_id, status="done", submitted_at=now_iso()):
+            await safe_edit(q, "Задача перенесена. Открой её новую карточку в Mini App.")
+            return
         await safe_edit(q, f"✅ {task.get('title') or 'Задача'} — выполнено!")
         fl = await db.get_user_by_id(task["assigned_to"])
         diff_label = TASK_DIFFICULTY_LABELS.get(task.get("difficulty") or "normal", "⭐️ Обычная")
@@ -671,6 +658,13 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         task_id = int(data.split(":")[1])
         task = await db.get_task(task_id)
         if not task:
+            return
+        actor = await db.get_user(q.from_user.id)
+        if not actor or (actor["role"] != "director" and task["assigned_to"] != actor["id"]):
+            return
+        limit = db.task_move_limit(task)
+        if limit is not None and (task.get("carried") or 0) >= limit:
+            await q.answer("Лимит переносов исчерпан", show_alert=True)
             return
         new_date = (_date.fromisoformat(task["date"]) + timedelta(days=1)).isoformat()
         ctx.user_data["move_task_id"] = task_id
@@ -812,17 +806,8 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                     log.error(e)
 
     elif data.startswith("close_shift:"):
-        florist_id = int(data.split(":")[1])
-        fl = await db.get_user_by_id(florist_id)
-        if not fl:
-            return
-        ctx.user_data["closing_shift_florist"] = florist_id
-        ctx.user_data["closing_step"] = "receipt"
-        try:
-            await ctx.bot.send_message(fl["telegram_id"],
-                "Закрытие смены!\n\n1️⃣ Пришли фото чека закрытия терминала:")
-        except Exception as e:
-            log.error(e)
+        if user and user["id"] == int(data.split(":")[1]):
+            await shifts.start_close(update, ctx)
 
     elif data.startswith("late_ack:"):
         parts = data.split(":")
@@ -924,129 +909,16 @@ async def photo_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     file_id = update.message.photo[-1].file_id
 
-    # Закрытие смены — фото чека и холодильников
-    if ctx.user_data.get("closing_step"):
-        step = ctx.user_data.get("closing_step")
-        florist_id = ctx.user_data.get("closing_shift_florist", user["id"])
-        today_s = today()
-        if step == "receipt":
-            await db.update_shift(florist_id, today_s, close_receipt_photo=file_id)
-            ctx.user_data["closing_step"] = "fridge1"
-            await update.message.reply_text("✅ Чек принят!\n\n2️⃣ Пришли фото холодильника (1 из 2):")
-        elif step == "fridge1":
-            await db.update_shift(florist_id, today_s, fridge_photo1=file_id)
-            ctx.user_data["closing_step"] = "fridge2"
-            await update.message.reply_text("✅ Фото 1 принято!\n\n3️⃣ Пришли фото холодильника (2 из 2):")
-        elif step == "fridge2":
-            close_time = now_time()
-            await db.update_shift(florist_id, today_s, fridge_photo2=file_id, closed_at=close_time)
-            ctx.user_data.pop("closing_step", None)
-            ctx.user_data.pop("closing_shift_florist", None)
-            shift = await db.get_shift(florist_id, today_s)
-            overtime_txt = ""
-            start_time = shift.get("receipt_time") if shift else None
-            if start_time:
-                worked_min = time_diff_minutes(start_time, close_time)
-                if worked_min is not None:
-                    standard_h = float(await db.get_setting("standard_shift_hours", "12") or 12)
-                    overtime_min = max(0, worked_min - int(standard_h * 60))
-                    await db.update_shift(florist_id, today_s, worked_minutes=worked_min,
-                                          overtime_minutes=overtime_min)
-                    overtime_txt = f"\n⏱ Отработано: {fmt_minutes(worked_min)}"
-                    if overtime_min > 0:
-                        overtime_txt += f" · Переработка: {fmt_minutes(overtime_min)} — учти при оплате"
-            await update.message.reply_text("✅ Смена закрыта! Хорошего отдыха 🌸")
-            d = await db.get_director()
-            if d:
-                fl = await db.get_user_by_id(florist_id)
-                await ctx.bot.send_message(d["telegram_id"],
-                    f"🔒 {fl['name'] if fl else 'Флорист'} закрыла смену в {close_time}{overtime_txt}")
-                try:
-                    if shift and shift.get("close_receipt_photo"):
-                        await ctx.bot.send_photo(d["telegram_id"],
-                            photo=shift["close_receipt_photo"], caption="Чек закрытия терминала")
-                    if shift and shift.get("fridge_photo1"):
-                        await ctx.bot.send_photo(d["telegram_id"],
-                            photo=shift["fridge_photo1"], caption="Холодильник 1/2")
-                    if shift and shift.get("fridge_photo2"):
-                        await ctx.bot.send_photo(d["telegram_id"],
-                            photo=shift["fridge_photo2"], caption="Холодильник 2/2")
-                except Exception as e:
-                    log.error(e)
-        return
-
-    waiting_receipt = "waiting_receipt" in ctx.user_data
-    waiting_task_photo = "pending_task_id" in ctx.user_data
-    waiting_manual = "manual_task_type" in ctx.user_data
-    adding_bouquet = ctx.user_data.get("bouquet_cost_step") or ctx.user_data.get("adding_bouquet") \
-        or "bouquet_photo" in ctx.user_data
-    adding_composition = ctx.user_data.get("composition_cost_step") or ctx.user_data.get("adding_composition") \
-        or "composition_photo" in ctx.user_data
-
-    shift_needs_receipt = (
-        user["role"] == "florist"
-        and await db.has_shift(user["id"], today())
-        and not await db.has_receipt(user["id"], today())
-        and not waiting_task_photo
-        and not waiting_manual
-        and not adding_bouquet
-        and not adding_composition
-    )
-
-    if waiting_receipt or shift_needs_receipt:
-        florist_id = ctx.user_data.pop("waiting_receipt", user["id"])
-        shift_date = ctx.user_data.pop("receipt_shift_date", today())
-        now_t = now_time()
-        shift_start = await db.get_setting("shift_start_time", "10:00") or "10:00"
-        late_type = get_late_type(now_t, shift_start)
-        await db.update_shift(florist_id, shift_date,
-                              open_receipt_photo=file_id, receipt_time=now_t, late_type=late_type)
-        if late_type is None:
-            await update.message.reply_text(f"✅ Смена открыта в {now_t} — вовремя!")
-            await send_to_director(ctx.bot,
-                f"✅ {user['name']} открыла смену в {now_t} — вовремя", photo=file_id)
-            await send_missed_tasks(ctx.bot, user, now_t)
-        else:
-            label = LATE_LABELS.get(late_type, "опоздание")
-            ym = year_month()
-            lates = await db.get_month_lates(florist_id, ym)
-            late_count = lates.get(late_type, 0)
-            max_map = {
-                "light": int(await db.get_setting("kpi_late_light_max", "4") or 4),
-                "medium": int(await db.get_setting("kpi_late_medium_max", "3") or 3),
-                "heavy": int(await db.get_setting("kpi_late_heavy_max", "2") or 2),
-                "no_show": 1,
-            }
-            max_v = max_map.get(late_type, 1)
-            try:
-                t_receipt = datetime.strptime(now_t, "%H:%M")
-                t_start = datetime.strptime("10:05", "%H:%M")
-                late_min = int((t_receipt - t_start).total_seconds() / 60)
-            except Exception:
-                late_min = 0
-            await update.message.reply_text(
-                f"⚠️ Опоздание зафиксировано — {now_t}\n"
-                f"({label}, +{late_min} мин)\n"
-                f"Таких в месяце: {late_count} из {max_v}\n"
-                f"Отправляю информацию директору...")
-            await send_missed_tasks(ctx.bot, user, now_t)
-            d = await db.get_director()
-            if d:
-                await ctx.bot.send_photo(
-                    d["telegram_id"], photo=file_id,
-                    caption=(
-                        f"⚠️ {user['name']} опоздала на {late_min} мин\n"
-                        f"Время открытия: {now_t} ({label})\n"
-                        f"Опозданий в месяце: {late_count}/{max_v}\n"
-                        f"Нажми «Ознакомлена» чтобы флорист узнала"),
-                    reply_markup=kb.late_ack_kb(florist_id, late_min))
+    if await shifts.photo(update, ctx, user):
         return
 
     # Фото для разовой задачи с require_photo
     if "pending_custom_task_id" in ctx.user_data:
         task_id = ctx.user_data.pop("pending_custom_task_id")
         task = await db.get_task(task_id)
-        await db.update_task(task_id, status="done", photo_file_id=file_id, submitted_at=now_iso())
+        if not await db.update_task(task_id, status="done", photo_file_id=file_id, submitted_at=now_iso()):
+            await update.message.reply_text("Задача перенесена. Отправь фото из новой карточки в Mini App.")
+            return
         await update.message.reply_text("✅ Фото получено, задача засчитана!")
         fl = await db.get_user_by_id(task["assigned_to"]) if task else None
         diff_label = TASK_DIFFICULTY_LABELS.get(task.get("difficulty") or "normal", "⭐️ Обычная") if task else ""
@@ -1062,7 +934,9 @@ async def photo_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if "pending_task_id" in ctx.user_data:
         task_id = ctx.user_data.pop("pending_task_id")
         task_type = ctx.user_data.pop("pending_task_type", "")
-        await db.update_task(task_id, status="submitted", photo_file_id=file_id, submitted_at=now_iso())
+        if not await db.update_task(task_id, status="submitted", photo_file_id=file_id, submitted_at=now_iso()):
+            await update.message.reply_text("Задача перенесена. Отправь фото из новой карточки в Mini App.")
+            return
         await update.message.reply_text("Фото получено! Отправляю директору.")
         d = await db.get_director()
         if d:
@@ -1271,8 +1145,12 @@ async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 ctx.user_data["move_task_id"] = task_id
                 ctx.user_data["move_task_date"] = new_date
                 return
-        await db.update_task(task_id, date=new_date, scheduled_time=new_time,
-                             sent_at=None, snoozed_until=None, status="pending")
+        if not task or (user["role"] != "director" and task["assigned_to"] != user["id"]):
+            return
+        if not await db.move_task_with_limit(task_id, task["date"], date=new_date, scheduled_time=new_time,
+                                             sent_at=None, snoozed_until=None, status="pending"):
+            await update.message.reply_text("Перенос уже выполнен или лимит переносов исчерпан.")
+            return
         await update.message.reply_text(
             f"✅ Задача «{task.get('title') or '—'}» перенесена\n📅 {new_date} в {new_time}")
         fl = await db.get_user_by_id(task["assigned_to"]) if task else None
@@ -1652,21 +1530,7 @@ async def _log_adhoc(update: Update, ctx: ContextTypes.DEFAULT_TYPE, user: dict,
 # ── Команды ───────────────────────────────────────────────
 
 async def cmd_otkryt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    user = await db.get_user(update.effective_user.id)
-    if not user or user["role"] != "florist":
-        return
-    if await db.has_shift(user["id"], today()):
-        if await db.has_receipt(user["id"], today()):
-            await update.message.reply_text("Смена уже открыта — чек получен.")
-        else:
-            await update.message.reply_text("Смена начата, но чека нет. Пришли фото чека с терминала:")
-            ctx.user_data["waiting_receipt"] = user["id"]
-            ctx.user_data["receipt_shift_date"] = today()
-        return
-    await db.start_shift(user["id"], today())
-    await update.message.reply_text("Смена открыта! Пришли фото чека с терминала:")
-    ctx.user_data["waiting_receipt"] = user["id"]
-    ctx.user_data["receipt_shift_date"] = today()
+    await shifts.start_open(update, ctx)
 
 
 async def send_shift_report(bot, florist_id: int, date_str: str):
@@ -1785,18 +1649,7 @@ async def send_shift_report(bot, florist_id: int, date_str: str):
 
 
 async def cmd_zakryt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    user = await db.get_user(update.effective_user.id)
-    if not user or user["role"] != "florist":
-        return
-    if not await db.has_shift(user["id"], today()):
-        await update.message.reply_text("Смена не открыта.")
-        return
-    if await db.has_shift_closed(user["id"], today()):
-        await update.message.reply_text("Смена уже закрыта.")
-        return
-    ctx.user_data["closing_shift_florist"] = user["id"]
-    ctx.user_data["closing_step"] = "receipt"
-    await update.message.reply_text("Закрытие смены!\n\n1️⃣ Пришли фото чека закрытия терминала:")
+    await shifts.start_close(update, ctx)
 
 
 async def cmd_new_task(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2337,31 +2190,8 @@ async def cmd_test_smena(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_test_alert(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await is_director(update.effective_user.id):
         return
-    today_s = today()
-    florists = await db.get_florists()
-    sent = 0
-    for f in florists:
-        has_s = await db.has_shift(f["id"], today_s)
-        has_r = await db.has_receipt(f["id"], today_s)
-        if has_r:
-            await update.message.reply_text(f"{f['name']} — чек уже получен")
-            continue
-        if not has_s:
-            try:
-                await ctx.bot.send_message(f["telegram_id"], "Открой смену!",
-                    reply_markup=InlineKeyboardMarkup([[
-                        InlineKeyboardButton(f"Начать смену — {f['name']}", callback_data=f"shift:{f['id']}")
-                    ]]))
-                sent += 1
-            except Exception as e:
-                await update.message.reply_text(f"Ошибка {f['name']}: {e}")
-        else:
-            try:
-                await ctx.bot.send_message(f["telegram_id"], "Не забудь прислать фото чека с терминала!")
-                sent += 1
-            except Exception as e:
-                await update.message.reply_text(f"Ошибка {f['name']}: {e}")
-    await update.message.reply_text(f"Отправила {sent} алертов.")
+    await shifts.notify(ctx.bot, "urgent", today())
+    await update.message.reply_text("Проверены срочные напоминания только по сегодняшнему графику.")
 
 
 async def cmd_test_vitrina(update: Update, ctx: ContextTypes.DEFAULT_TYPE):

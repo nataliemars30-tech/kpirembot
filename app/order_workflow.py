@@ -1,0 +1,43 @@
+"""Approval dates and statuses used by the order board and the day view."""
+from datetime import date, timedelta
+
+from app import db
+
+ORDER_STATUSES = {
+    "new": "Новый",
+    "confirmed": "Согласовано",
+    "assembled": "Собран",
+    "done": "Выполнен",
+}
+
+
+def order_status(value):
+    return {"in_progress": "assembled", "delivered": "done"}.get(value, value or "new")
+
+def approval_day(order: dict) -> str:
+    days = 2 if order["type"] == "wedding" else 1
+    return (date.fromisoformat(order["date"]) - timedelta(days=days)).isoformat()
+
+
+async def approval_assignee(order: dict) -> int | None:
+    if order.get("assigned_to"):
+        return order["assigned_to"]
+    staff = await db.get_scheduled_florists(approval_day(order))
+    return staff[0]["id"] if len(staff) == 1 else None
+
+
+async def approvals_for_day(day: str, user: dict) -> list:
+    today = date.fromisoformat(day)
+    rows = await db.get_orders(str(today + timedelta(days=1)), str(today + timedelta(days=2)))
+    approvals = []
+    for order in rows:
+        if approval_day(order) != day:
+            continue
+        assignee = await approval_assignee(order)
+        if user["role"] != "director" and assignee != user["id"]:
+            continue
+        approvals.append({
+            "order_id": order["id"], "client": order["client"], "delivery_date": order["date"],
+            "type": order["type"], "assignee": assignee, "done": order.get("status", "new") != "new",
+        })
+    return approvals

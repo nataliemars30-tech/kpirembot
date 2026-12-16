@@ -130,10 +130,12 @@ async def calc_kpi(florist_id: int, year_month: str) -> dict:
                             max_heavy=max_heavy)
 
     # ── Обязательные задачи ──
-    custom_tasks = await db.get_month_custom_tasks(year_month, florist_id)
-    missed_mandatory = sum(1 for t in custom_tasks if t.get("status") == "missed_mandatory")
+    missed_mandatory = await db.get_mandatory_misses(year_month, florist_id)
     results["mandatory_tasks"] = dict(missed=missed_mandatory,
                                       failed=missed_mandatory > 0)
+
+    missed_tasks = await db.get_rollover_misses(year_month, florist_id)
+    results["unfinished_tasks"] = dict(missed=missed_tasks, failed=missed_tasks > 0)
 
     kpi_passed = not any(v["failed"] for v in results.values())
     stats = await db.get_points_stats(year_month, florist_id)
@@ -211,6 +213,9 @@ def format_kpi(florist_name: str, kpi_data: dict, custom_stats: str = "") -> str
     m = c.get("mandatory_tasks")
     if m and m["missed"]:
         lines.append(f"🔴 Обязательные задачи: просрочено {m['missed']} — минус в KPI")
+    ordinary = c.get("unfinished_tasks")
+    if ordinary and ordinary["missed"]:
+        lines.append(f"Невыполненные задачи: {ordinary['missed']} — минус в KPI")
     if kpi_data.get("late_fine"):
         overall += f"\n❗ Штраф за опоздания: —{kpi_data['late_fine']:,} ₽".replace(",", " ")
     lines.append(f"{'—' * 16}\n{overall}")

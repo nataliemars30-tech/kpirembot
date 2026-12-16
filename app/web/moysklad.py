@@ -118,14 +118,14 @@ def shipment_points(kopecks: int | float) -> float:
 
 def estimated_minutes(kopecks: int) -> int:
     if kopecks < 200_000:
-        return 20
+        return 15
     if kopecks < 400_000:
-        return 25
-    if kopecks < 1_000_000:
         return 30
+    if kopecks < 1_000_000:
+        return 60
     if kopecks < 2_000_000:
-        return 40
-    return 45
+        return 120
+    return (kopecks // 1_000_000) * 60
 
 
 def channel_name(item: dict) -> str | None:
@@ -265,5 +265,28 @@ def shipment_router(current_user, registered_user) -> APIRouter:
             "discount_pct": item.get("discount"),
         } for item in payload["rows"]]
         return _page(payload, rows, limit, offset)
+
+    @router.get("/inventory/{section}", dependencies=[Depends(require_director)])
+    async def inventory(section: str, offset: int = Query(0, ge=0)):
+        if section == "low":
+            filter_value = "stockMode=underMinimum;quantityMode=all"
+        elif section == "display":
+            folder = os.environ.get("MOYSKLAD_DISPLAY_FOLDER_ID", "").strip()
+            try:
+                folder = str(UUID(folder))
+            except ValueError:
+                raise HTTPException(503, "Нужно указать группу готовых товаров в МойСклад")
+            filter_value = f"productFolder={API_ROOT}entity/productfolder/{folder};quantityMode=positiveOnly"
+        else:
+            raise HTTPException(404, "Раздел остатков не найден")
+        limit = 30
+        result = await _read_collection("report/stock/all", {
+            "filter": filter_value, "offset": offset, "limit": limit,
+        })
+        rows = [{
+            "name": item.get("name"), "stock": item.get("stock"),
+            "available": item.get("quantity"), "reserved": item.get("reserve"),
+        } for item in result["rows"]]
+        return _page(result, rows, limit, offset)
 
     return router

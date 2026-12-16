@@ -442,31 +442,30 @@ function taskCardHtml(t) {
   const urgency = urgencyOf(t);
   const person = (ME.florists || []).find(f => f.id === t.florist_id)?.name ||
     (t.florist_id === ME.id ? "Мои" : t.florist_name);
-  const repeat = t.template_id ? `<span class="task-repeat" title="Повторяющаяся задача">↻</span>` : "";
-  const points = t.points ? `<span class="task-meta-plain">+${fmt(t.points)} б.</span>` : "";
+  const label = { "urg-today": "🔥 Сегодня", "urg-imp": "📌 Важно", "urg-win": "🌿 Окно" }[urgency.cls] || urgency.label;
+  const points = t.points ? `${t.points > 0 ? "+" : ""}${fmt(t.points)} б.` : "";
+  const transfer = t.carried > 0
+    ? `перенос ${fmt(t.carried)}${t.move_limit != null ? "/" + fmt(t.move_limit) : ""}` : "";
   return `
-    <div class="task-item task-tone-${taskCardColor(t)} ${t.done ? "done" : ""}" data-taskmodal="${t.id}">
+    <div class="task-item day-task-card ${t.done ? "done" : ""}" data-taskmodal="${t.id}">
       <div class="task-row-1">
         <time class="task-time">${esc(t.scheduled_time)}</time>
-        <div class="task-name">${esc(t.title)}${repeat}</div>
+        <div class="task-name">${esc(t.title)}${t.mandatory ? ' <span class="card-base">БАЗА</span>' : ""}</div>
+        <span class="card-points">${points}</span>
         <button class="check-btn ${t.done ? "checked" : ""}" data-toggle="${t.id}"
           aria-label="${t.done ? "Задача выполнена" : "Отметить выполненной"}"
           aria-pressed="${t.done}">${t.done ? "✓" : ""}</button>
       </div>
       <div class="task-row-2">
-        <div class="task-tags">
-          ${t.from_yesterday ? '<span class="task-pill task-rollover">Вчерашняя задача</span>' : ""}
-          ${t.needs_assignee ? '<span class="task-pill">Нужен исполнитель</span>' : ""}
-          ${t.mandatory ? '<span class="task-pill task-base">База</span>' :
-            `<span class="badge-urg ${urgency.cls}">${urgency.label}</span>`}
-          ${t.repeat_days ? `<span class="task-pill">Повтор · ${fmt(t.repeat_days)} дн.</span>` : t.template_id ? '<span class="task-pill">Повтор</span>' : ""}
-          ${person ? `<span class="task-pill">${esc(person)}</span>` : ""}
-          ${points}
-          ${t.visibility === "private" ? '<span class="task-meta-plain">Только мне</span>' : ""}
-          ${t.carried > 0 ? `<span class="carry-note">перенос ${t.carried}/1</span>` : ""}
-        </div>
-        ${t.require_photo ? '<span class="task-pill task-photo">📷 Фотоотчёт</span>' : ""}
+        <span class="badge-urg ${urgency.cls}">${label}</span>
+        <span class="card-person" title="${esc(person || "")}">${esc(person || "—")}</span>
+        <span class="card-visibility">${t.visibility === "private" ? "Только мне" : "Видно всем"}</span>
+        <span class="card-tail">${[transfer, t.require_photo ? "📷 Фото" : ""].filter(Boolean).join(" · ")}</span>
       </div>
+      ${t.from_yesterday || t.needs_assignee ? `<div class="day-task-notes">
+        ${t.from_yesterday ? "Вчерашняя задача" : ""}${t.from_yesterday && t.needs_assignee ? " · " : ""}
+        ${t.needs_assignee ? "Нужен исполнитель" : ""}
+      </div>` : ""}
     </div>`;
 }
 

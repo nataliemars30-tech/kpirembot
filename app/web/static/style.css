@@ -373,3 +373,26 @@ button.shipment-row { cursor: pointer; }
 .order-client, .task-name, .section-title { font-weight:600; }
 .bonus-steps-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:5px 9px; }
 .bonus-steps-grid .step-row { min-width:0; align-items:flex-start; font-size:11px; }
+
+.day-task-card .task-row-1 { grid-template-columns:auto minmax(0,1fr) max-content 24px; align-items:center; gap:10px; }
+.day-task-card .task-time { font-size:16px; font-weight:600; letter-spacing:0; }
+.day-task-card .task-name { font-size:15px; font-weight:500; line-height:1.35; letter-spacing:0; }
+.day-task-card .card-base {
+  display:inline-grid; place-items:center; vertical-align:1px; white-space:nowrap; margin-left:4px;
+  min-height:15px; padding:0 5px; border:1px solid #cbbca4; border-radius:20px;
+  background:#efe5d4; color:#554735; font-size:9px; font-weight:600; letter-spacing:.045em; line-height:1;
+}
+.day-task-card .task-row-2 { grid-template-columns:72px 56px minmax(0,1fr) max-content; align-items:center; gap:8px; }
+.day-task-card .badge-urg { box-sizing:border-box; width:100%; padding-inline:3px; text-align:center; white-space:nowrap; }
+.day-task-card .urg-today { background:#fbe4e2; color:#812d30; border-color:transparent; }
+.day-task-card .urg-win { background:#e1efda; color:#315737; border-color:transparent; }
+.day-task-card .urg-imp { background:#f8e6ab; color:#6d4d13; border-color:transparent; }
+.day-task-card .card-person { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:500; }
+.day-task-card .card-points,.day-task-card .card-tail { color:var(--muted); font-size:11px; white-space:nowrap; }
+.day-task-card .card-visibility,.day-task-notes { color:var(--muted); }
+.day-task-notes { font-size:11px; margin-top:5px; }
+.day-task-card .card-tail { max-width:110px; white-space:normal; text-align:right; }
+@media (max-width:350px) {
+  .day-task-card .task-row-2 { grid-template-columns:65px 52px minmax(0,1fr) max-content; gap:5px; }
+  .day-task-card .card-tail { max-width:82px; font-size:10px; }
+}

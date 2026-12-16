@@ -121,7 +121,7 @@ function closeModal() { document.getElementById("modalBackdrop").classList.remov
 
 function renderHeader() {
   document.getElementById("currentDateLabel").textContent =
-    dayLabel((state.tab === "calendar" ? state.calendarDay : state.tab === "orders" ? state.ordersDay : state.selectedDay) || ME.today);
+    dayLabel(ME.today || state.selectedDay);
   document.getElementById("on-shift").textContent =
     ME.on_shift?.length ? "На смене: " + ME.on_shift.join(", ") : "Смена не открыта";
 
@@ -245,8 +245,9 @@ async function renderDay(version = state.viewVersion) {
   if (version !== state.viewVersion) return;
   container.innerHTML = `
     <div style="display:flex;justify-content:space-between;margin-bottom:10px;">
-      <button class="btn-secondary" onclick="shiftDay(-1)">‹ ${esc(shortDay(addDays(ds, -1)))}</button>
-      <button class="btn-secondary" onclick="shiftDay(1)">${esc(shortDay(addDays(ds, 1)))} ›</button>
+      <button class="btn-secondary day-arrow" aria-label="Предыдущий день" onclick="shiftDay(-1)">‹</button>
+      <strong class="day-selected-date">${esc(dayLabel(ds))}</strong>
+      <button class="btn-secondary day-arrow" aria-label="Следующий день" onclick="shiftDay(1)">›</button>
     </div>
     ${tiles}
     ${shiftHtml}
@@ -1582,7 +1583,9 @@ document.getElementById("navAdd").addEventListener("click", () => {
 document.getElementById("bottomNav").addEventListener("click", e => {
   const btn = e.target.closest(".nav-btn");
   if (!btn) return;
-  state.tab = btn.dataset.tab;
+  const nextTab = btn.dataset.tab;
+  if (nextTab === "day" && state.tab === "day") state.selectedDay = ME.today;
+  state.tab = nextTab;
   render();
 });
 document.getElementById("modalBackdrop").addEventListener("click", e => {

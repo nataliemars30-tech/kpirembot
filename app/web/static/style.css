@@ -403,3 +403,6 @@ button.shipment-row { cursor: pointer; }
 .task-form-flag input { width: 23px; height: 23px; }
 .task-form-actions { position: sticky; bottom: -16px; background: #fffaf1; padding: 10px 0 max(12px, env(safe-area-inset-bottom)); z-index: 1; }
 .task-form-actions button { min-height: 46px; flex: 1; }
+
+.day-arrow { min-width: 46px; min-height: 44px; font-size: 24px; padding: 6px 12px; }
+.day-selected-date { align-self: center; font-size: 16px; font-weight: 600; }

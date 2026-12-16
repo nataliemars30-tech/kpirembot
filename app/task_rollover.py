@@ -44,11 +44,11 @@ async def roll_unfinished_tasks(current: date) -> int:
                     INSERT INTO tasks (
                         type,assigned_to,date,scheduled_time,title,created_by,difficulty,mandatory,require_photo,
                         kind,category,points,assign_mode,duration_min,visibility,carried,reminder_minutes,
-                        attachment_id,urgency,card_color,duration_scored,rollover_from,status
+                        attachment_id,urgency,card_color,duration_scored,comment,rollover_from,status
                     )
                     SELECT type,$2,$3,scheduled_time,title,created_by,difficulty,mandatory,require_photo,
                         kind,category,points,assign_mode,duration_min,visibility,carried,reminder_minutes,
-                        attachment_id,urgency,card_color,duration_scored,id,'pending'
+                        attachment_id,urgency,card_color,duration_scored,comment,id,'pending'
                     FROM tasks WHERE id=$1 ON CONFLICT (rollover_from) DO NOTHING
                 """, task["id"], assignee, next_day)
                 await conn.execute("""

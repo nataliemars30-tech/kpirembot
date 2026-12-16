@@ -255,7 +255,6 @@ async function renderDay(version = state.viewVersion) {
     ${notificationTest && !fid ? notificationTestCard(notificationTest) : ""}
     <div class="section-head">
       <div class="section-title">Задачи</div>
-      ${ME.role === "director" ? `<button class="btn-primary" onclick="openNewTaskModal('${ds}')">+ Задача</button>` : ""}
     </div>
     ${tasksHtml}
     ${!testMode && ME.role === "director" &&
@@ -308,7 +307,7 @@ function shiftReportCard(report) {
 }
 
 function approvalCard(order) {
-  return `<div class="task-item task-tone-${order.type === "wedding" ? "pink" : "blue"} ${order.done ? "done" : ""}">
+  return `<div class="task-item task-tone-${"pink"} ${order.done ? "done" : ""}">
     <div class="task-name">${order.type === "wedding" ? "Свадебный" : "Обычный"} · ${esc(order.client)}</div>
     <div class="task-row-2"><span>Согласовать заказ · выдача ${esc(shortDay(order.delivery_date))}
       ${order.assignee ? "" : " · назначьте флориста"}</span>
@@ -415,13 +414,13 @@ function shiftDay(n) {
 }
 
 const TASK_CATEGORIES = {
-  "открытие": { label: "Открытие", color: "pink" },
+  "открытие": { label: "Открытие", color: "neutral" },
   "витрина": { label: "Витрина", color: "yellow" },
   "уход": { label: "Уход за цветами", color: "blue" },
   "поставка": { label: "Поставка", color: "green" },
 };
 
-const tColors = ["pink", "yellow", "blue", "green", "neutral"];
+const tColors = ["yellow", "blue", "green", "neutral"];
 
 function taskCardColor(task) {
   const category = String(task.category || "").toLowerCase();
@@ -431,7 +430,7 @@ function taskCardColor(task) {
   }
   if (Object.hasOwn(TASK_CATEGORIES, category)) return TASK_CATEGORIES[category].color;
   const title = task.title.toLowerCase();
-  if (/топ[\s‑–-]*18/.test(title)) return "pink";
+  if (/топ[\s‑–-]*18/.test(title)) return "yellow";
   if (title.includes("витрин")) return "yellow";
   if (/вод[аыуе]|стебл/.test(title)) return "blue";
   if (title.includes("поставк")) return "green";
@@ -1024,24 +1023,43 @@ function assigneeOptions(current) {
   return opts;
 }
 
+function taskDuration(prefix, minutes = 30) {
+  const options = [15, 30, 45, 60, 90, 120];
+  const custom = !options.includes(minutes);
+  return `<div class="field"><label for="${prefix}DurPreset">Длительность</label>
+    <select id="${prefix}DurPreset" onchange="this.nextElementSibling.hidden = this.value !== 'custom'">
+      ${options.map(n => `<option value="${n}" ${n === minutes ? "selected" : ""}>${n} мин</option>`).join("")}
+      <option value="custom" ${custom ? "selected" : ""}>Другая…</option>
+    </select>
+    <input id="${prefix}Dur" aria-label="Длительность в минутах" type="number" min="1" max="660" value="${minutes}" ${custom ? "" : "hidden"}>
+  </div>`;
+}
+
+function readTaskDuration(prefix) {
+  const preset = document.getElementById(prefix + "DurPreset").value;
+  return Number(preset === "custom" ? document.getElementById(prefix + "Dur").value : preset);
+}
+
+const taskCloseButton = '<button type="button" class="task-form-close" aria-label="Закрыть" onclick="closeModal()">×</button>';
+
 function openTaskModal(id) {
   let t = state.tab === "day" ? state.tasks.find(x => x.id === Number(id) && x.date === state.selectedDay) : null;
   const build = () => {
     if (!t) return;
     if (ME.role !== "director") {
       openModal(`<div class="form-hero form-edit"><h2>${esc(t.title)}</h2>
-        <p>${esc(shortDay(t.date))} · ${esc(t.scheduled_time)}</p></div>${taskDetailsButtons(t)}`);
+        <p>${esc(shortDay(t.date))} · ${esc(t.scheduled_time)}</p></div>
+        ${t.comment ? `<div class="field"><label>Комментарий</label><p class="task-comment">${esc(t.comment)}</p></div>` : ""}${taskDetailsButtons(t)}`);
       return;
     }
     openModal(`
-    <div class="form-hero form-edit"><h2>Редактирование задачи</h2><p>${esc(t.title)}</p></div>
+    <div class="form-hero form-edit task-form-head">${taskCloseButton}<h2>Редактирование задачи</h2><p>${esc(t.title)}</p></div>
     <div class="field"><label>Название</label><input id="edTTitle" value="${esc(t.title)}" /></div>
     <div class="shift-top-grid">
       <div class="field"><label>Дата</label><input id="edTDate" type="date" value="${t.date}" /></div>
       <div class="field"><label>Время</label><input id="edTTime" type="time" value="${t.scheduled_time}" /></div>
     </div>
-    <div class="field"><label for="edTDur">Длительность (мин)</label>
-      <input id="edTDur" type="number" min="1" max="660" value="${t.duration_min}" /></div>
+    ${taskDuration("edT", t.duration_min)}
     <div class="shift-top-grid">
       <div class="field"><label>Исполнитель</label><select id="edTAssignee">${assigneeOptions(t.florist_id)}</select></div>
       <div class="field"><label>Видимость</label>
@@ -1053,20 +1071,16 @@ function openTaskModal(id) {
     </div>
     <div class="shift-top-grid">
       <div class="field"><label for="edTUrg">Срочность</label><select id="edTUrg">
-        ${Object.entries({today:"Сегодня",important:"Важно",window:"Окно"}).map(([v,label]) =>
+        ${Object.entries({today:"🔥 Сегодня",important:"📌 Важно",window:"🌿 Окно"}).map(([v,label]) =>
           `<option value="${v}" ${(t.urgency || "important")===v?"selected":""}>${label}</option>`).join("")}
       </select></div>
       <div class="field"><label for="edTColor">Цвет карточки</label><select id="edTColor">
-        ${Object.entries({"":"По категории",pink:"Розовый",yellow:"Жёлтый",blue:"Голубой",green:"Зелёный",neutral:"Нейтральный"}).map(([v,label]) =>
+        ${Object.entries({"":"Автоматически",yellow:"Жёлтый",blue:"Голубой",green:"Зелёный",neutral:"Нейтральный"}).map(([v,label]) =>
           `<option value="${v}" ${(t.card_color || "")===v?"selected":""}>${label}</option>`).join("")}
       </select></div>
     </div>
-    <div class="field"><label for="edTCategory">Категория</label><select id="edTCategory">
-      ${Object.entries({"общее":{label:"Общая"},...TASK_CATEGORIES}).map(([v, item]) =>
-        `<option value="${esc(v)}" ${t.category===v?"selected":""}>${esc(item.label)}</option>`).join("")}
-    </select></div>
-    <label class="flag"><input id="edTBase" type="checkbox" ${t.mandatory?"checked":""}> База</label>
-    <label class="flag"><input id="edTRequirePhoto" type="checkbox" ${t.require_photo?"checked":""}> Обязательное фото</label>
+    <label class="flag task-form-flag"><input id="edTBase" type="checkbox" ${t.mandatory?"checked":""}> База</label>
+    <label class="flag task-form-flag"><input id="edTRequirePhoto" type="checkbox" ${t.require_photo?"checked":""}> Обязательное фото</label>
     <div class="field"><label for="edTRepeat">Повтор</label><select id="edTRepeat"
       onchange="document.getElementById('edTIntervalField').hidden = this.value !== 'interval'">
       ${t.template_id ? '<option value="keep" selected>Сохранить текущий повтор</option>' : ""}
@@ -1075,16 +1089,19 @@ function openTaskModal(id) {
     </select></div>
     <div class="field" id="edTIntervalField" hidden><label for="edTInterval">Каждые сколько дней</label>
       <input id="edTInterval" type="number" min="1" max="365" value="${t.repeat_days || 2}"></div>
+    <div class="field"><label for="edTComment">Комментарий</label><textarea id="edTComment" maxlength="2000">${esc(t.comment || "")}</textarea></div>
     ${reminderFields("edT", t.reminder_minutes)}
     <div class="field"><label for="edTPhoto">${t.has_attachment ? "Заменить фото" : "Прикрепить фото"}</label>
       <input id="edTPhoto" type="file" accept="image/jpeg,image/png,image/webp"></div>
-    <div class="modal-actions">
+    <div class="task-detail-links">
       ${t.move_limit === null || (t.carried || 0) < t.move_limit ? `<button class="btn-secondary" onclick="moveTaskTomorrow(${t.id})">На завтра</button>` : ""}
-      <button class="btn-secondary" onclick="closeModal()">Отмена</button>
-      <button class="btn-primary" onclick="saveTaskEdit(${t.id}, ${t.reminder_minutes !== null})">Сохранить</button>
+      <button class="btn-danger" id="deleteTaskButton">Удалить задачу</button>
     </div>
     ${taskDetailsButtons(t)}
-    <button class="btn-danger" id="deleteTaskButton">Удалить задачу</button>`);
+    <div class="modal-actions task-form-actions">
+      <button class="btn-secondary" onclick="closeModal()">Отмена</button>
+      <button class="btn-primary" onclick="saveTaskEdit(${t.id}, ${t.reminder_minutes !== null})">Сохранить</button>
+    </div>`);
     document.getElementById("deleteTaskButton").onclick = () => confirmTaskDeletion(t);
   };
   if (t) return build();
@@ -1115,7 +1132,7 @@ async function openTaskPhoto(id) {
 async function openTaskHistory(id) {
   try {
     const {history} = await api(`/api/tasks/${id}/history`);
-    const labels = {title:"Название", date:"Дата", scheduled_time:"Время", duration_min:"Длительность", assigned_to:"Исполнитель",
+    const labels = {title:"Название", comment:"Комментарий", date:"Дата", scheduled_time:"Время", duration_min:"Длительность", assigned_to:"Исполнитель",
       status:"Статус", visibility:"Видимость", reminder_minutes:"Напоминания", attachment_id:"Фото", difficulty:"Срочность",
       mandatory:"Обязательная", snoozed_until:"Отложена до"};
     const values = {pending:"К выполнению", done:"Выполнено", submitted:"Фото отправлено", rated:"Оценено",
@@ -1133,23 +1150,25 @@ async function openTaskHistory(id) {
 
 function confirmTaskDeletion(task) {
   openModal(`<div class="section-title">Удалить «${esc(task.title)}»?</div>
-    <div class="summary-stat-label">${esc(shortDay(task.date))} · ${esc(task.scheduled_time)}${task.template_id ? " · Только эта дата" : ""}</div>
+    <div class="summary-stat-label">${esc(shortDay(task.date))} · ${esc(task.scheduled_time)}</div>
     <div class="modal-actions">
       <button class="btn-secondary" onclick="closeModal()">Отмена</button>
-      <button class="btn-danger" id="confirmTaskDeletion">Удалить</button>
+      <button class="btn-danger" id="confirmTaskDeletion">${task.template_id ? "Удалить только эту" : "Удалить"}</button>
+      ${task.template_id ? '<button class="btn-danger" id="confirmSeriesDeletion">Удалить эту и все следующие</button>' : ""}
     </div>`);
-  const button = document.getElementById("confirmTaskDeletion");
-  button.onclick = async () => {
-    button.disabled = true;
+  const buttons = ["confirmTaskDeletion", "confirmSeriesDeletion"].map(id => document.getElementById(id)).filter(Boolean);
+  const remove = async (following) => {
+    buttons.forEach(button => button.disabled = true);
     try {
-      await api(`/api/tasks/${task.id}`, { method: "DELETE" });
+      await api(`/api/tasks/${task.id}${following ? "?following=true" : ""}`, { method: "DELETE" });
       closeModal();
       render();
     } catch (e) {
       tg?.showAlert?.(e.message);
-      button.disabled = false;
+      buttons.forEach(button => button.disabled = false);
     }
   };
+  buttons.forEach((button, index) => button.onclick = () => remove(index === 1));
 }
 
 async function saveTaskEdit(id, explicitReminders) {
@@ -1159,10 +1178,10 @@ async function saveTaskEdit(id, explicitReminders) {
       title: document.getElementById("edTTitle").value,
       date: document.getElementById("edTDate").value,
       scheduled_time: document.getElementById("edTTime").value,
-      duration_min: Number(document.getElementById("edTDur").value),
+      duration_min: readTaskDuration("edT"),
       urgency: document.getElementById("edTUrg").value,
       card_color: document.getElementById("edTColor").value || null,
-      category: document.getElementById("edTCategory").value,
+      comment: document.getElementById("edTComment").value,
       mandatory: document.getElementById("edTBase").checked,
       require_photo: document.getElementById("edTRequirePhoto").checked,
       ...(repeat === "keep" ? {} : {recurrence: repeat ? {
@@ -1229,17 +1248,17 @@ function readTaskPhoto(id) {
 function openNewTaskModal(ds) {
   if (ME.role !== "director") return;
   openModal(`
-    <div class="form-hero"><h2>Новая задача</h2></div>
+    <div class="form-hero task-form-head">${taskCloseButton}<h2>Новая задача</h2></div>
     <div class="field"><label>Название задачи</label><input id="nwTTitle" placeholder="Например: Проверить остатки ленты" /></div>
     <div class="shift-top-grid">
       <div class="field"><label>Дата</label><input id="nwTDate" type="date" value="${ds || state.selectedDay}" /></div>
       <div class="field"><label>Время</label><input id="nwTTime" type="time" value="15:00" /></div>
     </div>
     <div class="shift-top-grid">
-      <div class="field"><label>Длительность (мин)</label><input id="nwTDur" type="number" min="5" step="5" value="30" /></div>
+      ${taskDuration("nwT")}
       <div class="field"><label>Срочность</label>
         <select id="nwTUrg">
-          <option value="today">🔥 Сегодня !</option>
+          <option value="today">🔥 Сегодня</option>
           <option value="imp" selected>📌 Важно</option>
           <option value="win">🌿 Окно</option>
         </select>
@@ -1254,13 +1273,9 @@ function openNewTaskModal(ds) {
         </select>
       </div>
     </div>
-    <div class="field"><label for="nwTCategory">Категория</label><select id="nwTCategory">
-      <option value="общее">Общая</option>
-      ${Object.entries(TASK_CATEGORIES).map(([key, category]) => `<option value="${key}">${category.label}</option>`).join("")}
-    </select></div>
-    <div class="task-form-card"><label class="flag"><input id="nwTBase" type="checkbox" onchange="document.getElementById('nwTColorField').hidden = !this.checked"> База</label>
-      <div class="field" id="nwTColorField" hidden><label for="nwTColor">Цвет карточки</label><select id="nwTColor">
-        <option value="">По категории</option><option value="pink">Розовый</option><option value="yellow">Жёлтый</option><option value="blue">Голубой</option><option value="green">Зелёный</option><option value="neutral">Нейтральный</option>
+    <div class="task-form-card"><label class="flag task-form-flag"><input id="nwTBase" type="checkbox"> База</label>
+      <div class="field" id="nwTColorField"><label for="nwTColor">Цвет карточки</label><select id="nwTColor">
+        <option value="">Автоматически</option><option value="yellow">Жёлтый</option><option value="blue">Голубой</option><option value="green">Зелёный</option><option value="neutral">Нейтральный</option>
       </select></div>
     </div>
     <div class="field"><label for="nwTRepeat">Повтор</label><select id="nwTRepeat" onchange="document.getElementById('nwTIntervalField').hidden = this.value !== 'interval'">
@@ -1271,10 +1286,12 @@ function openNewTaskModal(ds) {
     </select></div>
     <div class="field" id="nwTIntervalField" hidden><label for="nwTInterval">Каждые сколько дней</label>
       <input id="nwTInterval" type="number" min="1" max="365" value="2"></div>
+    <div class="field"><label for="nwTComment">Комментарий</label><textarea id="nwTComment" maxlength="2000"></textarea></div>
+    <label class="flag task-form-flag"><input id="nwTRequirePhoto" type="checkbox"> Обязательное фото</label>
     ${reminderFields("nwT")}
     <div class="field"><label for="nwTPhoto">Прикрепить фото</label>
       <input id="nwTPhoto" type="file" accept="image/jpeg,image/png,image/webp"></div>
-    <div class="modal-actions">
+    <div class="modal-actions task-form-actions">
       <button class="btn-secondary" onclick="closeModal()">Отмена</button>
       <button class="btn-primary" onclick="createTask(this)">Добавить</button>
     </div>`);
@@ -1287,12 +1304,13 @@ async function createTask(button) {
   const body = {
     kind: "custom",
     title,
-    category: document.getElementById("nwTCategory").value,
+    comment: document.getElementById("nwTComment").value,
     date: document.getElementById("nwTDate").value,
     scheduled_time: document.getElementById("nwTTime").value,
-    duration_min: parseInt(document.getElementById("nwTDur").value, 10) || 30,
+    duration_min: readTaskDuration("nwT"),
     visibility: document.getElementById("nwTVis").value,
     mandatory: document.getElementById("nwTBase").checked,
+    require_photo: document.getElementById("nwTRequirePhoto").checked,
     urgency: {today:"today",imp:"important",win:"window"}[urg],
     card_color: document.getElementById("nwTColor").value || null,
     difficulty: urg === "win" ? "light" : urg === "today" ? "hard" : "normal",

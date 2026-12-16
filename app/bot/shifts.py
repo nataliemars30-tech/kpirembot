@@ -18,13 +18,18 @@ FINISH_PROMPT = "Пришлите фото витрины. Можно отпра
 FRIDGE_PROMPT = "Пришлите фото холодильника. Можно отправить несколько фото или альбом, затем нажмите «Фото отправлены»."
 
 
-def keyboard(report=False):
-    rows = [[OPEN, CLOSE]]
+def keyboard(report=False, *, director=False, helper=False):
+    if director:
+        rows = [["/zadachi", "/zadacha"], ["/kpi", "/otchet"]]
+    elif helper:
+        rows = [["/zadachi", "/zadacha"], ["/pravila"]]
+    else:
+        rows = [[OPEN, CLOSE], ["/zadachi", "/moy_kpi"]]
     if report:
         rows.append([PHOTOS_DONE])
     if PUBLIC_URL.startswith("https://"):
         rows.append([KeyboardButton("📱 Открыть приложение", web_app=WebAppInfo(PUBLIC_URL))])
-    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
 
 async def employee(update):

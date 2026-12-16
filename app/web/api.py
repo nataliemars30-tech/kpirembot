@@ -70,6 +70,7 @@ def _task_json(t: dict) -> dict:
         "type": t["type"],
         "kind": k,
         "kind_label": _kind_label(t),
+        "comment": t.get("comment") or "",
         "category": t.get("category") or "общее",
         "title": t.get("title") or t["type"],
         "florist_id": t.get("assigned_to"),
@@ -337,11 +338,12 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         if urgency is not None and urgency not in ("today", "important", "window"):
             raise HTTPException(400, "Выберите срочность")
         card_color = payload.get("card_color")
-        if card_color is not None and card_color not in ("pink", "yellow", "blue", "green", "neutral"):
+        if card_color is not None and card_color not in ("yellow", "blue", "green", "neutral"):
             raise HTTPException(400, "Выберите цвет карточки")
         visibility = "private" if payload.get("visibility") == "private" else "all"
         reminder_minutes = task_reminders(payload) if "reminder_minutes" in payload else None
         recur = payload.get("recurrence")
+        comment = str(payload.get("comment") or "").strip()[:2000]
         if recur or kind == "standard":
             rec = recur or {}
             rtype = rec.get("type") or "daily"
@@ -366,7 +368,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             cfg["task"] = {"kind": "standard" if kind == "standard" or payload.get("mandatory") else "custom",
                            "created_by": u["id"], "duration_min": duration, "duration_scored": True, "visibility": visibility,
                            "difficulty": difficulty, "reminder_minutes": reminder_minutes,
-                           "urgency": urgency, "card_color": card_color,
+                           "urgency": urgency, "card_color": card_color, "comment": comment,
                            "attachment_id": await store_task_photo(payload.get("attachment"))}
             tid = await db.create_template(
                 title, payload.get("category") or "общее", rtype, cfg, time_s,
@@ -394,7 +396,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             assigned_to = scheduled[0]["id"]
         attachment = await store_task_photo(payload.get("attachment"))
         extra = dict(duration_min=duration, visibility=visibility, reminder_minutes=reminder_minutes,
-                     attachment_id=attachment, urgency=urgency, card_color=card_color)
+                     attachment_id=attachment, urgency=urgency, card_color=card_color, comment=comment)
         created = []
         for line in title.splitlines():
             line = line.strip()
@@ -456,11 +458,11 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         return {"history": history}
 
     @routes.delete("/api/tasks/{task_id}")
-    async def delete_task(task_id: int, user: WebAppUser = Depends(current_user)):
+    async def delete_task(task_id: int, following: bool = False, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         if u["role"] != "director":
             raise HTTPException(status_code=403, detail="Удаление доступно только директору")
-        if not await db.delete_task(task_id):
+        if not await db.delete_task(task_id, following=following):
             raise HTTPException(status_code=404, detail="Задача не найдена")
         return {"ok": True}
 
@@ -519,9 +521,11 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                     kw["duration_scored"] = True
             if payload.get("urgency") in ("today", "important", "window"):
                 kw["urgency"] = payload["urgency"]
+            if "comment" in payload:
+                kw["comment"] = str(payload["comment"] or "").strip()[:2000]
             if "card_color" in payload:
                 color = payload["card_color"]
-                if color not in (None, "pink", "yellow", "blue", "green", "neutral"):
+                if color not in (None, "yellow", "blue", "green", "neutral"):
                     raise HTTPException(400, "Выберите цвет карточки")
                 kw["card_color"] = color
             if payload.get("category"):
@@ -560,7 +564,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             config["weekdays"] = list(range(5))
         config["task"] = {key: task.get(key) for key in (
             "kind", "created_by", "duration_min", "duration_scored", "visibility", "difficulty", "reminder_minutes",
-            "urgency", "card_color", "attachment_id")}
+            "urgency", "card_color", "attachment_id", "comment")}
         config["task"]["attachment_id"] = str(task["attachment_id"]) if task.get("attachment_id") else None
         fields = dict(title=task["title"], category=task.get("category") or "общее", kind=kind,
                       scheduled_time=task["scheduled_time"], points=task["points"],
@@ -942,6 +946,9 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         rows = await db.get_tasks_between(first.isoformat(), last.isoformat(), fid)
         days: dict[str, list] = {}
         for t in rows:
+            # Hide the obsolete December calendar entries without changing KPI history.
+            if "2026-12-01" <= t["date"] <= "2026-12-16":
+                continue
             tj = _task_json(t)
             tj["overdue"] = _is_overdue(t)
             days.setdefault(t["date"], []).append(tj)

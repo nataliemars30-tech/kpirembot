@@ -92,7 +92,7 @@ class NotificationPilotTest(unittest.IsolatedAsyncioTestCase):
                     side_effect=lambda uid: {"id": uid + 100, "role": role}
                 )))
                 for name, result in (("get_day_tasks", []), ("get_points_stats", {"total": 0}),
-                                     ("get_standards_stats", {}), ("get_scheduled_florists", [])):
+                                     ("get_standards_stats", {}), ("get_scheduled_florists", []), ("get_orders", []), ("get_shift_summaries", [])):
                     patches.enter_context(patch.object(api.db, name, AsyncMock(return_value=result)))
                 day = await client.get("/api/tasks", params={"date": ds})
                 self.assertEqual(day.status_code, 200)

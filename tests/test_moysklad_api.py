@@ -86,8 +86,8 @@ class MoySkladAPITest(unittest.TestCase):
         for price, score in [(199999, .25), (200000, .5), (400000, 1),
                              (1000000, 2), (2000000, 2), (3700000, 3)]:
             self.assertEqual(moysklad.shipment_points(price), score)
-        for price, minutes in [(199999, 20), (200000, 25), (400000, 30),
-                               (1000000, 40), (2000000, 45)]:
+        for price, minutes in [(199999, 15), (200000, 30), (400000, 60),
+                               (1000000, 120), (2000000, 120), (3000000, 180)]:
             self.assertEqual(moysklad.estimated_minutes(price), minutes)
         self.assertEqual(moysklad.channel_name({"attributes": [
             {"name": "Канал продаж", "value": {"name": "Студия"}}

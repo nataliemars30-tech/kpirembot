@@ -96,6 +96,9 @@ function salesSyncNotice(status) {
 
 // назначение срочности карточки
 function urgencyOf(t) {
+  if (t.urgency === "today") return {label:"Сегодня",cls:"urg-today"};
+  if (t.urgency === "important") return {label:"Важно",cls:"urg-imp"};
+  if (t.urgency === "window") return {label:"Окно",cls:"urg-win"};
   if (t.kind === "adhoc") return { label: "⚡ Внеплан", cls: "urg-idea" };
   if (t.mandatory || t.overdue) return { label: "Сегодня !", cls: "urg-today" };
   if (t.difficulty === "light") return { label: "Окно", cls: "urg-win" };
@@ -151,14 +154,15 @@ function roleFloristId() {
 // ── Загрузка данных ───────────────────────────────────────
 
 async function loadDayData(ds, fid) {
-  const [data, salesData] = await Promise.all([
+  const [data, salesData, orderData] = await Promise.all([
     api(`/api/tasks?date=${ds}`),
     api(`/api/sales?date=${ds}`),
+    api(`/api/orders?date_from=${ds}&date_to=${ds}`),
   ]);
   const tasks = data.day_tasks.filter(t => ["standard", "custom", "project", "adhoc"].includes(t.kind));
   const sales = fid ? salesData.sales.filter(s => s.florist_id === fid)
     : state.role === "my" ? [] : salesData.sales;
-  return { ...data, tasks, sales, salesSync: salesData.sync };
+  return { ...data, tasks, sales, salesSync: salesData.sync, orders: orderData.orders.filter(order => order.date === ds) };
 }
 
 function loadStats(fid) {
@@ -171,7 +175,7 @@ async function renderDay(version = state.viewVersion) {
   const container = document.getElementById("viewContainer");
   const ds = state.selectedDay;
   const fid = roleFloristId();
-  const isFlorist = ME.role !== "director" || (fid && ME.florists.find(f => f.id === fid)?.shift_staff !== false);
+  const isFlorist = (ME.role !== "director" && ["Аня", "Кристина"].includes(ME.name)) || (fid && ME.florists.find(f => f.id === fid)?.shift_staff !== false);
 
   const data = await loadDayData(ds, fid);
   if (version !== state.viewVersion) return;
@@ -181,81 +185,62 @@ async function renderDay(version = state.viewVersion) {
   const isOff = isFlorist && !data.shift_ids?.includes(fid || ME.id);
   state.tasks = tasks;
   const sales = data.sales;
-  const doneCount = tasks.filter(t => t.done).length;
-  const pctDone = tasks.length ? Math.round((doneCount / tasks.length) * 100) : 0;
-  const taskMins = tasks.reduce((a, t) => a + (t.duration_min || 30), 0);
-  const salesMins = sales.reduce((a, sale) => a + (sale.minutes || 0), 0);
-  const salesPoints = sales.reduce((a, sale) => a + (sale.points || 0), 0);
-  const planHours = ((taskMins + salesMins) / 60).toFixed(1).replace(".0", "");
+  const approvals = (data.order_approvals || []).filter(order =>
+    state.role === "all" || ME.role !== "director" ||
+    order.assignee === (state.role === "my" ? ME.id : fid));
+  const doneCount = tasks.filter(t => t.done).length + approvals.filter(order => order.done).length;
+  const taskCount = tasks.length + approvals.length;
+  const salesMins = sales.reduce((total, sale) => total + (sale.minutes || 0), 0);
+  const daysOrders = data.orders;
+  const completedOrders = daysOrders.filter(order => order.status === "done").length;
+  const notDone = taskCount ? Math.round((taskCount - doneCount) * 100 / taskCount) : 0;
+  const tiles = `
+    <div class="day-metrics" aria-label="Показатели дня">
+      <div class="day-metric metric-tasks" data-flower="✳">
+        <span>Задачи</span><strong>${doneCount} из ${taskCount}</strong><small>выполнено за день</small>
+      </div>
+      <div class="day-metric metric-sales" data-flower="✿">
+        <span>Не выполнено</span><strong>${notDone}%</strong><small>задач за день</small>
+      </div>
+      <div class="day-metric metric-points" data-flower="✦">
+        <span>Заказы</span><strong>${completedOrders} из ${daysOrders.length}</strong><small>выполнено за день</small>
+      </div>
+    </div>`;
 
-  let headerHtml = "";
-  if (!isFlorist) {
-    headerHtml = `
-      <div class="card summary-compact">
-        <div>
-          <div class="summary-stat-label">Выполнено задач</div>
-          <div class="summary-stat-val">${doneCount} из ${tasks.length} (${pctDone}%)</div>
-        </div>
-        <div style="text-align:right">
-          <div class="summary-stat-label">План по времени</div>
-          <div class="summary-stat-val">${planHours} ч</div>
-        </div>
-      </div>`;
-  } else {
-    const shiftMins = isOff ? 0 : 660;
-    const breakMins = isOff ? 0 : 60;
-    const freeMins = Math.max(0, shiftMins - breakMins - taskMins - salesMins);
-    const overMins = Math.max(0, breakMins + taskMins + salesMins - shiftMins);
-    const percentBase = Math.max(1, shiftMins, taskMins + salesMins + breakMins);
-    const pct = minutes => minutes / percentBase * 100;
-    const showLocalList = ME.role !== "director" || data.salesSync === "test" ||
-      data.salesSync === "unconfigured" || isOff;
+  const isOffice = !isFlorist;
+  const shiftTasks = state.role === "all" && ME.role === "director"
+    ? tasks.filter(task => task.florist_id === ME.id) : tasks;
+  const shiftTaskMins = shiftTasks.reduce((total, task) => total + (task.duration_min || 30), 0);
+  const shiftHtml = renderShiftTime(shiftTaskMins, isOffice ? 0 : salesMins, isOff);
 
-    headerHtml = `
-      <div class="card">
-        <div class="mini-box" style="margin-bottom:10px">
-          <div class="summary-stat-label">Выполнено задач${ds === ME.today ? " сегодня" : ""}</div>
-          <div class="summary-stat-val">${doneCount} из ${tasks.length} (${pctDone}%)</div>
-        </div>
-        <div class="shipments-head">
-          <strong>${isOff ? "Выходной по графику" : "Смена 11 ч"}</strong>
-          ${isOff ? "" : `<strong>${overMins ? "Сверх плана " + hoursAndMinutes(overMins) : "Свободно " + hoursAndMinutes(freeMins)}</strong>`}
-        </div>
-        <div class="shift-timeline-bar">
-          <div class="bar-tasks" style="width:${pct(taskMins)}%"></div>
-          <div class="bar-sales" style="width:${pct(salesMins)}%"></div>
-          <div class="bar-break" style="width:${pct(breakMins)}%"></div>
-        </div>
-        <div class="legend-inline">
-          <span class="legend-item"><span class="sq" style="background:var(--task-bar)"></span>Задачи · ${hoursAndMinutes(taskMins)}</span>
-          <span class="legend-item"><span class="sq" style="background:var(--sale-bar)"></span>Продажи · ${hoursAndMinutes(salesMins)}</span>
-          ${breakMins ? '<span class="legend-item"><span class="sq" style="background:var(--break-bar)"></span>Перерыв · 1 ч</span>' : ""}
-        </div>
-        ${sales.length ? `
-          <div class="summary-stat-label" style="margin-top:8px">Продажи за смену · ${fmt(salesPoints)} б. · время расчётное</div>
-          ${showLocalList ? sales.map(s => `
-            <div class="shipment-row"><span>${esc(s.kind)} №${esc(s.number)}<small>${esc(s.channel || "")}</small></span>
-              <span class="shipment-amount"><strong>${fmt(s.price)} ₽</strong><small>${hoursAndMinutes(s.minutes)}${s.points ? " · " + fmt(s.points) + " б." : ""}</small></span>
-            </div>`).join("") : ""}` : ""}
-        ${salesSyncNotice(data.salesSync)}
-      </div>`;
-  }
+  const showSalesList = isFlorist && (ME.role !== "director" || data.salesSync === "test" ||
+    data.salesSync === "unconfigured" || isOff);
+  const localSales = showSalesList && sales.length ? `
+    <div class="card">
+      <div class="summary-stat-label">Продажи за смену · время расчётное</div>
+      ${sales.map(s => `
+        <div class="shipment-row"><span class="shipment-origin"><strong class="shipment-channel">${esc(s.channel || "Канал не указан")}</strong><small>${esc(s.kind)} №${esc(s.number)}</small></span>
+          <span class="shipment-amount"><strong>${fmt(s.price)} ₽</strong><small>${hoursAndMinutes(s.minutes)}${s.points ? " · " + fmt(s.points) + " б." : ""}</small></span>
+        </div>`).join("")}
+    </div>` : "";
 
+  const pending = tasks.filter(task => !task.done);
+  const completed = tasks.filter(task => task.done);
   let tasksHtml = "";
-  if (!tasks.length) {
-    tasksHtml = `<div class="empty-state">${isOff ? "Выходной день — задач нет" : "На этот день задач нет"}</div>`;
-  } else if (ME.role === "director" && state.role === "all") {
-    const myTasks = tasks.filter(t => t.visibility === "private");
-    const teamTasks = tasks.filter(t => t.visibility !== "private");
-    if (myTasks.length) {
-      tasksHtml += `<div class="section-title" style="margin:6px 2px;">Мои задачи 🔒</div>` + myTasks.map(taskCardHtml).join("");
-    }
-    if (teamTasks.length) {
-      tasksHtml += `<div class="section-title" style="margin:10px 2px 6px;">Задачи команды</div>` + teamTasks.map(taskCardHtml).join("");
-    }
+  if (ME.role === "director" && state.role === "all") {
+    const myTasks = pending.filter(task => task.visibility === "private");
+    const teamTasks = pending.filter(task => task.visibility !== "private");
+    if (myTasks.length) tasksHtml += '<div class="section-title task-group">Мои задачи</div>' + myTasks.map(taskCardHtml).join("");
+    if (teamTasks.length) tasksHtml += '<div class="section-title task-group">Задачи команды</div>' + teamTasks.map(taskCardHtml).join("");
   } else {
-    tasksHtml = tasks.map(taskCardHtml).join("");
+    tasksHtml = pending.map(taskCardHtml).join("");
   }
+  tasksHtml += approvals.filter(order => !order.done).map(approvalCard).join("");
+  if (completed.length || approvals.some(order => order.done)) {
+    tasksHtml += '<div class="section-title task-group">Выполнено</div>' +
+      completed.map(taskCardHtml).join("") + approvals.filter(order => order.done).map(approvalCard).join("");
+  }
+  if (!tasksHtml) tasksHtml = `<div class="empty-state">${isOff ? "Выходной день — задач нет" : "На этот день задач нет"}</div>`;
 
   if (version !== state.viewVersion) return;
   container.innerHTML = `
@@ -263,11 +248,13 @@ async function renderDay(version = state.viewVersion) {
       <button class="btn-secondary" onclick="shiftDay(-1)">‹ ${esc(shortDay(addDays(ds, -1)))}</button>
       <button class="btn-secondary" onclick="shiftDay(1)">${esc(shortDay(addDays(ds, 1)))} ›</button>
     </div>
-    ${headerHtml}
-    ${!isFlorist ? salesSyncNotice(data.salesSync) : ""}
+    ${tiles}
+    ${shiftHtml}
+    ${localSales}
+    ${isFlorist ? salesSyncNotice(data.salesSync) : ""}
     ${notificationTest && !fid ? notificationTestCard(notificationTest) : ""}
     <div class="section-head">
-      <div class="section-title">Задачи · ${esc(shortDay(ds))}</div>
+      <div class="section-title">Задачи</div>
       ${ME.role === "director" ? `<button class="btn-primary" onclick="openNewTaskModal('${ds}')">+ Задача</button>` : ""}
     </div>
     ${tasksHtml}
@@ -285,6 +272,51 @@ async function renderDay(version = state.viewVersion) {
   container.querySelectorAll("[data-taskmodal]").forEach(elm => elm.onclick = () => openTaskModal(elm.dataset.taskmodal));
 }
 
+function renderShiftTime(taskMins, salesMins, isOff) {
+  const capacity = isOff ? 0 : 720;
+  const breakMins = isOff ? 0 : 60;
+  const occupied = taskMins + salesMins + breakMins;
+  const free = capacity - occupied;
+  const total = Math.max(occupied, capacity, 1);
+  const segments = [
+    { label: "Задачи", minutes: taskMins, css: "bar-tasks" },
+    { label: "Продажи", minutes: salesMins, css: "bar-sales" },
+    { label: "Перерыв", minutes: breakMins, css: "bar-break" },
+  ].filter(item => item.minutes > 0);
+  return `<div class="card day-shift">
+    <div class="shift-summary">
+      <strong>${isOff ? "Выходной по графику" : "Смена 12 ч"}</strong>
+      ${isOff ? "" : `<span>${free < 0 ? "Сверх плана " : "Свободно "}${hoursAndMinutes(Math.abs(free))}</span>`}
+    </div>
+    ${isOff ? "" : `<div class="day-plan">Занято ${hoursAndMinutes(occupied)} · включая перерыв 1 ч</div>`}
+    ${segments.length ? `<div class="shift-timeline-bar" role="img"
+      aria-label="${segments.map(item => item.label + ": " + hoursAndMinutes(item.minutes)).join(", ")}">
+      ${segments.map(item => `<div class="shift-segment ${item.css}"
+        style="flex-basis:${item.minutes / total * 100}%"
+        title="${item.label} · ${hoursAndMinutes(item.minutes)}"><span>${item.label}</span></div>`).join("")}
+    </div><div class="shift-legend">${segments.map(item => `<span>${item.label} · ${hoursAndMinutes(item.minutes)}</span>`).join("")}</div>` : ""}
+  </div>`;
+}
+
+function shiftReportCard(report) {
+  const opening = report.receipt_time ? `Открыта в ${esc(report.receipt_time)}${report.late_type ? " · опоздание" : ""}` : "Чек открытия ожидается";
+  const closing = report.closed_at ? `Закрыта в ${esc(report.closed_at)}${report.overtime_minutes ? " · переработка " + hoursAndMinutes(report.overtime_minutes) : ""}` : "Чек закрытия ожидается";
+  const photoReport = report.report_step === "done" ? "Фотоотчёт принят" : report.closed_at && report.report_step
+    ? `Фотоотчёт: холодильник ${report.fridge_count}, витрина ${report.display_count}` : "";
+  return `<div class="card shift-receipts"><strong>${esc(report.name)}</strong>
+    <div>${opening}</div><div>${closing}</div>${photoReport ? `<div>${photoReport}</div>` : ""}</div>`;
+}
+
+function approvalCard(order) {
+  return `<div class="task-item task-tone-${order.type === "wedding" ? "pink" : "blue"} ${order.done ? "done" : ""}">
+    <div class="task-name">${order.type === "wedding" ? "Свадебный" : "Обычный"} · ${esc(order.client)}</div>
+    <div class="task-row-2"><span>Согласовать заказ · выдача ${esc(shortDay(order.delivery_date))}
+      ${order.assignee ? "" : " · назначьте флориста"}</span>
+      ${order.done ? "<span>Согласовано</span>" :
+        `<button class="btn-secondary" onclick="changeOrderStatus(${order.order_id},'confirmed')">Согласовано</button>`}</div>
+  </div>`;
+}
+
 async function loadShipments(day, fid, accounted, offset = 0) {
   const panel = document.getElementById("shipmentPanel");
   if (!panel) return;
@@ -300,8 +332,10 @@ async function loadShipments(day, fid, accounted, offset = 0) {
       const note = !item.conducted ? " · Черновик" : !credit || credit.price !== item.sum_kopecks / 100
         ? " · Ожидает учёта" : !credit.florist_id ? " · Сотрудник не определён" : "";
       return `<button class="shipment-row" data-shipment-index="${index}">
-        <span>${esc(item.document_time?.slice(11, 16))} · №${esc(item.number)}
-          <small>${esc(item.channel || "Канал не указан")}${item.order_number ? " · Заказ №" + esc(item.order_number) : ""}${note}</small></span>
+        <span class="shipment-origin">
+          <span><strong class="shipment-time">${esc(item.document_time?.slice(11, 16) || "—")}</strong> <span>№${esc(item.number)}</span></span>
+          <small>${esc(item.channel || "Канал не указан")}${item.order_number ? " · Заказ №" + esc(item.order_number) : ""}${note}</small>
+        </span>
         <span class="shipment-amount"><strong>${fmt(item.sum_kopecks / 100)} ₽</strong><small>${fmt(item.points)} б.${item.minutes ? " · " + hoursAndMinutes(item.minutes) : ""}</small></span>
       </button>`;
     }).join("") : '<div class="summary-stat-label">На эту дату отгрузок нет.</div>');
@@ -326,8 +360,8 @@ function addPageButton(container, text, action) {
 }
 
 async function openShipment(shipment, offset = 0) {
-  openModal(`<div class="section-title">Отгрузка №${esc(shipment.number)}</div>
-    <div class="summary-stat-label">${esc(shipment.channel || "Канал не указан")}${shipment.order_number ? " · Заказ №" + esc(shipment.order_number) : ""} · ${fmt(shipment.points)} б.</div>
+  openModal(`<div class="section-title">${esc(shipment.channel || "Канал не указан")}</div>
+    <div class="shipment-detail-meta">Отгрузка №${esc(shipment.number)}${shipment.document_time ? " · " + esc(shipment.document_time.slice(11, 16)) : ""}${shipment.order_number ? " · Заказ №" + esc(shipment.order_number) : ""} · ${fmt(shipment.points)} б.</div>
     <div id="shipmentPositions" class="summary-stat-label">Загрузка…</div>
     <div class="modal-actions"><button class="btn-primary" onclick="closeModal()">Закрыть</button></div>`);
   const positions = document.getElementById("shipmentPositions");
@@ -380,28 +414,58 @@ function shiftDay(n) {
   render();
 }
 
-function taskCardHtml(t) {
-  const urg = urgencyOf(t);
-  const flName = (ME.florists || []).find(f => f.id === t.florist_id)?.name || (t.florist_id === ME.id ? "Мои" : "");
-  const photoMark = t.require_photo ? " · 📷 фото" : "";
-  const privMark = t.visibility === "private" ? " · 🔒 только мне" : "";
-  const carryText = t.carried > 0 ? `<span class="carry-note">перенос ${t.carried}/1</span>` : "";
-  const repeatMark = t.template_id ? `<span class="task-repeat" title="Повторяющаяся задача">↻</span>` : "";
-  const pts = t.points ? ` · ${t.points} б.` : "";
-  const clickable = `data-taskmodal="${t.id}"`;
+const TASK_CATEGORIES = {
+  "открытие": { label: "Открытие", color: "pink" },
+  "витрина": { label: "Витрина", color: "yellow" },
+  "уход": { label: "Уход за цветами", color: "blue" },
+  "поставка": { label: "Поставка", color: "green" },
+};
 
+const tColors = ["pink", "yellow", "blue", "green", "neutral"];
+
+function taskCardColor(task) {
+  const category = String(task.category || "").toLowerCase();
+  if (tColors.includes(task.card_color) && task.mandatory) return task.card_color;
+  if (!task.mandatory) {
+    return { "urg-today": "red", "urg-win": "green", "urg-imp": "yellow" }[urgencyOf(task).cls] || "neutral";
+  }
+  if (Object.hasOwn(TASK_CATEGORIES, category)) return TASK_CATEGORIES[category].color;
+  const title = task.title.toLowerCase();
+  if (/топ[\s‑–-]*18/.test(title)) return "pink";
+  if (title.includes("витрин")) return "yellow";
+  if (/вод[аыуе]|стебл/.test(title)) return "blue";
+  if (title.includes("поставк")) return "green";
+  return "neutral";
+}
+
+function taskCardHtml(t) {
+  const urgency = urgencyOf(t);
+  const person = (ME.florists || []).find(f => f.id === t.florist_id)?.name ||
+    (t.florist_id === ME.id ? "Мои" : t.florist_name);
+  const repeat = t.template_id ? `<span class="task-repeat" title="Повторяющаяся задача">↻</span>` : "";
+  const points = t.points ? `<span class="task-meta-plain">+${fmt(t.points)} б.</span>` : "";
   return `
-    <div class="task-item ${t.done ? "done" : ""}" ${clickable}>
+    <div class="task-item task-tone-${taskCardColor(t)} ${t.done ? "done" : ""}" data-taskmodal="${t.id}">
       <div class="task-row-1">
-        <button class="check-btn ${t.done ? "checked" : ""}" data-toggle="${t.id}">${t.done ? "✓" : ""}</button>
-        <div class="task-name">${esc(t.title)}${repeatMark}</div>
+        <time class="task-time">${esc(t.scheduled_time)}</time>
+        <div class="task-name">${esc(t.title)}${repeat}</div>
+        <button class="check-btn ${t.done ? "checked" : ""}" data-toggle="${t.id}"
+          aria-label="${t.done ? "Задача выполнена" : "Отметить выполненной"}"
+          aria-pressed="${t.done}">${t.done ? "✓" : ""}</button>
       </div>
       <div class="task-row-2">
         <div class="task-tags">
-          <span class="badge-urg ${urg.cls}">${urg.label}</span>
-          <span class="task-meta-plain">${t.scheduled_time} (${t.duration_min || 30} мин)${photoMark}${pts} · ${esc(flName)}${privMark}</span>
+          ${t.from_yesterday ? '<span class="task-pill task-rollover">Вчерашняя задача</span>' : ""}
+          ${t.needs_assignee ? '<span class="task-pill">Нужен исполнитель</span>' : ""}
+          ${t.mandatory ? '<span class="task-pill task-base">База</span>' :
+            `<span class="badge-urg ${urgency.cls}">${urgency.label}</span>`}
+          ${t.repeat_days ? `<span class="task-pill">Повтор · ${fmt(t.repeat_days)} дн.</span>` : t.template_id ? '<span class="task-pill">Повтор</span>' : ""}
+          ${person ? `<span class="task-pill">${esc(person)}</span>` : ""}
+          ${points}
+          ${t.visibility === "private" ? '<span class="task-meta-plain">Только мне</span>' : ""}
+          ${t.carried > 0 ? `<span class="carry-note">перенос ${t.carried}/1</span>` : ""}
         </div>
-        ${carryText}
+        ${t.require_photo ? '<span class="task-pill task-photo">📷 Фотоотчёт</span>' : ""}
       </div>
     </div>`;
 }
@@ -460,12 +524,11 @@ async function renderOrders(version) {
 
   container.innerHTML = `
     <div class="section-head">
-      <button class="btn-secondary" onclick="shiftOrderDay(-1)" aria-label="Предыдущий день">‹</button>
       <div class="section-title">Заказы · ${esc(shortDay(day))}</div>
-      <button class="btn-secondary" onclick="shiftOrderDay(1)" aria-label="Следующий день">›</button>
-      ${ME.role === "director" ? `<button class="btn-primary" onclick="openNewOrderModal('${day}')">+ Заказ</button>` : ""}
+      ${ME.role === "director" ? `<div class="order-tools"><button class="btn-secondary" onclick="openReminderImport()">Импорт</button><button class="btn-primary" onclick="openNewOrderModal('${day}')">+ Заказ</button></div>` : ""}
     </div>
-    <div class="kanban-track">
+    <label class="order-date-jump">Перейти к дате <input id="ordersDateJump" type="date" value="${esc(day)}"></label>
+    <div class="kanban-track" tabindex="0" aria-label="Заказы по дням">
       ${[from, day, to].map(ds => {
         const list = byDay[ds] || [];
         return `
@@ -479,9 +542,19 @@ async function renderOrders(version) {
       }).join("")}
     </div>`;
 
+  container.querySelector("#ordersDateJump").onchange = event => {
+    if (!event.target.value) return;
+    state.ordersDay = event.target.value;
+    render();
+  };
   const track = container.querySelector(".kanban-track");
   const stride = track.children[1].offsetLeft - track.children[0].offsetLeft;
   track.scrollLeft = stride;
+  track.onkeydown = event => {
+    if (event.target !== track || !["ArrowLeft","ArrowRight"].includes(event.key)) return;
+    event.preventDefault();
+    shiftOrderDay(event.key === "ArrowLeft" ? -1 : 1);
+  };
   let scrollTimer;
   track.addEventListener("scroll", () => {
     clearTimeout(scrollTimer);
@@ -526,11 +599,11 @@ function formatReminder(o) {
 function orderCardHtml(o) {
   const editable = ME.role === "director" ? `<span style="font-size:11px;color:var(--muted);">Изменить</span>` : "";
   return `
-    <div class="order-card" ${ME.role === "director" ? `data-order="${o.id}"` : ""}>
+    <div class="order-card order-${o.type === "wedding" ? "wedding" : "regular"}" ${ME.role === "director" ? `data-order="${o.id}"` : ""}>
       <div class="order-top">
         <div class="order-type">
           <span class="type-dot ${o.type === "wedding" ? "wedding" : "regular"}"></span>
-          <span>${esc(o.time)} · ${esc(o.type_label)}</span>
+          <span>${esc(o.time && o.end_time ? o.time + "–" + o.end_time : o.time ? o.time + " · конец уточняется" : "Время уточняется")} · ${esc(o.type_label)}</span>
         </div>
         ${editable}
       </div>
@@ -544,15 +617,34 @@ function orderCardHtml(o) {
             </div>`).join("")}
         </div>` : ""}
       ${o.composition ? `<div class="order-field"><strong>Состав:</strong> ${esc(o.composition)}</div>` : ""}
-      <div class="order-field"><strong>Открытка:</strong> ${o.has_card ? `✓ «${esc(o.card_text)}»` : "— без открытки"}</div>
-      ${o.call_note ? `<div class="order-field"><strong>Звонок:</strong> ${esc(o.call_note)}</div>` : ""}
+      ${o.type === "wedding" ? `<div class="order-field">Бутоньерка · ${o.boutonniere ? "Есть" : "Нет"}<br>Транспортировочный набор · ${o.transport_kit ? "Есть" : "Нет"}</div>` :
+        o.has_card ? `<div class="order-field order-card-note"><strong>Открытка</strong><br>${esc(o.card_text)}</div>` : ""}
       ${o.comment ? `<div class="order-field"><strong>Комментарий:</strong> ${esc(o.comment)}</div>` : ""}
-      <div class="order-fin">
-        <div class="fin-cell"><span>Сумма / бюджет</span><strong>${formatBudget(o)}</strong></div>
-        <div class="fin-cell"><span>Предоплата</span><strong>${fmt(o.prepaid)} ₽</strong></div>
-        <div class="fin-cell"><span>Остаток</span><strong>${formatReminder(o)}</strong></div>
+      <div class="order-workflow">
+        ${ME.role === "director" ? `<div class="order-status-buttons" aria-label="Статус заказа" onclick="event.stopPropagation()">
+          ${Object.entries(ORDER_STATES).map(([id,label]) => `<button type="button" class="order-status-chip" data-status="${id}"
+            aria-pressed="${(o.status || "new") === id}" onclick="changeOrderStatus(${o.id},'${id}',this)">${label}</button>`).join("")}</div>` :
+          `<span class="task-pill order-status">${ORDER_STATES[o.status] || "Новый"}</span>`}
       </div>
+      ${!(o.refs || []).length ? '<div class="order-field order-photo-empty">Фото пока нет</div>' : ""}
+      <div class="order-fin">
+        <div class="fin-cell"><span>Бюджет</span><strong>${formatBudget(o)}</strong></div>
+        <div class="fin-cell fin-prepaid"><span>Предоплата</span><strong>${fmt(o.prepaid)} ₽</strong></div>
+        <div class="fin-cell"><span>Остаток</span><strong>${o.balance_paid ? "Оплачен" : o.balance != null ? fmt(o.balance) + " ₽" : formatReminder(o)}</strong></div>
+      </div>
+      ${ME.role === "director" && !o.balance_paid ? `<button type="button" class="btn-secondary order-pay"
+        onclick="event.stopPropagation(); settleOrder(${o.id}, this)">Отметить остаток оплаченным</button>` : ""}
     </div>`;
+}
+
+async function settleOrder(id, button) {
+  button.disabled = true;
+  try {
+    await api(`/api/orders/${id}`, {method:"PUT", body:JSON.stringify({balance_paid:true})});
+    render();
+  } catch (error) {
+    (tg?.showAlert || window.alert)(error.message);
+  } finally { button.disabled = false; }
 }
 
 // ── ВИД: Календарь ────────────────────────────────────────
@@ -563,11 +655,22 @@ async function renderCalendar(version) {
   const fid = roleFloristId();
 
   const calendarPerson = fid || (ME.role !== "director" ? ME.id : null);
-  const shiftStaff = ME.role !== "director" || ME.florists.some(f => f.id === calendarPerson && f.shift_staff);
+  const shiftStaff = (ME.role !== "director" && ["Аня", "Кристина"].includes(ME.name)) || ME.florists.some(f => f.id === calendarPerson && f.shift_staff);
 
+  if (state.calendarMode === "year") {
+    const year = ds.slice(0, 4);
+    const months = Array.from({length: 12}, (_, index) => {
+      const month = String(index + 1).padStart(2, "0");
+      const label = new Date(`${year}-${month}-01T12:00:00`).toLocaleDateString("ru-RU", {month:"long"});
+      return `<button class="btn-secondary" onclick="selectCalendarMonth('${year}-${month}')">${esc(label)}</button>`;
+    }).join("");
+    container.innerHTML = `${calendarModes()}<label class="calendar-year">Год
+      <input type="number" min="1000" max="9999" value="${year}" onchange="selectCalendarYear(this)"></label>
+      <div class="calendar-year-grid">${months}</div>`;
+    return;
+  }
   if (state.calendarMode === "week") {
-    const dayOfWeek = new Date(ds + "T12:00:00").getDay();
-    const start = addDays(ds, -((dayOfWeek + 6) % 7));
+    const start = ds;
     const last = addDays(start, 6);
     const [month, lastMonth] = [start.slice(0, 7), last.slice(0, 7)];
     const [data, next, odata] = await Promise.all([
@@ -590,10 +693,7 @@ async function renderCalendar(version) {
       ${calendarNavigation()}
       <div class="cal-toolbar">
         <div class="section-title" style="margin:0">Неделя · ${esc(shortDay(start))} — ${esc(shortDay(last))}</div>
-        <div class="seg-switch">
-          <button class="seg-btn" onclick="setCalMode('month')">Месяц</button>
-          <button class="seg-btn active" onclick="setCalMode('week')">Неделя</button>
-        </div>
+        ${calendarModes()}
       </div>
       ${days.map(d => {
         const items = [];
@@ -601,12 +701,12 @@ async function renderCalendar(version) {
         (data.days[d] || []).filter(matchesTaskRole).forEach(t => {
           items.push({ kind: "task", id: t.id, time: t.scheduled_time, title: `${t.title}${t.template_id ? " ↻" : ""}`, done: t.done });
         });
-        items.sort((a, b) => a.time.localeCompare(b.time));
+        items.sort((a, b) => Number(a.done) - Number(b.done) || (a.time || "").localeCompare(b.time || ""));
+        const off = shiftStaff && !(data.shift_days[d] || []).includes(calendarPerson);
         return `
-          <div class="card" style="padding:10px;">
-            <div style="font-weight:700;font-size:13px;margin-bottom:6px;">${esc(shortDay(d))}${d === ME.today ? " · сегодня" : ""}
-              ${shiftStaff && calendarPerson && !data.shift_days[d]?.includes(calendarPerson)
-                ? '<span class="summary-stat-label"> · Выходной</span>' : ""}
+          <div class="card calendar-week-card">
+            <div class="calendar-date">${esc(shortDay(d))}${d === ME.today ? " · сегодня" : ""}
+              ${off ? '<span class="calendar-shift-label">Выходной</span>' : ""}
             </div>
             ${items.length ? items.map(it => `
               <div class="week-row ${it.kind === "order" ? "is-order" : ""} ${it.done ? "is-done" : ""}"
@@ -648,11 +748,8 @@ async function renderCalendar(version) {
   container.innerHTML = `
     ${calendarNavigation()}
     <div class="cal-toolbar">
-      <div class="section-title" style="margin:0">${first.toLocaleDateString("ru-RU", { month: "long", year: "numeric" })}</div>
-      <div class="seg-switch">
-        <button class="seg-btn active" onclick="setCalMode('month')">Месяц</button>
-        <button class="seg-btn" onclick="setCalMode('week')">Неделя</button>
-      </div>
+      <div class="section-title calendar-month-title">${first.toLocaleDateString("ru-RU", { month: "long", year: "numeric" })}</div>
+      ${calendarModes()}
     </div>
     <div class="legend-inline" style="margin-bottom:8px;">
       <span class="legend-item"><span class="load-dot load-low"></span>Свободно</span>
@@ -665,26 +762,26 @@ async function renderCalendar(version) {
       ${cells.map(d => {
         if (!d) return `<div class="cal-cell" style="background:#faf8f5;cursor:default;"></div>`;
         const dstr = `${ds.slice(0, 7)}-${String(d).padStart(2, "0")}`;
-        const off = shiftStaff && calendarPerson && !data.shift_days[dstr]?.includes(calendarPerson);
+        const off = shiftStaff && !(data.shift_days[dstr] || []).includes(calendarPerson);
         const dayTasks = (data.days[dstr] || []).filter(matchesTaskRole);
         const dayOrders = ordersByDay[dstr] || [];
         const score = dayTasks.length + dayOrders.length * 2;
         const load = score >= 4 ? "high" : score >= 2 ? "mid" : "low";
         const pills = [];
-        dayOrders.forEach(o => pills.push(`<div class="cal-pill order-pill">${esc(o.time)} ${esc(o.type_label)}</div>`));
+        dayOrders.forEach(o => pills.push(`<div class="cal-pill order-pill">${esc((o.type === "wedding" ? "Свад. " : "") + (o.last_name || o.client?.trim().split(/\s+/)[0] || "Заказ"))}</div>`));
         dayTasks.filter(t => !t.done).slice(0, 3).forEach(t => {
           const dimmed = t.template_id && dstr !== ME.today && !activeTopDay ? "dimmed" : "";
-          pills.push(`<div class="cal-pill ${dimmed}" title="${esc(t.title)}">${esc(t.title.split(" · ", 1)[0])}</div>`);
+          pills.push(`<div class="cal-pill task-tone-${taskCardColor(t)} ${dimmed}" title="${esc(t.title)}">${esc(t.title.split(" · ", 1)[0])}</div>`);
         });
         return `
-          <div class="cal-cell ${off ? "off-shift" : ""} ${ds === dstr ? "selected" : ""}" data-calday="${dstr}">
+          <button type="button" class="cal-cell ${off ? "off-shift" : ""} ${ds === dstr ? "selected" : ""}" data-calday="${dstr}"
+            aria-label="${esc(shortDay(dstr) + (off ? " · выходной" : ""))}">
             <div class="cal-cell-top">
               <span class="cal-day-num ${dstr === ME.today ? "today-circle" : ""}">${d}</span>
               <span class="load-dot load-${load}"></span>
             </div>
             ${pills.slice(0, 3).join("")}
-            ${pills.length > 3 ? `<div style="font-size:9px;color:var(--muted);">+${pills.length - 3}</div>` : ""}
-          </div>`;
+          </button>`;
       }).join("")}
     </div>
     <div class="section-head">
@@ -730,7 +827,7 @@ function renderDayEventsList(ds, monthData, ordersByDay) {
   (monthData.days[ds] || []).filter(matchesTaskRole).forEach(t => {
     items.push({ kind: "task", id: t.id, time: t.scheduled_time, title: `${t.title}${t.template_id ? " ↻" : ""}`, done: t.done });
   });
-  items.sort((a, b) => a.time.localeCompare(b.time));
+  items.sort((a, b) => Number(a.done) - Number(b.done) || (a.time || "").localeCompare(b.time || ""));
   if (!items.length) return `<div class="empty-state">Событий нет</div>`;
   return items.map(it => `
     <div class="week-row ${it.kind === "order" ? "is-order" : ""} ${it.done ? "is-done" : ""}" data-${it.kind}id="${it.id}">
@@ -739,7 +836,28 @@ function renderDayEventsList(ds, monthData, ordersByDay) {
     </div>`).join("");
 }
 
-function setCalMode(mode) { state.calendarMode = mode; render(); }
+function calendarModes() {
+  return `<div class="seg-switch">${Object.entries({month:"Месяц", week:"Неделя", year:"Год"}).map(([mode, label]) =>
+    `<button class="seg-btn ${state.calendarMode === mode ? "active" : ""}" onclick="setCalMode('${mode}')">${label}</button>`
+  ).join("")}</div>`;
+}
+
+function setCalMode(mode) {
+  if (mode === "week" && state.calendarMode !== "week") state.calendarDay = ME.today;
+  state.calendarMode = mode;
+  render();
+}
+
+function selectCalendarMonth(month) {
+  state.calendarDay = month + "-01";
+  setCalMode("month");
+}
+
+function selectCalendarYear(input) {
+  if (!input.value || !input.reportValidity()) return;
+  state.calendarDay = input.value + "-01-01";
+  render();
+}
 
 function attachPinchZoom(el) {
   if (!el) return;
@@ -770,7 +888,7 @@ async function renderProgress(version) {
   if (ME.role === "director" && !shiftStaff.some(f => f.id === fid)) fid = shiftStaff[0]?.id;
   if (!fid) { container.innerHTML = `<div class="empty-state">Нет флористов</div>`; return; }
 
-  const stats = await loadStats(fid);
+  const [stats, day] = await Promise.all([loadStats(fid), api(`/api/tasks?date=${encodeURIComponent(state.selectedDay || ME.today)}`)]);
   if (version !== state.viewVersion) return;
   const p = stats.points, base = stats.base;
   const basePct = base.total ? (base.done / base.total) * 100 : 100;
@@ -790,6 +908,8 @@ async function renderProgress(version) {
         ${shiftStaff.map(f => `<button class="seg-btn ${f.id === fid ? "active" : ""}" data-pfid="${f.id}">${esc(f.name)}</button>`).join("")}
       </div>` : ""}
 
+    ${(day.shift_reports || []).filter(report => report.user_id === fid).map(shiftReportCard).join("")}
+    ${ME.role === "director" && !testMode ? `<div class="inventory-links"><button class="btn-secondary" onclick="showInventory('display')">Витрина</button><button class="btn-secondary" onclick="showInventory('low')">Низкие остатки</button></div>` : ""}
     ${salesSyncNotice(stats.sales_sync)}
     <div class="hero-bonus">
       <div>
@@ -836,31 +956,24 @@ async function renderProgress(version) {
     <div class="card" style="margin-top:10px;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
         <span style="font-size:13px;font-weight:700;">Баллы по сменам</span>
-        <span style="font-size:11px;color:var(--muted);">Линия = 10 б. (норма смены)</span>
+        <span style="font-size:11px;color:var(--muted);">Отметка · 10 б.</span>
       </div>
-      ${shifts.length ? `
-      <div class="chart-box">
-        <div class="target-line-10" style="bottom: ${10 / maxScale * 100}%"><span>10 б.</span></div>
+      ${shifts.length ? `<div class="shift-score-grid">
         ${shifts.map(sh => {
-          const hPct = Math.max(0, Math.round((sh.pts / maxScale) * 100));
-          const color = sh.pts >= 10 ? "#1b6b3a" : sh.pts >= 9 ? "#d9822b" : "#b8b2a8";
-          const dLbl = new Date(sh.date + "T00:00:00").toLocaleDateString("ru-RU", { day: "numeric", month: "short" });
-          return `
-            <div class="bar-col">
-              <div class="bar-val">${fmt(sh.pts)}</div>
-              <div class="bar-fill" style="height:${hPct}%;background:${color};"></div>
-              <div class="bar-day">${dLbl}</div>
-            </div>`;
+          const pct = Math.max(0, Math.min(100, sh.pts / maxScale * 100));
+          const label = shortDay(sh.date);
+          const tone = sh.pts >= 10 ? "score-green" : sh.pts >= 9 ? "score-yellow" : sh.pts < 0 ? "score-pink" : "score-blue";
+          return `<div class="shift-score ${tone}">
+            <span>${esc(label)}</span><strong>${fmt(sh.pts)} <small>б.</small></strong>
+            <div class="score-track" aria-hidden="true"><i style="width:${pct}%"></i><b style="left:${10 / maxScale * 100}%"></b></div>
+          </div>`;
         }).join("")}
       </div>` : `<div class="empty-state">В этом месяце пока нет начислений</div>`}
-      <div style="font-size:11px;color:var(--muted);margin-top:8px;">
-        Смены выше 10 б. дают запас, просадки ниже 9 б. — сколько нужно добрать в следующих сменах.
-      </div>
     </div>
 
     <div class="card">
       <div style="font-size:13px;font-weight:700;margin-bottom:8px;">Лестница премии (шаг 500 ₽)</div>
-      ${BONUS_STEPS.map(s => {
+      <div class="bonus-steps-grid">${BONUS_STEPS.map(s => {
         const unlocked = s.rub <= cap;
         const reached = p.total >= s.pts && unlocked;
         const cls = !unlocked ? "locked" : reached ? "reached" : "";
@@ -871,19 +984,30 @@ async function renderProgress(version) {
               ${s.pts} б. ${!unlocked ? "🔒" : reached ? "✓" : ""}
             </div>
           </div>`;
-      }).join("")}
+      }).join("")}</div>
     </div>
 
-    <div class="card">
-      <div style="font-size:13px;font-weight:700;margin-bottom:6px;">Как устроена премия и базовые задачи</div>
-      <div style="font-size:12px;color:var(--muted);line-height:1.45;">
-        За задачи и продажи начисляются баллы (ориентир смены — 10 б.), каждая ступень открывает +500 ₽.
-        Обязательные задачи смены (ТОП-18, витрина с фото, вода, поставки, готовые товары, выкладка Flowwow)
-        задают потолок: <strong>95–100%</strong> базы → до <strong>5 000 ₽</strong>,
-        <strong>85–94%</strong> → до <strong>3 500 ₽</strong>, <strong>75–84%</strong> → до <strong>2 000 ₽</strong>,
-        ниже <strong>75%</strong> → <strong>0 ₽</strong>.
-      </div>
-    </div>`;
+    <details class="card progress-rules">
+      <summary>Как устроена премия и базовые задачи</summary>
+      <h3>Баллы за месяц</h3>
+      <p>В итог входят проведённые продажи, выполненные задачи базы и дополнительные дела. При пропуске учитывается снижение. В «Баллах по сменам» 10 баллов — ориентир рабочего дня.</p>
+      <h3>Баллы за продажи</h3>
+      <table><thead><tr><th>Сумма отгрузки</th><th>Баллы</th></tr></thead><tbody>
+        <tr><td>Меньше 2 000 ₽</td><td>0,25</td></tr>
+        <tr><td>От 2 000 до 3 999,99 ₽</td><td>0,5</td></tr>
+        <tr><td>От 4 000 до 9 999,99 ₽</td><td>1</td></tr>
+        <tr><td>От 10 000 ₽</td><td>1 за каждые полные 10 000 ₽</td></tr>
+      </tbody></table>
+      <h3>Обязательная база</h3>
+      <p>Сюда входят назначенные обязательные задачи, например ТОП‑18, витрина с фотоотчётом, смена воды, приёмка поставки и выкладка Flowwow. До получения обязательного фото задача остаётся открытой. Отменённые и неназначенные задачи исключаются.</p>
+      <p>Процент базы — число выполненных обязательных задач, делённое на число назначенных. Пропущенная задача остаётся в статистике исходного дня, а её карточка появляется на следующий день. Для потолка используется точный процент. При 94,6% потолок составляет 3 500 ₽.</p>
+      <table><thead><tr><th>Выполнение базы</th><th>Потолок</th></tr></thead><tbody>
+        <tr><td>От 95%</td><td>5 000 ₽</td></tr><tr><td>От 85% до 95%</td><td>3 500 ₽</td></tr>
+        <tr><td>От 75% до 85%</td><td>2 000 ₽</td></tr><tr><td>Меньше 75%</td><td>0 ₽</td></tr>
+      </tbody></table>
+      <h3>Как считается выплата</h3>
+      <p>Лестница показывает, какую ступень дают баллы. Каждая ступень составляет 500 ₽. Выплата равна меньшей из двух сумм — достигнутой ступени и потолка базы. Например, если баллов хватает на 4 000 ₽, а база выполнена на 90%, премия составит 3 500 ₽.</p>
+    </details>`;
 
   container.querySelectorAll("[data-pfid]").forEach(b => b.onclick = () => {
     state.role = parseInt(b.dataset.pfid, 10);
@@ -906,12 +1030,12 @@ function openTaskModal(id) {
   const build = () => {
     if (!t) return;
     if (ME.role !== "director") {
-      openModal(`<div class="section-title">${esc(t.title)}</div>
-        <div class="summary-stat-label">${esc(shortDay(t.date))} · ${esc(t.scheduled_time)}</div>${taskDetailsButtons(t)}`);
+      openModal(`<div class="form-hero form-edit"><h2>${esc(t.title)}</h2>
+        <p>${esc(shortDay(t.date))} · ${esc(t.scheduled_time)}</p></div>${taskDetailsButtons(t)}`);
       return;
     }
     openModal(`
-    <div style="font-weight:700;font-size:15px;margin-bottom:10px;">Редактирование задачи</div>
+    <div class="form-hero form-edit"><h2>Редактирование задачи</h2><p>${esc(t.title)}</p></div>
     <div class="field"><label>Название</label><input id="edTTitle" value="${esc(t.title)}" /></div>
     <div class="shift-top-grid">
       <div class="field"><label>Дата</label><input id="edTDate" type="date" value="${t.date}" /></div>
@@ -928,11 +1052,35 @@ function openTaskModal(id) {
         </select>
       </div>
     </div>
+    <div class="shift-top-grid">
+      <div class="field"><label for="edTUrg">Срочность</label><select id="edTUrg">
+        ${Object.entries({today:"Сегодня",important:"Важно",window:"Окно"}).map(([v,label]) =>
+          `<option value="${v}" ${(t.urgency || "important")===v?"selected":""}>${label}</option>`).join("")}
+      </select></div>
+      <div class="field"><label for="edTColor">Цвет карточки</label><select id="edTColor">
+        ${Object.entries({"":"По категории",pink:"Розовый",yellow:"Жёлтый",blue:"Голубой",green:"Зелёный",neutral:"Нейтральный"}).map(([v,label]) =>
+          `<option value="${v}" ${(t.card_color || "")===v?"selected":""}>${label}</option>`).join("")}
+      </select></div>
+    </div>
+    <div class="field"><label for="edTCategory">Категория</label><select id="edTCategory">
+      ${Object.entries({"общее":{label:"Общая"},...TASK_CATEGORIES}).map(([v, item]) =>
+        `<option value="${esc(v)}" ${t.category===v?"selected":""}>${esc(item.label)}</option>`).join("")}
+    </select></div>
+    <label class="flag"><input id="edTBase" type="checkbox" ${t.mandatory?"checked":""}> База</label>
+    <label class="flag"><input id="edTRequirePhoto" type="checkbox" ${t.require_photo?"checked":""}> Обязательное фото</label>
+    <div class="field"><label for="edTRepeat">Повтор</label><select id="edTRepeat"
+      onchange="document.getElementById('edTIntervalField').hidden = this.value !== 'interval'">
+      ${t.template_id ? '<option value="keep" selected>Сохранить текущий повтор</option>' : ""}
+      <option value="">Без повтора</option><option value="daily">Каждый день</option>
+      <option value="weekdays">Каждый будний день</option><option value="interval">Каждые N дней</option>
+    </select></div>
+    <div class="field" id="edTIntervalField" hidden><label for="edTInterval">Каждые сколько дней</label>
+      <input id="edTInterval" type="number" min="1" max="365" value="${t.repeat_days || 2}"></div>
     ${reminderFields("edT", t.reminder_minutes)}
     <div class="field"><label for="edTPhoto">${t.has_attachment ? "Заменить фото" : "Прикрепить фото"}</label>
       <input id="edTPhoto" type="file" accept="image/jpeg,image/png,image/webp"></div>
     <div class="modal-actions">
-      <button class="btn-secondary" onclick="moveTaskTomorrow(${t.id})">На завтра</button>
+      ${t.move_limit === null || (t.carried || 0) < t.move_limit ? `<button class="btn-secondary" onclick="moveTaskTomorrow(${t.id})">На завтра</button>` : ""}
       <button class="btn-secondary" onclick="closeModal()">Отмена</button>
       <button class="btn-primary" onclick="saveTaskEdit(${t.id}, ${t.reminder_minutes !== null})">Сохранить</button>
     </div>
@@ -1007,11 +1155,20 @@ function confirmTaskDeletion(task) {
 
 async function saveTaskEdit(id, explicitReminders) {
   try {
+    const repeat = document.getElementById("edTRepeat").value;
     await api(`/api/tasks/${id}`, { method: "PUT", body: JSON.stringify({
       title: document.getElementById("edTTitle").value,
       date: document.getElementById("edTDate").value,
       scheduled_time: document.getElementById("edTTime").value,
       duration_min: Number(document.getElementById("edTDur").value),
+      urgency: document.getElementById("edTUrg").value,
+      card_color: document.getElementById("edTColor").value || null,
+      category: document.getElementById("edTCategory").value,
+      mandatory: document.getElementById("edTBase").checked,
+      require_photo: document.getElementById("edTRequirePhoto").checked,
+      ...(repeat === "keep" ? {} : {recurrence: repeat ? {
+        type: repeat, ...(repeat === "interval" ? {days:Number(document.getElementById("edTInterval").value)} : {})
+      } : null}),
       ...(readReminders("edT").length || explicitReminders
         ? {reminder_minutes: readReminders("edT")} : {}),
       attachment: await readTaskPhoto("edTPhoto"),
@@ -1030,17 +1187,32 @@ async function moveTaskTomorrow(id) {
 }
 
 function reminderFields(prefix, offsets = []) {
-  return `<div class="summary-stat-label">Напоминания в Telegram · 0 = в момент задачи</div>
+  const presets = {"":"Без напоминания", 1440:"За день", 60:"За час", 30:"За 30 мин", 15:"За 15 мин", 0:"В момент задачи", custom:"Вручную"};
+  return `<div class="summary-stat-label">Напоминания в Telegram</div>
     <div class="shift-top-grid">
-      ${[0, 1].map(i => `<div class="field"><label for="${prefix}Rem${i}">${i + 1}-е, мин до задачи</label>
-        <input id="${prefix}Rem${i}" type="number" min="0" max="1440"
-          placeholder="Без напоминания" value="${offsets?.[i] ?? ""}"></div>`).join("")}
+      ${[0, 1].map(i => {
+        const value = offsets?.[i] ?? "";
+        const selected = Object.hasOwn(presets, String(value)) ? String(value) : "custom";
+        const id = prefix + "Rem" + i;
+        return `<div class="field"><label for="${id}">${i + 1}-е напоминание</label>
+          <select id="${id}" onchange="this.nextElementSibling.hidden = this.value !== 'custom'">
+            ${["", "1440", "60", "30", "15", "0", "custom"].map(key =>
+              `<option value="${key}" ${key === selected ? "selected" : ""}>${presets[key]}</option>`).join("")}</select>
+          <input type="number" min="0" max="1440" step="1" aria-label="Минут до задачи"
+            value="${selected === "custom" ? value : ""}" ${selected === "custom" ? "" : "hidden"}></div>`;
+      }).join("")}
     </div>`;
 }
 
 function readReminders(prefix) {
-  return [0, 1].map(i => document.getElementById(`${prefix}Rem${i}`).value)
-    .filter(value => value !== "").map(Number);
+  return [0, 1].map(i => {
+    const field = document.getElementById(`${prefix}Rem${i}`);
+    const value = field.value === "custom" ? field.nextElementSibling.value : field.value;
+    if (field.value === "custom" && (value === "" || !field.nextElementSibling.checkValidity())) {
+      throw new Error("Укажите от 0 до 1440 минут");
+    }
+    return value;
+  }).filter(value => value !== "").map(Number);
 }
 
 function readTaskPhoto(id) {
@@ -1058,7 +1230,7 @@ function readTaskPhoto(id) {
 function openNewTaskModal(ds) {
   if (ME.role !== "director") return;
   openModal(`
-    <div style="font-weight:700;font-size:15px;margin-bottom:10px;">Новая задача</div>
+    <div class="form-hero"><h2>Новая задача</h2></div>
     <div class="field"><label>Название задачи</label><input id="nwTTitle" placeholder="Например: Проверить остатки ленты" /></div>
     <div class="shift-top-grid">
       <div class="field"><label>Дата</label><input id="nwTDate" type="date" value="${ds || state.selectedDay}" /></div>
@@ -1082,6 +1254,15 @@ function openNewTaskModal(ds) {
           <option value="private">Только мне</option>
         </select>
       </div>
+    </div>
+    <div class="field"><label for="nwTCategory">Категория</label><select id="nwTCategory">
+      <option value="общее">Общая</option>
+      ${Object.entries(TASK_CATEGORIES).map(([key, category]) => `<option value="${key}">${category.label}</option>`).join("")}
+    </select></div>
+    <div class="task-form-card"><label class="flag"><input id="nwTBase" type="checkbox" onchange="document.getElementById('nwTColorField').hidden = !this.checked"> База</label>
+      <div class="field" id="nwTColorField" hidden><label for="nwTColor">Цвет карточки</label><select id="nwTColor">
+        <option value="">По категории</option><option value="pink">Розовый</option><option value="yellow">Жёлтый</option><option value="blue">Голубой</option><option value="green">Зелёный</option><option value="neutral">Нейтральный</option>
+      </select></div>
     </div>
     <div class="field"><label for="nwTRepeat">Повтор</label><select id="nwTRepeat" onchange="document.getElementById('nwTIntervalField').hidden = this.value !== 'interval'">
       <option value="">Без повтора</option>
@@ -1107,11 +1288,14 @@ async function createTask(button) {
   const body = {
     kind: "custom",
     title,
+    category: document.getElementById("nwTCategory").value,
     date: document.getElementById("nwTDate").value,
     scheduled_time: document.getElementById("nwTTime").value,
     duration_min: parseInt(document.getElementById("nwTDur").value, 10) || 30,
     visibility: document.getElementById("nwTVis").value,
-    mandatory: urg === "today",
+    mandatory: document.getElementById("nwTBase").checked,
+    urgency: {today:"today",imp:"important",win:"window"}[urg],
+    card_color: document.getElementById("nwTColor").value || null,
     difficulty: urg === "win" ? "light" : urg === "today" ? "hard" : "normal",
   };
   const asg = document.getElementById("nwTAssignee").value;
@@ -1130,26 +1314,89 @@ async function createTask(button) {
 
 // ── Модалки: заказы ───────────────────────────────────────
 
-async function openEditOrderModal(id) {
+const ORDER_STATES = {new:"Новый",confirmed:"Согласовано",assembled:"Собран",done:"Выполнен"};
+
+async function changeOrderStatus(id, status, button) {
+  if (button) button.disabled = true;
+  try {
+    await api(`/api/orders/${id}/status`, {method:"POST",body:JSON.stringify({status})});
+    render();
+  } catch (error) { tg?.showAlert?.(error.message); }
+  finally { if (button) button.disabled = false; }
+}
+
+async function renderInventory(version) {
+  const container = document.getElementById("viewContainer");
+  const section = state.inventory || "display";
+  const title = section === "display" ? "Витрина" : "Низкие остатки";
+  container.innerHTML = `<div class="section-head"><h2>${title}</h2><button class="btn-secondary" onclick="returnToProgress()">Назад</button></div>
+    <div class="inventory-links"><button class="btn-secondary" onclick="showInventory('display')">Витрина</button><button class="btn-secondary" onclick="showInventory('low')">Низкие остатки</button></div>
+    <div class="card" id="inventoryRows">Загрузка…</div>`;
+  await loadInventory(section, version);
+}
+
+async function loadInventory(section, version, offset=0) {
+  const list=document.getElementById("inventoryRows");
+  try {
+    const page=await api(`/api/integrations/moysklad/inventory/${section}?offset=${offset}`);
+    if(version!==state.viewVersion) return;
+    list.innerHTML=page.rows.map(row=>`<div class="shipment-row"><span>${esc(row.name)}</span><span>${fmt(row.available)} доступно</span></div>`).join("") || "Позиций нет.";
+    if(offset) addPageButton(list,"Назад",()=>loadInventory(section,version,Math.max(0,offset-page.limit)));
+    if(page.has_more) addPageButton(list,"Дальше",()=>loadInventory(section,version,offset+page.limit));
+  } catch(error) {
+    if(version===state.viewVersion && list.isConnected) list.textContent=error.message;
+  }
+}
+
+function showInventory(section) { state.inventory=section; state.tab="inventory"; render(); }
+function returnToProgress() { state.tab="progress"; render(); }
+
+function openReminderImport() {
+  openModal(`<div class="form-hero"><h2>Заказы из «Напоминаний»</h2></div>
+    <div class="field"><label for="reminderFile">Файл JSON</label><input id="reminderFile" type="file" accept=".json,application/json"></div>
+    <div class="summary-stat-label" id="reminderResult"></div>
+    <div class="modal-actions"><button class="btn-secondary" onclick="closeModal()">Закрыть</button><button class="btn-primary" onclick="importReminderFile(this)">Импортировать</button></div>`);
+}
+
+async function importReminderFile(button) {
+  const file=document.getElementById("reminderFile").files[0];
+  const result=document.getElementById("reminderResult");
+  if(!file) return;
+  button.disabled=true;
+  try {
+    const content=JSON.parse(await file.text());
+    const report=await api("/api/orders/import/reminders", {method:"POST",body:JSON.stringify(Array.isArray(content)?{orders:content}:content)});
+    result.textContent=`Добавлено: ${report.created.length}. Дубли: ${report.duplicates.length}. Без времени: ${report.needs_time.length}.`;
+    render();
+  } catch(error) { result.textContent=error.message; }
+  finally {button.disabled=false;}
+}
+
+async function openEditOrderModal(id, focusReminder = false) {
   if (ME.role !== "director") return;
   try {
     const order = await api(`/api/orders/${id}`);
     showOrderForm(order);
+    if(focusReminder) document.getElementById("order-reminder_minutes").focus();
   } catch (e) { tg?.showAlert?.(e.message); }
 }
 
 function openNewOrderModal(ds) {
   if (ME.role !== "director") return;
-  showOrderForm({ date: ds || state.selectedDay, time: "15:00", type: "regular", budget_mode: "exact" });
+  showOrderForm({ date: ds || state.selectedDay, time: "15:00", end_time:"16:00", type: "regular", budget_mode: "exact" });
 }
 
 function showOrderForm(order) {
   const values = {
-    date: order.date, time: order.time, client: order.client, phone: order.phone,
+    date: order.date, time: order.time, end_time: order.end_time,
+    last_name: order.last_name ?? (order.client || "").split(/\s+/)[0],
+    first_name: order.first_name ?? (order.client || "").split(/\s+/).slice(1).join(" "),
+    phone: order.phone, balance: order.balance, address: order.address ?? (order.delivery?.startsWith("Доставка") ? order.delivery.replace(/^Доставка\s*·?\s*/, "") : ""),
+    boutonniere_note: order.boutonniere_note,
     delivery: order.delivery, composition: order.composition, card_text: order.card_text,
     call_note: order.call_note, comment: order.comment, amount: order.amount,
     amount_max: order.amount_max, prepaid: order.prepaid,
-    refs: (order.refs || []).join("\n"),
+    refs: (order.refs || []).join("\n"), reminder_minutes: order.reminder_minutes,
   };
   const input = (key, label, type = "text") =>
     `<div class="field"><label for="order-${key}">${label}</label>
@@ -1157,22 +1404,45 @@ function showOrderForm(order) {
   const select = (key, label, options) =>
     `<div class="field"><label for="order-${key}">${label}</label>
       <select id="order-${key}" name="${key}">${Object.entries(options).map(([v, text]) =>
-        `<option value="${v}" ${order[key] === v ? "selected" : ""}>${text}</option>`).join("")}</select></div>`;
+        `<option value="${v}" ${String(order[key] ?? "") === v ? "selected" : ""}>${text}</option>`).join("")}</select></div>`;
   openModal(`
-    <div style="font-weight:700;font-size:15px;margin-bottom:10px;">${order.id ? "Редактирование заказа" : "Новый заказ"}</div>
+    <div class="form-hero form-edit"><h2>${order.id ? "Редактирование заказа" : "Новый заказ"}</h2></div>
     <form id="orderForm">
-      <div class="shift-top-grid">${input("date", "Дата", "date")}${input("time", "Время", "time")}</div>
+      <div class="shift-top-grid">${input("date", "Дата", "date")}${input("time", "С", "time")}${input("end_time", "До", "time")}</div>
       ${select("type", "Тип заказа", { regular: "Обычный", wedding: "Свадебный" })}
-      ${input("client", "Клиент")}
+      ${order.id ? `<fieldset class="order-state-controls"><legend>Статус</legend>
+        ${Object.entries(ORDER_STATES).map(([id,label]) => `<label class="order-state-chip">
+          <input type="radio" name="status" value="${id}" ${(order.status || "new")===id?"checked":""}><span>${label}</span>
+        </label>`).join("")}</fieldset>` : ""}
+      ${select("assigned_to", "Исполнитель", {"":"Флорист по графику", ...Object.fromEntries((ME.florists||[]).map(f=>[String(f.id),esc(f.name)]))})}
+      <div class="field"><label for="order-reminder-preset">Напомнить за</label>
+        <select id="order-reminder-preset">
+          <option value="">Без напоминания</option><option value="2880">За 2 дня</option>
+          <option value="1440">За день</option><option value="60">За час</option>
+          <option value="30">За 30 минут</option><option value="0">В момент заказа</option>
+          <option value="custom">Вручную</option>
+        </select></div>
+      <div id="order-reminder-custom">${input("reminder_minutes", "Минут до заказа", "number")}</div>
+      <div class="shift-top-grid">${input("last_name", "Фамилия")}${input("first_name", "Имя")}</div>
       ${input("phone", "Телефон", "tel")}
-      ${input("delivery", "Доставка или самовывоз")}
+      <fieldset><legend>Получение</legend>
+        <label><input type="radio" name="delivery_mode" value="delivery"> Доставка</label>
+        <label><input type="radio" name="delivery_mode" value="pickup"> Самовывоз</label>
+        <div id="order-address-field">${input("address", "Адрес")}</div>
+      </fieldset>
       ${input("composition", "Состав")}
-      <div class="field"><label for="order-refs">Ссылки на фото, по одной на строку</label>
-        <textarea id="order-refs" name="refs" rows="2">${esc(values.refs)}</textarea></div>
-      <div class="field"><label for="order-has-card"><input id="order-has-card" name="has_card" type="checkbox"
-        ${order.has_card ? "checked" : ""} /> Открытка</label></div>
-      ${input("card_text", "Текст открытки")}
-      ${input("call_note", "Звонок")}
+      <div class="field"><label for="order-photos">📎 Фото из галереи</label>
+        <input id="order-photos" type="file" accept="image/jpeg,image/png,image/webp" multiple>
+        ${order.refs?.length ? `<small>Сохранено фото: ${order.refs.length}</small>` : ""}</div>
+      <fieldset id="order-regular-fields">
+        <label><input name="has_card" type="checkbox" ${order.has_card ? "checked" : ""}> Открытка</label>
+        ${input("card_text", "Текст открытки")}
+      </fieldset>
+      <fieldset id="order-wedding-fields">
+        <label><input name="boutonniere" type="checkbox" ${order.boutonniere ? "checked" : ""}> Бутоньерка</label>
+        ${input("boutonniere_note", "Комментарий к бутоньерке")}
+        <label><input name="transport_kit" type="checkbox" ${order.transport_kit ? "checked" : ""}> Транспортировочный набор</label>
+      </fieldset>
       ${input("comment", "Комментарий")}
       ${select("budget_mode", "Формат бюджета", { exact: "Точная сумма", from: "От суммы", up_to: "До суммы", range: "Вилка" })}
       <div class="shift-top-grid">
@@ -1180,6 +1450,8 @@ function showOrderForm(order) {
         ${input("amount_max", "Верхняя граница вилки (₽)", "number")}
       </div>
       ${input("prepaid", "Предоплата (₽)", "number")}
+      ${input("balance", "Фактический остаток (₽)", "number")}
+      <label><input name="balance_paid" type="checkbox" ${order.balance_paid ? "checked" : ""}> Остаток оплачен</label>
       <div class="modal-actions">
         <button type="button" class="btn-secondary" onclick="closeModal()">Отмена</button>
         <button type="submit" class="btn-primary">${order.id ? "Сохранить" : "Создать"}</button>
@@ -1191,27 +1463,59 @@ function showOrderForm(order) {
   const updateBudget = () => { maxAmount.closest(".field").hidden = mode.value !== "range"; };
   mode.onchange = updateBudget;
   updateBudget();
-  form.onsubmit = (e) => { e.preventDefault(); saveOrder(form, order.id); };
+  form.elements.delivery_mode.value = order.delivery_mode || (values.address ? "delivery" : "pickup");
+  const reminder = form.querySelector("#order-reminder-preset");
+  const offset = String(order.reminder_minutes ?? "");
+  reminder.value = Array.from(reminder.options).some(option => option.value === offset) ? offset : "custom";
+  const updateFields = () => {
+    form.querySelector("#order-address-field").hidden = form.elements.delivery_mode.value !== "delivery";
+    form.querySelector("#order-wedding-fields").hidden = form.elements.type.value !== "wedding";
+    form.querySelector("#order-regular-fields").hidden = form.elements.type.value === "wedding";
+    form.querySelector("#order-reminder-custom").hidden = reminder.value !== "custom";
+  };
+  form.addEventListener("change", updateFields);
+  updateFields();
+  form.onsubmit = (e) => { e.preventDefault(); saveOrder(form, order); };
 }
 
-async function saveOrder(form, id) {
+async function saveOrder(form, order) {
+  const id = order.id;
   const payload = Object.fromEntries(new FormData(form));
-  payload.client = payload.client.trim();
-  payload.refs = payload.refs.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-  payload.has_card = form.elements.has_card.checked;
+  payload.client = [payload.last_name, payload.first_name].map(v => v.trim()).filter(Boolean).join(" ");
+  payload.has_card = payload.type !== "wedding" && form.elements.has_card.checked;
+  if (!payload.has_card) payload.card_text = "";
+  payload.boutonniere = payload.type === "wedding" && form.elements.boutonniere.checked;
+  if (!payload.boutonniere) payload.boutonniere_note = "";
+  payload.transport_kit = payload.type === "wedding" && form.elements.transport_kit.checked;
+  payload.delivery = payload.delivery_mode === "delivery" ? "Доставка · " + payload.address.trim() : "Самовывоз · Студия";
+  if (payload.delivery_mode !== "delivery") payload.address = "";
+  const preset = form.querySelector("#order-reminder-preset").value;
+  const offset = preset === "custom" ? payload.reminder_minutes : preset;
+  payload.reminder_minutes = offset === "" ? null : Number(offset);
+  payload.balance = payload.balance === "" ? null : Number(payload.balance);
+  payload.balance_paid = form.elements.balance_paid.checked;
   payload.amount = Number(payload.amount);
   payload.amount_max = payload.budget_mode === "range" ? Number(payload.amount_max) : 0;
   payload.prepaid = Number(payload.prepaid);
   if (!payload.client) return tg?.showAlert?.("Укажите клиента");
-  if (payload.refs.some(ref => !ref.startsWith("https://") && !ref.startsWith("/static/test-bouquet-"))) {
-    return tg?.showAlert?.("Ссылки на фото должны начинаться с https://");
-  }
   if (payload.budget_mode === "range" && payload.amount_max < payload.amount) {
     return tg?.showAlert?.("Верхняя граница должна быть не меньше начальной суммы");
   }
   const button = form.querySelector('button[type="submit"]');
   button.disabled = true;
   try {
+    const photos = Array.from(form.querySelector("#order-photos").files);
+    if (photos.length) {
+      if (photos.length + (order.refs?.length || 0) > 10 || photos.some(file => file.size > 2_000_000))
+        throw new Error("Можно прикрепить до 10 фото, до 2 МБ каждое");
+      const added = await Promise.all(photos.map(file => new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      })));
+      payload.refs = [...(order.refs || []), ...added];
+    }
     await api(id ? `/api/orders/${id}` : "/api/orders", {
       method: id ? "PUT" : "POST", body: JSON.stringify(payload),
     });
@@ -1227,10 +1531,13 @@ async function saveOrder(form, id) {
 // ── Рендер и навигация ────────────────────────────────────
 
 function render() {
+  const addButton = document.getElementById("navAdd");
+  addButton.hidden = ME.role !== "director" || state.tab === "inventory";
+  addButton.setAttribute("aria-label", state.tab === "orders" ? "Добавить заказ" : "Добавить задачу");
   const version = ++state.viewVersion;
   renderHeader();
   document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === state.tab));
-  const views = { day: renderDay, orders: renderOrders, calendar: renderCalendar, progress: renderProgress };
+  const views = { day: renderDay, orders: renderOrders, calendar: renderCalendar, progress: renderProgress, inventory: renderInventory };
   views[state.tab](version).catch(e => {
     if (version === state.viewVersion && e.message !== "auth") {
       document.getElementById("viewContainer").innerHTML =
@@ -1239,6 +1546,10 @@ function render() {
   });
 }
 
+document.getElementById("navAdd").addEventListener("click", () => {
+  if (state.tab === "orders") openNewOrderModal(state.ordersDay);
+  else openNewTaskModal(state.tab === "calendar" ? state.calendarDay : state.selectedDay);
+});
 document.getElementById("bottomNav").addEventListener("click", e => {
   const btn = e.target.closest(".nav-btn");
   if (!btn) return;

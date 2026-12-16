@@ -3,13 +3,17 @@ import json
 import logging
 from datetime import date as _date, datetime, timedelta
 
+from app.roster import name_key
+
 import pytz
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from app import db
 from app.bot import keyboards as kb
-from app.bot.handlers import resend_task_kb, send_shift_report, send_task, shift_prompt
+from app.bot.handlers import resend_task_kb, send_task
+from app.bot import shifts
+from app.task_rollover import roll_unfinished_tasks
 from app.config import TIMEZONE
 from app.utils import MSK, now_iso, now_time, today, year_month
 
@@ -62,60 +66,11 @@ async def job_generate_standards(app):
 # ── Смена ──────────────────────────────────────────────────
 
 async def job_shift_prompt(app):
-    """В начале смены — кнопка начала смены флористам, у кого рабочий день по графику."""
-    await shift_prompt(app.bot, await db.get_scheduled_florists(today_msk()))
+    await shifts.notify(app.bot, "open", today_msk())
 
 
 async def job_shift_reminder(app):
-    """Каждые 5 минут в окне смены — напоминает открыть смену или прислать чек."""
-    now = now_msk()
-    t = now.hour * 60 + now.minute
-    today_s = today_msk()
-
-    shift_time = await db.get_setting("shift_start_time", "10:00") or "10:00"
-    sh, sm = map(int, shift_time.split(":"))
-    shift_min = sh * 60 + sm
-    if not (shift_min - 10 <= t <= shift_min + 120):
-        return
-
-    director = await db.get_director()
-    florists = await db.get_scheduled_florists(today_s)
-
-    for f in florists:
-        has_r = await db.has_receipt(f["id"], today_s)
-        has_s = await db.has_shift(f["id"], today_s)
-        if has_r:
-            continue
-
-        if not has_s:
-            # Только в первые 5 минут — один раз
-            if t <= shift_min + 5:
-                try:
-                    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-                    await app.bot.send_message(
-                        f["telegram_id"], "Открой смену!",
-                        reply_markup=InlineKeyboardMarkup([[
-                            InlineKeyboardButton(f"Начать смену — {f['name']}",
-                                                 callback_data=f"shift:{f['id']}")
-                        ]]))
-                except Exception as e:
-                    log.error(f"[shift_reminder] {f['name']}: {e}")
-            if director:
-                try:
-                    await app.bot.send_message(director["telegram_id"], f"{f['name']} не открыла смену")
-                except Exception as e:
-                    log.error(e)
-        else:
-            # Смена открыта, но нет чека — напоминаем каждые 5 минут
-            try:
-                await app.bot.send_message(f["telegram_id"], "Не забудь прислать фото чека с терминала!")
-            except Exception as e:
-                log.error(f"[shift_reminder] {f['name']}: {e}")
-            if director:
-                try:
-                    await app.bot.send_message(director["telegram_id"], f"{f['name']} — нет фото чека")
-                except Exception as e:
-                    log.error(e)
+    await shifts.notify(app.bot, "urgent", today_msk())
 
 
 # ── Регламентные задачи ────────────────────────────────────
@@ -238,6 +193,8 @@ async def job_autorating(app):
     for t in tasks:
         await db.update_task(t["id"], rating=1, status="rated", rated_at=now_iso())
         try:
+            if not await can_notify_worker(await db.get_user(t["florist_tg"])):
+                continue
             await app.bot.send_message(t["florist_tg"],
                 f"Отчёт за {t['date']} засчитан как «Норм» автоматически")
         except Exception as e:
@@ -262,7 +219,7 @@ async def job_bouquet_check_4day(app):
     director = await db.get_director()
     for b in await db.get_bouquets_for_check(days, "sent_4day"):
         fl = await db.get_user_by_id(b["florist_id"])
-        if not fl:
+        if not await can_notify_worker(fl):
             continue
         caption = f"Букету #{b['id']} уже {days} дня!\nЦена: {b['price']:,} ₽ · Что с ним?".replace(",", " ")
         await _notify_item_check(app, b, fl, caption, kb.bouquet_check_kb(b["id"]), "bouquet")
@@ -280,7 +237,7 @@ async def job_bouquet_check_6day(app):
     director = await db.get_director()
     for b in await db.get_bouquets_for_check(days, "sent_6day"):
         fl = await db.get_user_by_id(b["florist_id"])
-        if not fl:
+        if not await can_notify_worker(fl):
             continue
         caption = f"Букету #{b['id']} уже {days} дней! Пора разобрать."
         await _notify_item_check(app, b, fl, caption, kb.bouquet_check_kb(b["id"]), "bouquet")
@@ -299,7 +256,7 @@ async def job_composition_check_4day(app):
     director = await db.get_director()
     for c in await db.get_compositions_for_check(days):
         fl = await db.get_user_by_id(c["florist_id"])
-        if not fl:
+        if not await can_notify_worker(fl):
             continue
         caption = (f"Композиции #{c['id']} уже {days} дня — срок годности истёк!\n"
                    f"Цена: {c['price']:,} ₽ · Пора разобрать.".replace(",", " "))
@@ -315,9 +272,35 @@ async def job_composition_check_4day(app):
 
 # ── Разовые задачи ─────────────────────────────────────────
 
+async def can_notify_worker(employee):
+    if not employee or not employee.get("active"):
+        return False
+    if employee["role"] != "florist" or name_key(employee["name"]) == "арсен":
+        return True
+    return await shifts.on_duty(employee, today_msk())
+
+
+async def job_order_reminders(app):
+    reminders = await db.due_order_reminders(now_msk())
+    if not reminders:
+        return
+    director = await db.get_director()
+    for order in reminders:
+        recipient = await db.get_user_by_id(order["assigned_to"]) if order["assigned_to"] else director
+        if not await can_notify_worker(recipient) or not await db.claim_order_reminder(order):
+            continue
+        try:
+            kind = "Свадебный" if order["type"] == "wedding" else "Обычный"
+            await app.bot.send_message(recipient["telegram_id"],
+                f"Напоминание о заказе · {kind} · {order['client']}\n{order['date']} в {order['time']}")
+        except Exception:
+            await db.release_order_reminder(order)
+            log.exception("Could not deliver order reminder %s", order["id"])
+
+
 async def job_explicit_task_reminders(app):
     for task in await db.get_explicit_task_reminders(now_msk()):
-        if not await db.claim_task_reminder(task):
+        if not await can_notify_worker(await db.get_user_by_id(task["assigned_to"])) or not await db.claim_task_reminder(task):
             continue
         try:
             await app.bot.send_message(
@@ -340,7 +323,7 @@ async def job_custom_tasks(app):
     for t in due:
         try:
             fl = await db.get_user_by_id(t["assigned_to"])
-            if not fl:
+            if not await can_notify_worker(fl):
                 continue
             is_mandatory = bool(t.get("mandatory"))
             diff_key = "hard" if is_mandatory else (t.get("difficulty") or "normal")
@@ -369,7 +352,7 @@ async def job_custom_tasks(app):
             if elapsed < 10:
                 continue
             fl = await db.get_user_by_id(t["assigned_to"])
-            if not fl:
+            if not await can_notify_worker(fl):
                 continue
             diff_label = {"light": "🌱 Когда-нибудь", "normal": "⭐️ Обычная",
                           "hard": "❗️ Срочная"}.get(t.get("difficulty") or "normal", "⭐️")
@@ -390,58 +373,11 @@ async def job_custom_tasks(app):
 
 
 async def job_mandatory_task_deadline(app):
-    """00:05 — обязательные задачи, не сделанные вчера: минус KPI и перенос на сегодня."""
-    yesterday = (now_msk().date() - timedelta(days=1)).isoformat()
-    today_s = today_msk()
-    director = await db.get_director()
-    for t in await db.get_missed_mandatory_tasks(yesterday):
-        try:
-            await db.update_task(t["id"], status="missed_mandatory")
-            fl = await db.get_user_by_id(t["assigned_to"])
-            await db.create_custom_task(t["assigned_to"], t["created_by"], today_s,
-                                        t["scheduled_time"], t["title"],
-                                        t.get("difficulty") or "normal", mandatory=True)
-            if fl:
-                try:
-                    await app.bot.send_message(fl["telegram_id"],
-                        f"⚠️ Задача «{t.get('title') or '—'}» не выполнена в срок вчера — минус в KPI.\n"
-                        f"Перенесена на сегодня, нужно выполнить обязательно.")
-                except Exception as e:
-                    log.error(e)
-            if director:
-                try:
-                    await app.bot.send_message(director["telegram_id"],
-                        f"🔴 {fl['name'] if fl else '?'} не выполнила обязательную задачу "
-                        f"«{t.get('title') or '—'}» — минус KPI.\nЗадача перенесена на сегодня.")
-                except Exception as e:
-                    log.error(e)
-        except Exception as e:
-            log.error(e)
-
-
-# ── Отчёты ─────────────────────────────────────────────────
-
-async def job_shift_report(app):
-    """20:50 — отчёт смены флористу и директору перед закрытием."""
-    today_s = today_msk()
-    for f in await db.get_working_florists(today_s):
-        if not await db.has_shift_closed(f["id"], today_s):
-            try:
-                await send_shift_report(app.bot, f["id"], today_s)
-            except Exception as e:
-                log.error(e)
+    await roll_unfinished_tasks(now_msk().date())
 
 
 async def job_close_shift_prompt(app):
-    """21:00 — кнопка закрытия смены."""
-    today_s = today_msk()
-    for f in await db.get_working_florists(today_s):
-        if not await db.has_shift_closed(f["id"], today_s):
-            try:
-                await app.bot.send_message(f["telegram_id"], "🔒 Пора закрывать смену!",
-                                           reply_markup=kb.close_shift_kb(f["id"]))
-            except Exception as e:
-                log.error(e)
+    await shifts.notify(app.bot, "close", today_msk())
 
 
 async def job_kpi_warning(app):
@@ -450,7 +386,7 @@ async def job_kpi_warning(app):
         return
     from app.kpi import calc_kpi
     ym = year_month()
-    for f in await db.get_florists():
+    for f in await db.get_scheduled_florists(today_msk()):
         kpi = await calc_kpi(f["id"], ym)
         at_risk = [name for name, data in [
             ("витрина букетов", kpi["criteria"]["vitrina_bouquets"]),
@@ -520,23 +456,21 @@ def setup_scheduler(app) -> AsyncIOScheduler:
         except Exception as e:
             log.error(f"Job {func.__name__} error: {e}", exc_info=True)
 
-    import asyncio
     def wrapn(func):
-        def wrapper():
-            asyncio.ensure_future(_run(func))
+        async def wrapper():
+            await _run(func)
         return wrapper
 
     scheduler = AsyncIOScheduler(timezone=tz)
 
     async def _setup():
-        sh, sm = parse_time((await db.get_setting("shift_start_time", "10:00")) or "10:00")
         vh, vm = parse_time((await db.get_setting("vitrina_bouquets_time", "14:00")) or "14:00")
         ch, cm = parse_time((await db.get_setting("vitrina_compositions_time", "18:00")) or "18:00")
         fh, fm = parse_time((await db.get_setting("flowwow_time", "15:00")) or "15:00")
 
-        scheduler.add_job(wrapn(job_shift_prompt), CronTrigger(hour=sh, minute=sm, timezone=tz),
+        scheduler.add_job(wrapn(job_shift_prompt), CronTrigger(hour=10, minute=0, timezone=tz),
                           misfire_grace_time=600)
-        scheduler.add_job(wrapn(job_shift_reminder), "interval", minutes=5)
+        scheduler.add_job(wrapn(job_shift_reminder), CronTrigger(hour=10, minute=5, timezone=tz), misfire_grace_time=60)
 
         scheduler.add_job(wrapn(job_generate_standards), CronTrigger(hour=6, minute=10, timezone=tz),
                           misfire_grace_time=3600)
@@ -559,9 +493,9 @@ def setup_scheduler(app) -> AsyncIOScheduler:
                           misfire_grace_time=3600)
         scheduler.add_job(wrapn(job_custom_tasks), "interval", minutes=5)
         scheduler.add_job(wrapn(job_explicit_task_reminders), "interval", seconds=30)
+        scheduler.add_job(wrapn(job_order_reminders), "interval", minutes=1)
         scheduler.add_job(wrapn(job_mandatory_task_deadline), CronTrigger(hour=0, minute=5, timezone=tz),
                           misfire_grace_time=3600)
-        scheduler.add_job(wrapn(job_shift_report), CronTrigger(hour=20, minute=50, timezone=tz))
         scheduler.add_job(wrapn(job_close_shift_prompt), CronTrigger(hour=21, minute=0, timezone=tz))
         scheduler.add_job(wrapn(job_kpi_warning), CronTrigger(hour=10, minute=0, timezone=tz))
         scheduler.add_job(wrapn(job_weekly_report), CronTrigger(day_of_week="mon", hour=9, minute=5, timezone=tz))

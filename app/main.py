@@ -16,6 +16,7 @@ def build_bot_app() -> Application:
     from app.bot import handlers as h
     from app.bot import notification_pilot
     from app.bot.test_workspace import open_test_app
+    from app.bot import shifts
     from app.config import BOT_TOKEN, REGISTER_NAME
 
     app = Application.builder().token(BOT_TOKEN).build()
@@ -61,6 +62,9 @@ def build_bot_app() -> Application:
     app.add_handler(CommandHandler("test_komp", h.cmd_test_komp))
     app.add_handler(CommandHandler("test_flowwow", h.cmd_test_flowwow))
     app.add_handler(CommandHandler("test_reminder", h.cmd_test_reminder))
+    app.add_handler(MessageHandler(filters.Regex(r"^Открыть смену$"), shifts.start_open))
+    app.add_handler(MessageHandler(filters.Regex(r"^Закрыть смену$"), shifts.start_close))
+    app.add_handler(MessageHandler(filters.Regex(r"^Фото отправлены$"), shifts.finish_photos))
     app.add_handler(MessageHandler(filters.PHOTO, h.photo_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, h.text_handler))
 
@@ -86,15 +90,24 @@ async def main():
     await db.init_pool()
     await db.init_db()
 
+    from app.roster_sync import sync_roster, roster_refresh_loop
+    from app.task_rollover import roll_unfinished_tasks
+    from app.utils import MSK
+    from datetime import datetime
+    await sync_roster()
+    current = datetime.now(MSK)
+    if (current.hour, current.minute) >= (0, 5):
+        await roll_unfinished_tasks(current.date())
+    roster_worker = asyncio.create_task(roster_refresh_loop())
+
     bot_app = build_bot_app()
 
     from app.bot.scheduler import setup_scheduler
     scheduler_setup = setup_scheduler(bot_app)
-    await scheduler_setup.start()
-
     await bot_app.initialize()
     await bot_app.start()
-    await bot_app.updater.start_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+    await bot_app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
+    await scheduler_setup.start()
     log.info("Bot polling started")
 
     import uvicorn
@@ -108,6 +121,8 @@ async def main():
     try:
         await server.serve()
     finally:
+        roster_worker.cancel()
+        await asyncio.gather(roster_worker, return_exceptions=True)
         await bot_app.updater.stop()
         await bot_app.stop()
         await bot_app.shutdown()

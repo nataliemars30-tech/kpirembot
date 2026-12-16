@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta
 import asyncpg
 
 from app.config import DATABASE_URL
-from app.roster import NAMES, name_key, scheduled_name, studio_team
+from app.roster import NAMES, name_key, confirmed_staff, studio_team
 
 _pool: asyncpg.Pool | None = None
 _request_pool: ContextVar[asyncpg.Pool | None] = ContextVar('request_pool', default=None)
@@ -316,6 +316,47 @@ async def init_db():
             );
         """)
 
+        await conn.execute("""
+            ALTER TABLE tasks ADD COLUMN IF NOT EXISTS urgency TEXT;
+            ALTER TABLE tasks ADD COLUMN IF NOT EXISTS card_color TEXT;
+            ALTER TABLE orders ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'new';
+            ALTER TABLE orders ADD COLUMN IF NOT EXISTS assigned_to INTEGER REFERENCES users(id) ON DELETE SET NULL;
+            ALTER TABLE orders ADD COLUMN IF NOT EXISTS reminder_minutes INTEGER;
+            ALTER TABLE orders ADD COLUMN IF NOT EXISTS reminder_sent_for TEXT;
+            ALTER TABLE orders ADD COLUMN IF NOT EXISTS details JSONB NOT NULL DEFAULT '{}'::jsonb;
+            UPDATE orders SET status='assembled' WHERE status='in_progress';
+            UPDATE orders SET status='done' WHERE status='delivered';
+            ALTER TABLE tasks ALTER COLUMN points TYPE DOUBLE PRECISION;
+            ALTER TABLE tasks ADD COLUMN IF NOT EXISTS duration_scored BOOLEAN NOT NULL DEFAULT false;
+            ALTER TABLE task_templates ALTER COLUMN points TYPE DOUBLE PRECISION;
+            ALTER TABLE orders ADD COLUMN IF NOT EXISTS reminder_source_id TEXT;
+            ALTER TABLE orders ADD COLUMN IF NOT EXISTS reminder_original JSONB;
+            CREATE UNIQUE INDEX IF NOT EXISTS orders_reminder_source ON orders(reminder_source_id);
+        """)
+
+        await conn.execute("""
+            ALTER TABLE shifts ADD COLUMN IF NOT EXISTS report_step TEXT;
+            ALTER TABLE shifts ADD COLUMN IF NOT EXISTS close_received_at TIMESTAMPTZ;
+            ALTER TABLE shifts ADD COLUMN IF NOT EXISTS close_receipt_album TEXT;
+            ALTER TABLE shifts ADD COLUMN IF NOT EXISTS close_receipt_message_id BIGINT;
+            CREATE TABLE IF NOT EXISTS shift_report_photos (
+                user_id INTEGER NOT NULL, date TEXT NOT NULL, stage TEXT NOT NULL,
+                message_id BIGINT NOT NULL, file_id TEXT NOT NULL,
+                PRIMARY KEY (user_id,date,message_id),
+                FOREIGN KEY (user_id,date) REFERENCES shifts(user_id,date) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS ren_schedule_days (
+                day DATE PRIMARY KEY, names TEXT[] NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS shift_notifications (
+                user_id INTEGER NOT NULL, date TEXT NOT NULL, kind TEXT NOT NULL,
+                PRIMARY KEY (user_id,date,kind)
+            );
+            ALTER TABLE tasks ADD COLUMN IF NOT EXISTS rollover_from INTEGER;
+            ALTER TABLE tasks ADD COLUMN IF NOT EXISTS rollover_missed BOOLEAN NOT NULL DEFAULT false;
+            CREATE UNIQUE INDEX IF NOT EXISTS tasks_one_rollover ON tasks(rollover_from);
+        """)
+
         defaults = {
             "vitrina_bouquets_time":     "14:00",
             "min_vitrina_bouquets":      "6",
@@ -348,6 +389,11 @@ async def init_db():
 
 
 # ── Настройки ──────────────────────────────────────────────
+
+async def set_setting_if_missing(key: str, value: str):
+    async with pool().acquire() as conn:
+        await conn.execute("INSERT INTO settings (key,value) VALUES ($1,$2) ON CONFLICT (key) DO NOTHING", key, value)
+
 
 async def get_setting(key: str, default=None):
     async with pool().acquire() as conn:
@@ -451,11 +497,28 @@ async def has_shift_closed(user_id: int, date: str) -> bool:
     return bool(shift and shift.get("closed_at"))
 
 
-async def get_working_florists(date: str) -> list:
+async def get_shift_summaries(date_str: str, user_id: int | None):
     async with pool().acquire() as conn:
-        return [dict(r) for r in await conn.fetch(
-            "SELECT u.* FROM users u JOIN shifts s ON u.id = s.user_id "
-            "WHERE s.date = $1 AND u.role = 'florist' AND u.active = 1", date)]
+        rows = await conn.fetch("""
+            SELECT s.user_id, u.name, s.receipt_time, s.late_type, s.closed_at, s.overtime_minutes, s.report_step,
+                count(p.message_id) FILTER (WHERE p.stage='fridge') AS fridge_count,
+                count(p.message_id) FILTER (WHERE p.stage='display') AS display_count
+            FROM shifts s JOIN users u ON u.id=s.user_id
+            LEFT JOIN shift_report_photos p ON p.user_id=s.user_id AND p.date=s.date
+            WHERE s.date=$1 AND ($2::integer IS NULL OR s.user_id=$2)
+            GROUP BY s.id,u.name ORDER BY u.name
+        """, date_str, user_id)
+    return [dict(row) for row in rows]
+
+
+async def get_working_florists(date: str) -> list:
+    planned = await get_scheduled_florists(date)
+    async with pool().acquire() as conn:
+        ids = await conn.fetch("""
+            SELECT user_id FROM shifts WHERE date=$1 AND open_receipt_photo IS NOT NULL AND closed_at IS NULL
+        """, date)
+    active = {row["user_id"] for row in ids}
+    return [member for member in planned if member["id"] in active]
 
 
 async def get_month_shifts(user_id: int, year_month: str) -> list:
@@ -485,16 +548,41 @@ def is_scheduled_today(florist: dict, date_str: str) -> bool:
     name = NAMES.get(key)
     if name == "Арсен" or key == "флорист":
         return False
-    if planned := scheduled_name(day):
-        return name == planned
+    planned = confirmed_staff(day)
+    if planned is not None:
+        return name in planned
     start = florist.get("schedule_start_date")
     return bool(start and day >= date.fromisoformat(start)
                 and (day - date.fromisoformat(start)).days % 4 < 2)
 
 
+async def save_roster_days(days: dict):
+    async with pool().acquire() as conn:
+        await conn.executemany("""
+            INSERT INTO ren_schedule_days(day,names) VALUES($1,$2)
+            ON CONFLICT(day) DO UPDATE SET names=excluded.names
+        """, list(days.items()))
+
+
+async def roster_for_range(start: date, end: date, team: list[dict] | None = None) -> dict:
+    team = studio_team(team if team is not None else await get_florists())
+    async with pool().acquire() as conn:
+        overrides = {row["day"]: row["names"] for row in await conn.fetch(
+            "SELECT day,names FROM ren_schedule_days WHERE day BETWEEN $1 AND $2", start, end)}
+    shifts = {}
+    for offset in range((end - start).days + 1):
+        day = start + timedelta(days=offset)
+        names = overrides.get(day)
+        shifts[day.isoformat()] = [
+            worker for worker in team
+            if (worker["name"] in names if names is not None else is_scheduled_today(worker, day.isoformat()))
+        ]
+    return shifts
+
+
 async def get_scheduled_florists(date_str: str) -> list:
-    team = studio_team(await get_florists())
-    return [f for f in team if is_scheduled_today(f, date_str)]
+    day = date.fromisoformat(date_str)
+    return (await roster_for_range(day, day))[date_str]
 
 
 # ── Задачи ─────────────────────────────────────────────────
@@ -522,12 +610,16 @@ async def create_custom_task(assigned_to, created_by, date, scheduled_time, titl
 
 async def get_task(task_id: int) -> dict | None:
     async with pool().acquire() as conn:
-        return row_to_dict(await conn.fetchrow("SELECT * FROM tasks WHERE id = $1", task_id))
+        return row_to_dict(await conn.fetchrow("""
+            SELECT t.*, tt.kind AS recurrence_kind, tt.config AS recurrence_config
+            FROM tasks t LEFT JOIN task_templates tt ON tt.id = t.template_id WHERE t.id=$1
+        """, task_id))
 
 
 async def delete_task(task_id: int) -> bool:
     async with pool().acquire() as conn, conn.transaction():
-        task = await conn.fetchrow("DELETE FROM tasks WHERE id = $1 RETURNING template_id, date", task_id)
+        task = await conn.fetchrow(
+            "DELETE FROM tasks WHERE id = $1 AND NOT rollover_missed RETURNING template_id, date", task_id)
         if task is None:
             return False
         if task["template_id"]:
@@ -539,11 +631,27 @@ async def delete_task(task_id: int) -> bool:
         return True
 
 
+async def move_task_with_limit(task_id: int, expected_date: str, **fields) -> bool:
+    async with pool().acquire() as conn, conn.transaction():
+        row = await conn.fetchrow("SELECT * FROM tasks WHERE id=$1 AND NOT rollover_missed FOR UPDATE", task_id)
+        if not row or row["date"] != expected_date:
+            return False
+        limit = task_move_limit(dict(row))
+        carried = row["carried"] or 0
+        if limit is not None and carried >= limit:
+            return False
+        fields["carried"] = carried + 1
+        sets = ", ".join(f"{key} = ${index}" for index, key in enumerate(fields, 1))
+        await conn.execute(f"UPDATE tasks SET {sets} WHERE id = ${len(fields) + 1}", *fields.values(), task_id)
+        return True
+
+
 async def update_task(task_id: int, **kwargs):
     sets = ", ".join(f"{k} = ${i + 1}" for i, k in enumerate(kwargs))
     async with pool().acquire() as conn:
-        await conn.execute(f"UPDATE tasks SET {sets} WHERE id = ${len(kwargs) + 1}",
-                           *kwargs.values(), task_id)
+        return await conn.fetchval(
+            f"UPDATE tasks SET {sets} WHERE id = ${len(kwargs) + 1} AND NOT rollover_missed RETURNING id",
+            *kwargs.values(), task_id)
 
 
 async def get_pending_task(user_id: int, task_type: str, date: str) -> dict | None:
@@ -573,8 +681,9 @@ async def get_month_tasks(year_month: str, florist_id: int | None = None) -> lis
 
 
 async def get_day_tasks(date: str, florist_id: int | None = None) -> list:
-    q = ("SELECT t.*, u.name AS florist_name FROM tasks t "
-         "JOIN users u ON t.assigned_to = u.id WHERE t.date = $1")
+    q = ("SELECT t.*, u.name AS florist_name, tt.kind AS recurrence_kind, tt.config AS recurrence_config FROM tasks t "
+         "LEFT JOIN users u ON t.assigned_to = u.id "
+         "LEFT JOIN task_templates tt ON tt.id = t.template_id WHERE t.date = $1 AND NOT t.rollover_missed")
     params: list = [date]
     if florist_id:
         q += " AND t.assigned_to = $2"
@@ -592,6 +701,21 @@ async def get_day_custom_tasks(date: str, florist_id: int | None = None) -> list
         params.append(florist_id)
     async with pool().acquire() as conn:
         return [dict(r) for r in await conn.fetch(q, *params)]
+
+
+async def get_mandatory_misses(month: str, employee_id: int) -> int:
+    async with pool().acquire() as conn:
+        return await conn.fetchval("""
+            SELECT count(*) FROM tasks WHERE assigned_to=$1 AND date LIKE $2 AND status='missed_mandatory'
+        """, employee_id, month + "%")
+
+
+async def get_rollover_misses(month: str, employee_id: int) -> int:
+    async with pool().acquire() as conn:
+        return await conn.fetchval("""
+            SELECT count(*) FROM tasks WHERE assigned_to=$1 AND date LIKE $2
+               AND rollover_missed AND status != 'missed_mandatory'
+        """, employee_id, month + "%")
 
 
 async def get_month_custom_tasks(year_month: str, florist_id: int | None = None) -> list:
@@ -911,6 +1035,19 @@ async def update_template(template_id: int, **kwargs):
             *kwargs.values(), template_id)
 
 
+async def revise_template_schedule(template_id: int, from_day: str, **fields):
+    async with pool().acquire() as conn, conn.transaction():
+        await conn.fetchval("SELECT id FROM task_templates WHERE id=$1 FOR UPDATE", template_id)
+        sets = ", ".join(f"{key} = ${index}" for index, key in enumerate(fields, 1))
+        await conn.execute(f"UPDATE task_templates SET {sets} WHERE id=${len(fields)+1}",
+                           *fields.values(), template_id)
+        await conn.execute("""
+            DELETE FROM tasks WHERE template_id=$1 AND date>$2 AND status='pending'
+              AND sent_at IS NULL AND rollover_from IS NULL AND COALESCE(carried,0)=0
+              AND NOT EXISTS (SELECT 1 FROM task_reminder_delivery d WHERE d.task_id=tasks.id)
+        """, template_id, from_day)
+
+
 async def has_task_for_template(template_id: int, date_str: str) -> bool:
     async with pool().acquire() as conn:
         return await conn.fetchval(
@@ -931,13 +1068,13 @@ async def create_task_instance(template: dict, date_str: str, assignee_id: int) 
     kind = details.get("kind", "standard")
     attachment_id = UUID(details["attachment_id"]) if details.get("attachment_id") else None
     async with pool().acquire() as conn, conn.transaction():
-        if not await conn.fetchval("SELECT id FROM task_templates WHERE id = $1 FOR UPDATE", template["id"]):
+        if not await conn.fetchval("SELECT id FROM task_templates WHERE id = $1 AND active=1 AND config=$2 FOR UPDATE", template["id"], template["config"]):
             return None
         return await conn.fetchval("""
             INSERT INTO tasks (type, kind, title, category, assigned_to, date, scheduled_time,
                 status, points, template_id, assign_mode, require_photo, mandatory, created_by,
-                duration_min, visibility, difficulty, reminder_minutes, attachment_id)
-            SELECT $1,$1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17
+                duration_min, visibility, difficulty, reminder_minutes, attachment_id, urgency, card_color, duration_scored)
+            SELECT $1,$1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20
             WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE template_id = $8 AND date = $5)
               AND NOT EXISTS (SELECT 1 FROM deleted_task_occurrences WHERE template_id = $8 AND date = $5)
             RETURNING id
@@ -946,14 +1083,15 @@ async def create_task_instance(template: dict, date_str: str, assignee_id: int) 
             template.get("assign_mode") or "shift", template.get("require_photo") or 0,
             template["mandatory"], details.get("created_by"), details.get("duration_min", 30),
             details.get("visibility", "all"), details.get("difficulty", "normal"),
-            details.get("reminder_minutes"), attachment_id)
+            details.get("reminder_minutes"), attachment_id, details.get("urgency"), details.get("card_color"),
+            bool(details.get("duration_scored")))
 
 
 async def get_tasks_between(date_from: str, date_to: str, florist_id: int | None = None) -> list:
     """Все задачи (всех видов) в диапазоне дат — для календаря месяца."""
     q = ("SELECT t.*, u.name AS florist_name FROM tasks t "
-         "JOIN users u ON t.assigned_to = u.id "
-         "WHERE t.date >= $1 AND t.date <= $2 AND t.type != 'flowwow_copy'")
+         "LEFT JOIN users u ON t.assigned_to = u.id "
+         "WHERE t.date >= $1 AND t.date <= $2 AND t.type != 'flowwow_copy' AND NOT t.rollover_missed")
     params: list = [date_from, date_to]
     if florist_id:
         q += " AND t.assigned_to = $3"
@@ -998,7 +1136,14 @@ async def get_standards_stats(year_month: str, florist_id: int | None = None) ->
 # Use the same task credits in the monthly summary and in the shift chart.
 _TASK_CREDIT = """CASE
     WHEN status = 'missed_mandatory' THEN -3
+    WHEN rollover_missed THEN -GREATEST(COALESCE(points, 0), 0)
     WHEN status NOT IN ('done','rated','submitted') THEN 0
+    WHEN duration_scored AND COALESCE(reason_rating, '') NOT IN ('normal','norm','ok')
+      AND (date || ' ' || scheduled_time || ':00') < COALESCE(submitted_at, '')
+      AND CASE WHEN submitted_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$'
+                 AND scheduled_time ~ '^[0-9]{2}:[0-9]{2}$'
+        THEN submitted_at::timestamp > (date || ' ' || scheduled_time)::timestamp
+               + make_interval(mins => COALESCE(duration_min,30)) ELSE false END THEN 0
     WHEN kind IN ('custom','standard','project','adhoc') OR type = 'standard' THEN COALESCE(points, 0)
     ELSE 0 END"""
 
@@ -1086,18 +1231,24 @@ async def get_orders(date_from: str, date_to: str) -> list:
 async def create_order(date, time, otype, client, phone="", delivery="Самовывоз · Студия",
                        refs=None, composition="", has_card=False, card_text="",
                        call_note="", comment="", budget_mode="exact",
-                       amount=0, amount_max=None, prepaid=0) -> int:
+                       amount=0, amount_max=None, prepaid=0, status="new", assigned_to=None,
+                       reminder_minutes=None, reminder_source_id=None, reminder_original=None, details=None) -> int | None:
     import json
     async with pool().acquire() as conn:
         row = await conn.fetchrow(
             "INSERT INTO orders (date, time, type, client, phone, delivery, refs, composition, "
-            "has_card, card_text, call_note, comment, budget_mode, amount, amount_max, prepaid) "
-            "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id",
+            "has_card, card_text, call_note, comment, budget_mode, amount, amount_max, prepaid, "
+            "status, assigned_to, reminder_minutes, reminder_source_id, reminder_original, details) "
+            "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) "
+            "ON CONFLICT (reminder_source_id) DO NOTHING RETURNING id",
             date, time, otype, client, phone, delivery,
             json.dumps(refs or []), composition,
             1 if has_card else 0, card_text, call_note, comment,
-            budget_mode, amount, amount_max, prepaid)
-    return row["id"]
+            budget_mode, amount, amount_max, prepaid, status, assigned_to,
+            reminder_minutes, reminder_source_id,
+            json.dumps(reminder_original, ensure_ascii=False) if reminder_original is not None else None,
+            json.dumps(details or {}, ensure_ascii=False))
+    return row["id"] if row else None
 
 
 async def get_order(order_id: int) -> dict | None:
@@ -1119,6 +1270,53 @@ async def update_order(order_id: int, **kwargs):
     async with pool().acquire() as conn:
         await conn.execute(f"UPDATE orders SET {sets} WHERE id = ${len(kwargs) + 1}",
                            *kwargs.values(), order_id)
+
+
+async def confirm_new_order(order_id: int) -> bool:
+    async with pool().acquire() as conn:
+        return bool(await conn.fetchval(
+            "UPDATE orders SET status='confirmed' WHERE id=$1 AND status='new' RETURNING id", order_id))
+
+
+async def due_order_reminders(now: datetime) -> list[dict]:
+    local = now.replace(tzinfo=None)
+    async with pool().acquire() as conn:
+        return [dict(row) for row in await conn.fetch("""
+            SELECT *, date || ' ' || time || '/' || reminder_minutes::text AS reminder_key
+            FROM orders WHERE reminder_minutes IS NOT NULL AND time != '' AND status NOT IN ('done','delivered')
+              AND date BETWEEN $2 AND $3
+              AND (date || ' ' || NULLIF(time, ''))::timestamp - make_interval(mins => reminder_minutes)
+                BETWEEN $1::timestamp - interval '15 minutes' AND $1
+              AND reminder_sent_for IS DISTINCT FROM date || ' ' || time || '/' || reminder_minutes::text
+        """, local, str((local-timedelta(days=1)).date()), str((local+timedelta(days=7)).date()))]
+
+
+async def claim_order_reminder(order: dict) -> bool:
+    async with pool().acquire() as conn:
+        return bool(await conn.fetchval("""
+            UPDATE orders SET reminder_sent_for = $2 WHERE id = $1 AND status NOT IN ('done','delivered')
+               AND date || ' ' || time || '/' || reminder_minutes::text = $2
+               AND reminder_sent_for IS DISTINCT FROM $2 RETURNING id
+        """, order["id"], order["reminder_key"]))
+
+
+async def release_order_reminder(order: dict):
+    async with pool().acquire() as conn:
+        await conn.execute("UPDATE orders SET reminder_sent_for = NULL WHERE id = $1 AND reminder_sent_for = $2",
+                           order["id"], order["reminder_key"])
+
+
+def task_move_limit(task: dict) -> int | None:
+    import re
+    if task.get("mandatory") and re.search(r"топ[\s‑–-]*18", task.get("title","").casefold()):
+        return 0
+    urgency = task.get("urgency")
+    if task.get("mandatory") and (urgency or task.get("kind") == "standard"):
+        return None  # The remaining individual base limits are to be agreed.
+    if not urgency:
+        urgency = "today" if task.get("mandatory") or task.get("difficulty") == "hard" else (
+            "window" if task.get("difficulty") == "light" else "important")
+    return {"today": 0, "important": 1, "window": 3}.get(urgency, 1)
 
 
 # ── Продажи и стата для премии ─────────────────────────────

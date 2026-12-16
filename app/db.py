@@ -261,6 +261,7 @@ async def init_db():
 
         await conn.execute("""
             ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reminder_minutes INTEGER[];
+            ALTER TABLE tasks ADD COLUMN IF NOT EXISTS comment TEXT;
             ALTER TABLE tasks ADD COLUMN IF NOT EXISTS attachment_id UUID;
             CREATE TABLE IF NOT EXISTS task_attachments (
                 id UUID PRIMARY KEY, media_type TEXT NOT NULL, content BYTEA NOT NULL
@@ -616,8 +617,18 @@ async def get_task(task_id: int) -> dict | None:
         """, task_id))
 
 
-async def delete_task(task_id: int) -> bool:
+async def delete_task(task_id: int, following: bool = False) -> bool:
     async with pool().acquire() as conn, conn.transaction():
+        if following:
+            task = await conn.fetchrow(
+                "SELECT template_id, date FROM tasks WHERE id=$1 AND NOT rollover_missed", task_id)
+            if task is None or task["template_id"] is None:
+                return False
+            await conn.execute("UPDATE task_templates SET active=0 WHERE id=$1", task["template_id"])
+            await conn.execute(
+                "DELETE FROM tasks WHERE template_id=$1 AND date >= $2",
+                task["template_id"], task["date"])
+            return True
         task = await conn.fetchrow(
             "DELETE FROM tasks WHERE id = $1 AND NOT rollover_missed RETURNING template_id, date", task_id)
         if task is None:
@@ -1073,8 +1084,8 @@ async def create_task_instance(template: dict, date_str: str, assignee_id: int) 
         return await conn.fetchval("""
             INSERT INTO tasks (type, kind, title, category, assigned_to, date, scheduled_time,
                 status, points, template_id, assign_mode, require_photo, mandatory, created_by,
-                duration_min, visibility, difficulty, reminder_minutes, attachment_id, urgency, card_color, duration_scored)
-            SELECT $1,$1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20
+                duration_min, visibility, difficulty, reminder_minutes, attachment_id, urgency, card_color, duration_scored, comment)
+            SELECT $1,$1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21
             WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE template_id = $8 AND date = $5)
               AND NOT EXISTS (SELECT 1 FROM deleted_task_occurrences WHERE template_id = $8 AND date = $5)
             RETURNING id
@@ -1084,7 +1095,7 @@ async def create_task_instance(template: dict, date_str: str, assignee_id: int) 
             template["mandatory"], details.get("created_by"), details.get("duration_min", 30),
             details.get("visibility", "all"), details.get("difficulty", "normal"),
             details.get("reminder_minutes"), attachment_id, details.get("urgency"), details.get("card_color"),
-            bool(details.get("duration_scored")))
+            bool(details.get("duration_scored")), details.get("comment"))
 
 
 async def get_tasks_between(date_from: str, date_to: str, florist_id: int | None = None) -> list:

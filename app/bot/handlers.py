@@ -122,7 +122,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             f"Привет, {user['name']}! Твоя роль в REN — {role}.\n\n"
             + (_director_help() if user["role"] == "director" else _florist_help()),
-            reply_markup=shifts.keyboard() if role == "флорист" else kb.miniapp_kb())
+            reply_markup=shifts.keyboard(director=role == "директор", helper=role == "сотрудник"))
         return
     await update.message.reply_text("Добро пожаловать в REN Bot!\n\nКак тебя зовут?")
     return REGISTER_NAME
@@ -138,14 +138,14 @@ async def register_name(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if role == "director":
         await update.message.reply_text(
             f"{name}, ты зарегистрирована как директор!\n\n" + _director_help(),
-            reply_markup=kb.miniapp_kb())
+            reply_markup=shifts.keyboard(director=True))
     else:
         is_helper = name_key(name) == "арсен"
         label = "сотрудник" if is_helper else "флорист"
         await update.message.reply_text(
             f"{name}, регистрация завершена. Твоя роль в REN — {label}.\n\n"
             + ("Задачи можно открыть в Mini App." if is_helper else _florist_help()),
-            reply_markup=kb.miniapp_kb() if is_helper else shifts.keyboard())
+            reply_markup=shifts.keyboard(helper=is_helper))
         if director:
             await ctx.bot.send_message(director["telegram_id"], f"Регистрация · {label}: {name}")
     return ConversationHandler.END

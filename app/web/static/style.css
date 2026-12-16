@@ -396,3 +396,10 @@ button.shipment-row { cursor: pointer; }
   .day-task-card .task-row-2 { grid-template-columns:65px 52px minmax(0,1fr) max-content; gap:5px; }
   .day-task-card .card-tail { max-width:82px; font-size:10px; }
 }
+
+.task-form-head { position: relative; padding-right: 56px; }
+.task-form-close { position: absolute; top: 4px; right: 4px; width: 44px; height: 44px; border: 0; border-radius: 12px; background: transparent; font-size: 26px; }
+.task-form-flag { min-height: 48px; display: flex; align-items: center; gap: 12px; }
+.task-form-flag input { width: 23px; height: 23px; }
+.task-form-actions { position: sticky; bottom: -16px; background: #fffaf1; padding: 10px 0 max(12px, env(safe-area-inset-bottom)); z-index: 1; }
+.task-form-actions button { min-height: 46px; flex: 1; }

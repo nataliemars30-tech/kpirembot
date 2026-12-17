@@ -27,12 +27,14 @@ def parse_month(rows, month):
             day = month.replace(day=int(value))
         except (ValueError, TypeError):
             continue
-        if index >= len(rows[0]) or str(rows[0][index]).strip().casefold() != WEEKDAYS[day.weekday()]:
-            raise ValueError("Roster month does not match the calendar")
+       weekday_ok = index < len(rows[0]) and str(rows[0][index]).strip().casefold() == WEEKDAYS[day.weekday()]
+        if not weekday_ok:
+            log.warning("Roster weekday mismatch on %s (col %s)", day, index)
         names = set()
         for row in rows[2:]:
             name = NAMES.get(name_key(str(row[0]))) if row else None
-            if name in ("Аня", "Кристина") and len(row) > index and str(row[index]).strip().casefold() in ("x", "х"):
+            mark = str(row[index]).strip().casefold() if (name in ("Аня", "Кристина") and len(row) > index) else ""
+            if mark in ("x", "х", "+", "1", "да", "смена"):
                 names.add(name)
         days[day] = sorted(names)
     if not days:

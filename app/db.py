@@ -266,6 +266,12 @@ async def init_db():
             CREATE TABLE IF NOT EXISTS task_attachments (
                 id UUID PRIMARY KEY, media_type TEXT NOT NULL, content BYTEA NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS task_assignment_delivery (
+                task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                employee_id INTEGER NOT NULL,
+                requested_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                delivered_at TIMESTAMPTZ
+            );
             CREATE TABLE IF NOT EXISTS task_reminder_delivery (
                 task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
                 scheduled TEXT NOT NULL, offset_minutes INTEGER NOT NULL,
@@ -796,7 +802,8 @@ async def get_explicit_task_reminders(now: datetime) -> list:
             CROSS JOIN LATERAL unnest(t.reminder_minutes) AS r(minutes)
             WHERE t.date BETWEEN $2 AND $3 AND t.status = 'pending' AND u.active = 1
               AND (t.date || ' ' || t.scheduled_time)::timestamp - make_interval(mins => r.minutes)
-                  BETWEEN $1::timestamp - interval '2 minutes' AND $1
+                  BETWEEN $1::timestamp - interval '1 day' AND $1
+              AND (t.date || ' ' || t.scheduled_time)::timestamp >= $1::timestamp - interval '1 hour'
               AND NOT EXISTS (
                 SELECT 1 FROM task_reminder_delivery d WHERE d.task_id = t.id
                   AND d.scheduled = t.date || ' ' || t.scheduled_time AND d.offset_minutes = r.minutes
@@ -1429,3 +1436,12 @@ async def get_moysklad_sales_for_day(day: date, florist_id: int | None = None) -
             WHERE s.sale_day = $1 AND ($2::integer IS NULL OR u.id = $2)
             ORDER BY s.moment, s.id
         """, day, florist_id)]
+
+
+async def queue_task_assignment(task_id, employee_id):
+    async with pool().acquire() as conn:
+        await conn.execute("""
+            INSERT INTO task_assignment_delivery(task_id, employee_id) VALUES($1,$2)
+            ON CONFLICT(task_id) DO UPDATE SET employee_id=excluded.employee_id,
+                requested_at=now(), delivered_at=NULL
+        """, task_id, employee_id)

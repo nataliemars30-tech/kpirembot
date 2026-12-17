@@ -328,6 +328,36 @@ async def job_order_reminders(app):
             log.exception("Could not deliver order reminder %s", order["id"])
 
 
+async def job_task_assignments(app):
+    async with db.pool().acquire() as conn:
+        rows = await conn.fetch("""
+            SELECT q.task_id, q.employee_id, q.requested_at, t.title, t.date, t.scheduled_time
+            FROM task_assignment_delivery q JOIN tasks t ON t.id=q.task_id
+            WHERE q.delivered_at IS NULL AND t.assigned_to=q.employee_id AND t.status='pending'
+              AND t.date >= $1 AND NOT t.rollover_missed
+            ORDER BY q.requested_at LIMIT 100
+        """, today_msk())
+    for row in rows:
+        try:
+            employee = await db.get_user_by_id(row["employee_id"])
+            if not await can_notify_worker(employee) or not employee.get("telegram_id"):
+                continue
+            delivered = await shifts._send_once(
+                app.bot, employee["id"], today_msk(),
+                f"assignment:{row['task_id']}:{row['requested_at'].isoformat()}",
+                employee["telegram_id"],
+                f"Вам назначена задача «{row['title']}» · {row['date']} {row['scheduled_time'] or ''}".rstrip(),
+            )
+            if delivered:
+                async with db.pool().acquire() as conn:
+                    await conn.execute("""
+                        UPDATE task_assignment_delivery SET delivered_at=now()
+                        WHERE task_id=$1 AND requested_at=$2
+                    """, row["task_id"], row["requested_at"])
+        except Exception:
+            log.exception("Task assignment delivery failed for %s", row["task_id"])
+
+
 async def job_explicit_task_reminders(app):
     for task in await db.get_explicit_task_reminders(now_msk()):
         if not await can_notify_worker(await db.get_user_by_id(task["assigned_to"])) or not await db.claim_task_reminder(task):
@@ -551,6 +581,7 @@ def setup_scheduler(app) -> AsyncIOScheduler:
         scheduler.add_job(wrapn(job_composition_check_4day), CronTrigger(hour=12, minute=0, timezone=tz),
                           misfire_grace_time=3600)
         scheduler.add_job(wrapn(job_custom_tasks), "interval", minutes=5)
+        scheduler.add_job(wrapn(job_task_assignments), "interval", seconds=30)
         scheduler.add_job(wrapn(job_explicit_task_reminders), "interval", seconds=30)
         scheduler.add_job(wrapn(job_shift_journal_sync), "interval", minutes=5)
         scheduler.add_job(wrapn(job_showcase_sync), CronTrigger(minute="0,15,30,45", timezone=tz))

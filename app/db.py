@@ -376,6 +376,7 @@ async def init_db():
                 user_id INTEGER NOT NULL, date TEXT NOT NULL, kind TEXT NOT NULL,
                 PRIMARY KEY (user_id,date,kind)
             );
+            ALTER TABLE shift_notifications ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
             ALTER TABLE tasks ADD COLUMN IF NOT EXISTS rollover_from INTEGER;
             ALTER TABLE tasks ADD COLUMN IF NOT EXISTS rollover_missed BOOLEAN NOT NULL DEFAULT false;
             CREATE UNIQUE INDEX IF NOT EXISTS tasks_one_rollover ON tasks(rollover_from);
@@ -1445,3 +1446,23 @@ async def queue_task_assignment(task_id, employee_id):
             ON CONFLICT(task_id) DO UPDATE SET employee_id=excluded.employee_id,
                 requested_at=now(), delivered_at=NULL
         """, task_id, employee_id)
+
+
+async def get_unacknowledged_task_alerts(date_str):
+    async with pool().acquire() as conn:
+        return [dict(row) for row in await conn.fetch("""
+            SELECT t.*, q.delivered_at AS assignment_delivered_at
+            FROM tasks t LEFT JOIN task_assignment_delivery q
+                ON q.task_id=t.id AND q.employee_id=t.assigned_to
+            WHERE t.type IN ('custom','standard') AND t.status='pending'
+              AND NOT t.rollover_missed AND t.ack_at IS NULL AND t.snoozed_until IS NULL
+              AND (t.date=$1 AND t.sent_at IS NOT NULL OR t.date >= $1 AND q.delivered_at IS NOT NULL)
+        """, date_str)]
+
+
+async def task_repeat_progress(user_id, day, prefix):
+    async with pool().acquire() as conn:
+        return await conn.fetchrow("""
+            SELECT count(*) AS repeats, max(created_at) AS last_repeat
+            FROM shift_notifications WHERE user_id=$1 AND date=$2 AND kind LIKE $3
+        """, user_id, day, prefix + "%")

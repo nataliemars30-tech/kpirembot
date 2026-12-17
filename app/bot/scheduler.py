@@ -11,6 +11,7 @@ from apscheduler.triggers.cron import CronTrigger
 
 from app import db
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from app.bot.message_style import notification, when
 from app.bot import keyboards as kb
 from app.bot.handlers import resend_task_kb, send_task
 from app.bot import shifts, order_approvals
@@ -347,7 +348,8 @@ async def job_task_assignments(app):
                 app.bot, employee["id"], today_msk(),
                 f"assignment:{row['task_id']}:{row['requested_at'].isoformat()}",
                 employee["telegram_id"],
-                f"Новая задача «{row['title']}» · {row['date']} {row['scheduled_time'] or ''}".rstrip(),
+                notification("📌 Новая задача", row["title"], when(row["date"], row["scheduled_time"])),
+                parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup([[
                     InlineKeyboardButton("Принять", callback_data=f"assignment_ack:{row['task_id']}")
                 ]]),
@@ -369,7 +371,8 @@ async def job_explicit_task_reminders(app):
         try:
             await app.bot.send_message(
                 task["telegram_id"],
-                f"Напоминание · {task['title']}\n{task['date']} в {task['scheduled_time']}",
+                notification("🔔 Напоминание по задаче", task["title"], when(task["date"], task["scheduled_time"])),
+                parse_mode="HTML",
                 reply_markup=kb.custom_task_kb(task["id"], require_photo=bool(task["require_photo"]), long_task=(task.get("duration_min") or 0) >= 120),
             )
         except Exception:
@@ -389,13 +392,10 @@ async def job_custom_tasks(app):
             fl = await db.get_user_by_id(t["assigned_to"])
             if not await can_notify_worker(fl):
                 continue
-            is_mandatory = bool(t.get("mandatory"))
-            diff_key = "hard" if is_mandatory else (t.get("difficulty") or "normal")
-            diff_emoji = {"light": "🌱 Когда-нибудь", "normal": "⭐️ Обычная",
-                          "hard": "❗️ Срочная"}.get(diff_key, "⭐️")
+            heading = "⏳ Повторное напоминание" if t.get("snoozed_until") else "🔔 Напоминание по задаче"
             await app.bot.send_message(fl["telegram_id"],
-                f"Новая задача: <b>«{t.get('title') or '—'}»</b>\n"
-                f"🕐 {t.get('scheduled_time', '')}\n\n<i>{diff_emoji}</i>",
+                notification(heading, t.get("title") or "Задача",
+                             when(t["date"], t.get("snoozed_until") or t["scheduled_time"])),
                 parse_mode="HTML",
                 reply_markup=kb.custom_task_kb(t["id"], require_photo=bool(t.get("require_photo")),
                                                repeated=bool(t.get("snoozed_until")), long_task=(t.get("duration_min") or 0) >= 120))

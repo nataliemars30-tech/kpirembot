@@ -37,12 +37,12 @@ class Pilot:
             self.timer = None
 
     def keyboard(self):
-        rows = [[InlineKeyboardButton(f"Отложить на {n} мин", callback_data=f"renpilot:{self.token}:{n}")
+        rows = [[InlineKeyboardButton(f"⏱ {n}м", callback_data=f"renpilot:{self.token}:{n}")
                  for n in snooze_choices(self.task)]]
         state = self.task.get("reminder_state") or "{}"
-        actions = [InlineKeyboardButton("Выполнено", callback_data=f"renpilot:{self.token}:done")]
+        actions = [InlineKeyboardButton("✅ Готово", callback_data=f"renpilot:{self.token}:done")]
         if not json.loads(state).get("started_at"):
-            actions.insert(0, InlineKeyboardButton("В работе", callback_data=f"renpilot:{self.token}:work"))
+            actions.insert(0, InlineKeyboardButton("▶️ В работе", callback_data=f"renpilot:{self.token}:work"))
         rows.append(actions)
         return InlineKeyboardMarkup([row for row in rows if row])
 

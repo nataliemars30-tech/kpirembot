@@ -233,12 +233,16 @@ async def notify(bot, kind, day):
                 async with db.pool().acquire() as conn:
                     await conn.execute("UPDATE shifts SET report_step='receipt' WHERE user_id=$1 AND date=$2 AND report_step IS NULL AND closed_at IS NULL",
                                        worker_id, day)
-            text = {
-                "open": "Открыть смену. Пришлите фото чека открытия до 10:05.",
-                "urgent": "Срочно. Фото чека открытия смены ещё не получено. Пришлите его сейчас.",
-                "close": "Закрыть смену. Пришлите фото чека закрытия после нажатия кнопки.",
-            }.get(kind, "Фото чека открытия смены ещё не получено. Пришлите его сейчас.")
-            await bot.send_message(worker["telegram_id"], text, reply_markup=keyboard())
+            from app.bot.message_style import notification
+            if kind == "close":
+                label, callback = "📸 Закрыть смену", f"close_shift:{worker_id}"
+                text = notification("🌙 Закрытие смены", "REN flowers", "21:00 · Чек, холодильник, витрина")
+            else:
+                label, callback = "📸 Открыть смену", f"shift:{worker_id}"
+                detail = "10:00 · Пришлите чек до 10:05" if kind == "open" else "Чек открытия ещё не получен. Пришлите фото."
+                text = notification("☀️ Открытие смены", "REN flowers", detail)
+            await bot.send_message(worker["telegram_id"], text, parse_mode="HTML",
+                                   reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=callback)]]))
             # Menu buttons call the same guarded handlers as the commands.
         except Exception:
             log.exception("Shift notification %s failed for %s", kind, worker_id)
@@ -255,6 +259,10 @@ async def _send_once(bot, worker_id, day, kind, telegram_id, message, **kwargs):
     if not claimed:
         return True
     try:
+        if "parse_mode" not in kwargs:
+            from html import escape
+            message = escape(message)
+            kwargs["parse_mode"] = "HTML"
         await bot.send_message(telegram_id, message, **kwargs)
         return True
     except Exception:

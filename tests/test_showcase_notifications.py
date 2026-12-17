@@ -46,3 +46,40 @@ class ShowcaseNotificationTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(call.kwargs["parse_mode"], "HTML")
             self.assertIn("1 500,00 ₽", call.args[5])
             self.assertIn("750,00 ₽", call.args[5])
+
+    def test_check_spacing_assembly_and_snooze(self):
+        day = at(2026, 12, 19, 10)
+        assembly = at(2026, 12, 19, 12)
+        self.assertEqual(showcase.next_check_event(day, assembly, None, {}), "morning")
+        deliveries = {"morning": day}
+        self.assertIsNone(showcase.next_check_event(at(2026, 12, 19, 10, 4), assembly, None, deliveries))
+        self.assertEqual(showcase.next_check_event(at(2026, 12, 19, 10, 5), assembly, None, deliveries), "retry:1005")
+        self.assertEqual(showcase.next_check_event(assembly, assembly, None, deliveries), "assembly")
+        remind_at = at(2026, 12, 19, 12, 15)
+        self.assertIsNone(showcase.next_check_event(assembly, assembly, remind_at, deliveries))
+        self.assertEqual(showcase.next_check_event(remind_at, assembly, remind_at, deliveries),
+                         f"remind:{remind_at.isoformat()}")
+        self.assertIsNone(showcase.next_check_event(remind_at, assembly, None,
+                                                   {f"event:{index}": day for index in range(10)}))
+
+    async def test_tenth_check_escalates_and_does_not_send_an_eleventh(self):
+        now = at(2026, 12, 19, 10, 45)
+        row = dict(shipment_id=UUID(int=1), created_at=at(2026, 12, 15, 12), remind_at=None)
+        prefix = f"showcase:{row['shipment_id']}:"
+        recorded = [{"kind": prefix + f"retry:{index}", "created_at": at(2026, 12, 19, 10, 40)}
+                    for index in range(9)]
+
+        @asynccontextmanager
+        async def acquire():
+            yield SimpleNamespace(fetch=AsyncMock(return_value=recorded))
+
+        worker, director = {"id": 3, "name": "Аня", "telegram_id": 103}, {"id": 1, "telegram_id": 101}
+        with patch.object(showcase.db, "pool", return_value=SimpleNamespace(acquire=acquire)), \
+             patch("app.bot.shifts._send_once", AsyncMock(return_value=True)) as send:
+            await showcase.notify_check_worker(None, worker, director, row, now, "№1", "Цена", None)
+            self.assertEqual([call.args[4] for call in send.await_args_list], [103, 101, 103])
+            self.assertIn("10 уведомлений", send.await_args_list[1].args[5])
+            recorded.append({"kind": prefix + "retry:1045", "created_at": now})
+            send.reset_mock()
+            await showcase.notify_check_worker(None, worker, director, row, now, "№1", "Цена", None)
+            self.assertEqual([call.args[4] for call in send.await_args_list], [101, 103])

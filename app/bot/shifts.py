@@ -1,10 +1,12 @@
 """Private Telegram shift workflow with durable report steps and photo delivery."""
 import logging
 from datetime import datetime, time
+from html import escape
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, WebAppInfo
 
 from app import db
+from app.bot.message_style import notification, when
 from app.config import PUBLIC_URL
 from app.roster import name_key
 from app.utils import MSK, fmt_minutes, today
@@ -15,6 +17,26 @@ CLOSE = "Закрыть смену"
 PHOTOS_DONE = "Фото отправлены"
 FINISH_PROMPT = "Пришлите фото витрины. Можно отправить несколько фото или альбом, затем нажмите «Фото отправлены»."
 FRIDGE_PROMPT = "Пришлите фото холодильника. Можно отправить несколько фото или альбом, затем нажмите «Фото отправлены»."
+
+
+def opening_lateness(received):
+    if received.time() > time(10, 15):
+        return "heavy"
+    if received.time() > time(10, 5):
+        return "light"
+    return None
+
+
+async def reply(message, heading, detail, **kwargs):
+    await message.reply_text(notification(heading, "REN flowers", escape(detail)),
+                             parse_mode="HTML", **kwargs)
+
+
+def opening_button(worker_id):
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("📸 Открыть смену", callback_data=f"shift:{worker_id}")
+    ]])
+
 
 
 def keyboard(report=False, *, director=False, helper=False):
@@ -61,13 +83,13 @@ async def start_open(update, context):
     if not worker or not await on_duty(worker, today()):
         return
     if await db.has_receipt(worker["id"], today()):
-        await update.effective_message.reply_text("Смена уже открыта. Чек принят.")
+        await reply(update.effective_message, "✅ Смена открыта", "Чек уже принят.")
         return
     await db.start_shift(worker["id"], today())
     context.user_data["shift_open_photo"] = today()
     context.user_data.pop("shift_close_photo", None)
-    await update.effective_message.reply_text("Пришлите фото чека открытия смены. Срок — 10:05.",
-                                              reply_markup=keyboard())
+    await reply(update.effective_message, "☀️ Открытие смены", "Пришлите фото чека до 10:05.",
+                reply_markup=keyboard())
 
 
 async def start_close(update, context):
@@ -78,7 +100,7 @@ async def start_close(update, context):
     if existing is None and not await on_duty(worker, today()):
         return
     if existing is None and await db.has_shift_closed(worker["id"], today()):
-        await update.effective_message.reply_text("Смена уже закрыта. Фотоотчёт принят.")
+        await reply(update.effective_message, "✅ Смена закрыта", "Фотоотчёт уже принят.")
         return
     if existing is None:
         await db.start_shift(worker["id"], today())
@@ -90,7 +112,8 @@ async def start_close(update, context):
     context.user_data["shift_close_photo"] = existing["date"] if existing else today()
     step = existing["report_step"] if existing else "receipt"
     prompts = {"receipt": "Пришлите фото чека закрытия смены.", "fridge": FRIDGE_PROMPT, "display": FINISH_PROMPT}
-    await update.effective_message.reply_text(prompts[step], reply_markup=keyboard(report=step != "receipt"))
+    await reply(update.effective_message, "🌙 Закрытие смены", prompts[step],
+                reply_markup=keyboard(report=step != "receipt"))
 
 
 async def photo(update, context, worker):
@@ -140,7 +163,7 @@ async def photo(update, context, worker):
         summary = f"Чек принят. Смена закрыта в {received:%H:%M}."
         if overtime:
             summary += f" Переработка: {fmt_minutes(overtime)}."
-        await msg.reply_text(summary + "\n\n" + FRIDGE_PROMPT, reply_markup=keyboard(report=True))
+        await reply(msg, "🌙 Чек принят", summary + "\n\n" + FRIDGE_PROMPT, reply_markup=keyboard(report=True))
         return True
 
     if not await on_duty(worker, day):
@@ -154,11 +177,7 @@ async def photo(update, context, worker):
     ))):
         return False
     await db.start_shift(worker["id"], day)
-    late_type = None
-    if received.time() >= time(10, 15):
-        late_type = "heavy"
-    elif received.time() > time(10, 5):
-        late_type = "light"
+    late_type = opening_lateness(received)
     async with db.pool().acquire() as conn:
         saved = await conn.fetchval("""
             UPDATE shifts SET open_receipt_photo=$3, receipt_time=$4, late_type=$5
@@ -166,15 +185,17 @@ async def photo(update, context, worker):
         """, worker["id"], day, receipt_id, received.strftime("%H:%M"), late_type)
     context.user_data.pop("shift_open_photo", None)
     if saved:
-        message = f"Смена открыта в {received:%H:%M}. " + ("Опоздание зафиксировано." if late_type else "Чек принят вовремя.")
-        await msg.reply_text(message, reply_markup=keyboard())
-        if late_type == "hard":
+        status = "Опоздание зафиксировано." if late_type else "Чек принят вовремя."
+        if late_type == "heavy":
             director = await db.get_director()
             if director and director.get("telegram_id"):
-                await context.bot.send_message(
-                    director["telegram_id"],
-                    f"{worker['name']} открыла смену в {received:%H:%M}. Опоздание типа 2.",
+                await _send_once(
+                    context.bot, worker["id"], day, "opened-heavy", director["telegram_id"],
+                    notification("⚠️ Смена открыта с опозданием", worker["name"],
+                                 f"{when(day, received.strftime('%H:%M'))} · Опоздание типа 2"),
+                    parse_mode="HTML",
                 )
+        await reply(msg, "✅ Смена открыта", f"{received:%H:%M} · {status}", reply_markup=keyboard())
     return True
 
 
@@ -202,7 +223,8 @@ async def finish_photos(update, context):
         text = FINISH_PROMPT if step == "fridge" else "Фотоотчёт принят."
     else:
         text = "Сначала пришлите хотя бы одну фотографию для этого шага."
-    await update.effective_message.reply_text(text, reply_markup=keyboard(report=not photos or step == "fridge"))
+    await reply(update.effective_message, "📷 Фотоотчёт смены", text,
+                reply_markup=keyboard(report=not photos or step == "fridge"))
 
 
 async def notify(bot, kind, day):
@@ -218,7 +240,8 @@ async def notify(bot, kind, day):
             director = await db.get_director()
             if director and director.get("telegram_id"):
                 await _send_once(bot, worker_id, day, "opened-at-ten", director["telegram_id"],
-                                 f"{worker['name']} открыла смену в {shift['receipt_time']}.")
+                                 notification("☀️ Смена открыта", worker["name"], when(day, shift["receipt_time"])),
+                                 parse_mode="HTML")
             continue
         async with db.pool().acquire() as conn:
             claimed = await conn.fetchval("""
@@ -233,14 +256,13 @@ async def notify(bot, kind, day):
                 async with db.pool().acquire() as conn:
                     await conn.execute("UPDATE shifts SET report_step='receipt' WHERE user_id=$1 AND date=$2 AND report_step IS NULL AND closed_at IS NULL",
                                        worker_id, day)
-            from app.bot.message_style import notification
             if kind == "close":
                 label, callback = "📸 Закрыть смену", f"close_shift:{worker_id}"
                 text = notification("🌙 Закрытие смены", "REN flowers", "21:00 · Чек, холодильник, витрина")
             else:
                 label, callback = "📸 Открыть смену", f"shift:{worker_id}"
                 detail = "10:00 · Пришлите чек до 10:05" if kind == "open" else "Чек открытия ещё не получен. Пришлите фото."
-                text = notification("☀️ Открытие смены", "REN flowers", detail)
+                text = notification("☀️ Открытие смены" if kind == "open" else "⚠️ Чек ещё не получен", "REN flowers", detail)
             await bot.send_message(worker["telegram_id"], text, parse_mode="HTML",
                                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=callback)]]))
             # Menu buttons call the same guarded handlers as the commands.
@@ -260,7 +282,6 @@ async def _send_once(bot, worker_id, day, kind, telegram_id, message, **kwargs):
         return True
     try:
         if "parse_mode" not in kwargs:
-            from html import escape
             message = escape(message)
             kwargs["parse_mode"] = "HTML"
         if photo := kwargs.pop("photo", None):
@@ -291,8 +312,11 @@ async def escalate_unopened(bot, day):
         ]]) if PUBLIC_URL.startswith("https://") else None
         delivered = await _send_once(
             bot, worker_id, day, "unopened-director", director["telegram_id"],
-            f"Смена не открыта после 10:15 · {worker['name']} · {day}", reply_markup=journal)
+            notification("🚨 Смена не открыта после 10:15", worker["name"],
+                         f"Время проверки: {when(day, '10:20')}"), reply_markup=journal, parse_mode="HTML")
         if delivered:
             await _send_once(
                 bot, worker_id, day, "unopened-mirror", worker["telegram_id"],
-                "Директор уведомлён об опоздании.")
+                notification("⚠️ Директор уведомлён об опоздании", "Смена не открыта",
+                             f"{when(day, '10:20')} · Пришлите фото чека открытия"),
+                reply_markup=opening_button(worker_id), parse_mode="HTML")

@@ -149,6 +149,72 @@ def _money(value):
     return "нет данных" if value is None else f"{value / 100:,.2f}".replace(",", " ").replace(".", ",") + " ₽"
 
 
+MAX_CHECK_ALERTS = 10
+CHECK_ALERT_INTERVAL = timedelta(minutes=5)
+
+
+def next_check_event(now, assembly_at, remind_at, deliveries):
+    """Choose one check message, with the daily cap including morning and timed notices."""
+    if len(deliveries) >= MAX_CHECK_ALERTS:
+        return None
+    if not deliveries:
+        return "morning"
+    last_sent = max(deliveries.values())
+    if now - last_sent < CHECK_ALERT_INTERVAL:
+        return None
+    if remind_at:
+        if now < remind_at:
+            return None
+        key = f"remind:{remind_at.isoformat()}"
+        if key not in deliveries:
+            return key
+    if now >= assembly_at and "assembly" not in deliveries:
+        return "assembly"
+    return f"retry:{now:%H%M}"
+
+
+async def notify_check_worker(bot, worker, director, row, now, subject, details, photo):
+    from app.bot.message_style import notification
+    from app.bot.shifts import _send_once
+
+    day = now.date().isoformat()
+    item_id = row["shipment_id"]
+    prefix = f"showcase:{item_id}:"
+    created = row["created_at"].astimezone(MSK)
+    assembly = MSK.localize(datetime.combine(now.date(), created.time()))
+    async with db.pool().acquire() as conn:
+        recorded = await conn.fetch("""
+            SELECT kind,created_at FROM shift_notifications
+            WHERE user_id=$1 AND date=$2 AND kind LIKE $3
+        """, worker["id"], day, prefix + "%")
+    deliveries = {event["kind"][len(prefix):]: event["created_at"] for event in recorded
+                  if event["kind"] in {prefix + "morning", prefix + "assembly"}
+                  or event["kind"].startswith((prefix + "retry:", prefix + "remind:"))}
+    event = next_check_event(now, assembly, row["remind_at"], deliveries)
+    count = len(deliveries)
+    if event:
+        delivered = await _send_once(
+            bot, worker["id"], day, prefix + event, worker["telegram_id"],
+            notification("🌷 Проверьте позицию до 19:00", subject, details),
+            reply_markup=showcase_keyboard(item_id, "check"), parse_mode="HTML", photo=photo,
+        )
+        count += int(delivered)
+    if count < MAX_CHECK_ALERTS or not director or not director.get("telegram_id"):
+        return
+    delivered = await _send_once(
+        bot, worker["id"], day, prefix + "no-response-director", director["telegram_id"],
+        notification("🚨 Витрина: 10 уведомлений без ответа",
+                     f"{subject} · {worker['name']}", details),
+        parse_mode="HTML", photo=photo,
+    )
+    if delivered and director["telegram_id"] != worker["telegram_id"]:
+        await _send_once(
+            bot, worker["id"], day, prefix + "no-response-mirror", worker["telegram_id"],
+            notification("⚠️ Директор уведомлён", subject, details),
+            reply_markup=showcase_keyboard(item_id, "check"), parse_mode="HTML",
+        )
+
+
 async def notify(bot, now):
     from app.bot.message_style import notification, when
     from app.bot.shifts import _send_once
@@ -165,19 +231,6 @@ async def notify(bot, now):
     for row in rows:
         created = row["created_at"].astimezone(MSK)
         state = phase(created, row["extended"], now, row["extended_at"])
-        events = []
-        if state == "check":
-            events.append("morning")
-            if now.time() >= created.time():
-                events.append("assembly")
-            if row["remind_at"] and now >= row["remind_at"]:
-                events.append(f"remind:{row['remind_at'].isoformat()}")
-            assembly = MSK.localize(datetime.combine(now.date(), created.time()))
-            retry_from = max(assembly, row["remind_at"] or assembly)
-            if now - retry_from >= timedelta(minutes=5) and now.minute % 5 == 0:
-                events.append(f"retry:{now:%H%M}")
-        elif state in {"overdue", "dismantle"}:
-            events.append(state)
         label = {
             "check": "Проверьте позицию до 19:00",
             "overdue": "Срок проверки истёк",
@@ -190,16 +243,14 @@ async def notify(bot, now):
                    f"Цена: {_money(row['price_kopecks'])} · Себестоимость: {_money(row['cost_kopecks'])}")
         subject = f"Отгрузка №{row['number']}"
         photo = row["photos"][0] if row["photos"] else None
-        markup = showcase_keyboard(item_id, state)
         for worker in staff:
-            for event in events:
-                if event == "dismantle":
-                    event_day = created.date().isoformat()
-                else:
-                    event_day = day
-                await _send_once(bot, worker["id"], event_day, f"showcase:{item_id}:{event}",
+            if state == "check":
+                await notify_check_worker(bot, worker, director, row, now, subject, details, photo)
+            else:
+                event_day = created.date().isoformat()
+                await _send_once(bot, worker["id"], event_day, f"showcase:{item_id}:{state}",
                                  worker["telegram_id"], notification(f"🌷 {label}", subject, details),
-                                 reply_markup=markup, parse_mode="HTML", photo=photo)
+                                 reply_markup=showcase_keyboard(item_id, state), parse_mode="HTML", photo=photo)
         if director and director.get("telegram_id"):
             check_day = created.date() + timedelta(days=4)
             if now.date() == check_day:

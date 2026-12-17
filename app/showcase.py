@@ -18,11 +18,11 @@ def created_time(value):
     return MSK.localize(parsed) if parsed.tzinfo is None else parsed.astimezone(MSK)
 
 
-def phase(created, extended, now):
+def phase(created, extended, now, extended_at=None):
     check = created.date() + timedelta(days=4)
     if extended:
-        cutoff = check + timedelta(days=2)
-        return "dismantle" if now.date() >= cutoff else "extended"
+        cutoff = extended_at + timedelta(days=2) if extended_at else MSK.localize(datetime.combine(check + timedelta(days=2), created.time()))
+        return "dismantle" if now >= cutoff else "extended"
     if now.date() > check or (now.date() == check and now.hour >= 19):
         return "overdue"
     return "check" if now.date() == check else "fresh"
@@ -49,9 +49,10 @@ async def inventory(month=None):
     async with db.pool().acquire() as conn:
         if current:
             await conn.executemany("""
-                INSERT INTO showcase_tracking(shipment_id,category,number,created_at)
-                VALUES($1,$2,$3,$4) ON CONFLICT(shipment_id) DO NOTHING
-            """, [(key, row["category"], row["number"] or "", row["created_at"])
+                INSERT INTO showcase_tracking(shipment_id,category,number,created_at,price_kopecks,cost_kopecks,last_seen_at)
+                VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(shipment_id) DO UPDATE SET
+                    price_kopecks=excluded.price_kopecks,cost_kopecks=excluded.cost_kopecks,last_seen_at=excluded.last_seen_at
+            """, [(key, row["category"], row["number"] or "", row["created_at"], row["price_kopecks"], row["cost_kopecks"], now)
                   for key, row in current.items()])
         recorded = await conn.fetch("""
             SELECT * FROM showcase_tracking
@@ -70,12 +71,12 @@ async def inventory(month=None):
             row = current[shipment_id]
             rows.append({**row, "photo_count": len(tracked["photos"]),
                          "age": max(1, (now.date() - row["created_at"].date()).days + 1),
-                         "phase": phase(row["created_at"], tracked["extended"], now)})
+                         "phase": phase(row["created_at"], tracked["extended"], now, tracked["extended_at"])})
     rows.sort(key=lambda row: row["created_at"], reverse=True)
     return {"rows": rows, "month": month, "statistics": statistics, "reasons": reasons}
 
 
-async def apply_action(shipment_id, payload):
+async def apply_action(shipment_id, payload, actor_id=None):
     action = payload.get("action")
     reason = str(payload.get("reason") or "").strip()
     if action not in ACTIONS or len(reason) > 160 or (action in {"rebuild", "dismantle"} and not reason):
@@ -90,20 +91,23 @@ async def apply_action(shipment_id, payload):
                 return
             raise HTTPException(409, "Позиция уже обработана")
         created = row["created_at"].astimezone(MSK)
-        current_phase = phase(created, row["extended"], now)
+        current_phase = phase(created, row["extended"], now, row["extended_at"])
         if action == "extend":
-            if current_phase not in {"check", "overdue"} or now.date() >= created.date() + timedelta(days=6):
+            if current_phase != "check":
                 raise HTTPException(409, "Продление недоступно для этой позиции")
-            await conn.execute("UPDATE showcase_tracking SET extended=true,remind_at=NULL WHERE shipment_id=$1", shipment_id)
+            await conn.execute("UPDATE showcase_tracking SET extended=true,extended_at=$2,remind_at=NULL,reacted_at=$2,reacted_by=$3 WHERE shipment_id=$1", shipment_id, now, actor_id)
         elif action == "remind":
-            remind_at = now + timedelta(minutes=30)
+            minutes = payload.get("minutes", 30)
+            if type(minutes) is not int or minutes not in (15, 30, 60):
+                raise HTTPException(422, "Выберите 15, 30 минут или 1 час")
+            remind_at = now + timedelta(minutes=minutes)
             if current_phase != "check" or remind_at.hour >= 19:
                 raise HTTPException(409, "Напоминание доступно до 19:00 в день проверки")
-            await conn.execute("UPDATE showcase_tracking SET remind_at=$2 WHERE shipment_id=$1", shipment_id, remind_at)
+            await conn.execute("UPDATE showcase_tracking SET remind_at=$2,reacted_at=$3,reacted_by=$4 WHERE shipment_id=$1", shipment_id, remind_at, now, actor_id)
         else:
             await conn.execute(
-                "UPDATE showcase_tracking SET action=$2,reason=$3,remind_at=NULL WHERE shipment_id=$1",
-                shipment_id, action, reason or None)
+                "UPDATE showcase_tracking SET action=$2,reason=$3,remind_at=NULL,reacted_at=$4,reacted_by=$5 WHERE shipment_id=$1",
+                shipment_id, action, reason or None, now, actor_id)
 
 
 async def select_photo_shipment(text):
@@ -129,26 +133,38 @@ def showcase_keyboard(item_id, state):
     if state == "dismantle":
         return InlineKeyboardMarkup([[first[2], second[2]]])
     if state != "check":
-        second.remove(second[1])
+        first = first[1:]
+        second = [second[0], second[2]]
     return InlineKeyboardMarkup([first, second])
 
 
+def showcase_reminder_keyboard(item_id):
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(label, callback_data=f"show:remind{minutes}:{item_id}")
+        for minutes, label in ((15, "⏱ 15м"), (30, "⏱ 30м"), (60, "⏱ 1ч"))
+    ]])
+
+
+def _money(value):
+    return "нет данных" if value is None else f"{value / 100:,.2f}".replace(",", " ").replace(".", ",") + " ₽"
+
+
 async def notify(bot, now):
+    from app.bot.message_style import notification, when
     from app.bot.shifts import _send_once
 
-    staff = await db.get_scheduled_florists(now.date().isoformat())
-    if not staff:
-        return
+    day = now.date().isoformat()
+    staff = await db.get_scheduled_florists(day)
+    director = await db.get_director()
     async with db.pool().acquire() as conn:
         rows = await conn.fetch("""
             SELECT * FROM showcase_tracking
             WHERE action IS NULL AND (created_at AT TIME ZONE 'Europe/Moscow')::date <= $1::date - 4
-              AND (created_at AT TIME ZONE 'Europe/Moscow')::date >= $1::date - 6
-        """, now.date())
+              AND last_seen_at >= $2::timestamptz - interval '30 minutes'
+        """, now.date(), now)
     for row in rows:
         created = row["created_at"].astimezone(MSK)
-        state = phase(created, row["extended"], now)
-        label = "Проверьте позицию до 19:00"
+        state = phase(created, row["extended"], now, row["extended_at"])
         events = []
         if state == "check":
             events.append("morning")
@@ -156,13 +172,41 @@ async def notify(bot, now):
                 events.append("assembly")
             if row["remind_at"] and now >= row["remind_at"]:
                 events.append(f"remind:{row['remind_at'].isoformat()}")
+            assembly = MSK.localize(datetime.combine(now.date(), created.time()))
+            retry_from = max(assembly, row["remind_at"] or assembly)
+            if now - retry_from >= timedelta(minutes=5) and now.minute % 5 == 0:
+                events.append(f"retry:{now:%H%M}")
         elif state in {"overdue", "dismantle"}:
             events.append(state)
-            label = "Обязательно разобрать" if state == "dismantle" else "Срок проверки истёк"
+        label = {
+            "check": "Проверьте позицию до 19:00",
+            "overdue": "Срок проверки истёк",
+            "dismantle": "Обязательно разобрать",
+        }.get(state)
+        if not label:
+            continue
         item_id = row["shipment_id"]
+        details = (f"Сборка: {when(created.date().isoformat(), created.strftime('%H:%M'))}\n"
+                   f"Цена: {_money(row['price_kopecks'])} · Себестоимость: {_money(row['cost_kopecks'])}")
+        subject = f"Отгрузка №{row['number']}"
+        photo = row["photos"][0] if row["photos"] else None
         markup = showcase_keyboard(item_id, state)
         for worker in staff:
             for event in events:
-                await _send_once(bot, worker["id"], now.date().isoformat(), f"showcase:{item_id}:{event}",
-                                 worker["telegram_id"], f"🌷 <b>{label}</b>\n<b>Отгрузка №{escape(row['number'])}</b>"
-                                 f"\n<i>Время: {now:%H:%M}</i>", reply_markup=markup, parse_mode="HTML")
+                if event == "dismantle":
+                    event_day = created.date().isoformat()
+                else:
+                    event_day = day
+                await _send_once(bot, worker["id"], event_day, f"showcase:{item_id}:{event}",
+                                 worker["telegram_id"], notification(f"🌷 {label}", subject, details),
+                                 reply_markup=markup, parse_mode="HTML", photo=photo)
+        if director and director.get("telegram_id"):
+            check_day = created.date() + timedelta(days=4)
+            if now.date() == check_day:
+                await _send_once(bot, director["id"], day, f"showcase:{item_id}:director-check",
+                                 director["telegram_id"],
+                                 notification("🌷 Не продано 5 дней", subject, details), parse_mode="HTML", photo=photo)
+            if state == "dismantle":
+                await _send_once(bot, director["id"], created.date().isoformat(), f"showcase:{item_id}:director-final",
+                                 director["telegram_id"],
+                                 notification("🚨 Обязательно разобрать", subject, details), parse_mode="HTML", photo=photo)

@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 
 from app.utils import MSK
 
-LIMIT = 4
+LIMIT = 10
 REMINDER_INTERVAL = timedelta(minutes=5)
 
 

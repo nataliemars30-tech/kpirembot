@@ -8,8 +8,9 @@ from datetime import datetime, timedelta
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from telegram.error import TelegramError
 
+from app.bot.message_style import notification
 from app.bot.handlers import is_director
-from app.bot.task_reminders import answer_reminder, next_delivery, snooze_choices
+from app.bot.task_reminders import LIMIT, answer_reminder, next_delivery, snooze_choices
 from app.config import PUBLIC_URL
 from app.utils import MSK
 
@@ -37,13 +38,14 @@ class Pilot:
             self.timer = None
 
     def keyboard(self):
-        rows = [[InlineKeyboardButton(f"⏱ {n}м", callback_data=f"renpilot:{self.token}:{n}")
-                 for n in snooze_choices(self.task)]]
+        times = [InlineKeyboardButton(f"⏱ {n}м", callback_data=f"renpilot:{self.token}:{n}")
+                 for n in snooze_choices(self.task)]
+        rows = [times[i:i + 3] for i in range(0, len(times), 3)]
         state = self.task.get("reminder_state") or "{}"
         actions = [InlineKeyboardButton("✅ Готово", callback_data=f"renpilot:{self.token}:done")]
         if not json.loads(state).get("started_at"):
             actions.insert(0, InlineKeyboardButton("▶️ В работе", callback_data=f"renpilot:{self.token}:work"))
-        rows.append(actions)
+        rows.insert(0, actions)
         return InlineKeyboardMarkup([row for row in rows if row])
 
     def snapshot(self):
@@ -69,11 +71,11 @@ async def complete(app, chat_id, pilot):
     markup = None
     if PUBLIC_URL.startswith("https://"):
         markup = InlineKeyboardMarkup([[
-            InlineKeyboardButton("Открыть задачу в Mini App", web_app=WebAppInfo(url=PUBLIC_URL))
+            InlineKeyboardButton("📱 Mini App", web_app=WebAppInfo(url=PUBLIC_URL))
         ]])
     try:
         await app.bot.send_message(
-            chat_id, "Тест для директора · ТОП-18 выполнено.",
+            chat_id, notification("✅ Тест завершён", TITLE, "Задача выполнена"), parse_mode="HTML",
             reply_markup=markup,
         )
     except TelegramError:
@@ -111,20 +113,29 @@ async def _deliver(app, chat_id, pilot):
     kind, state = delivery
     pilot.task["reminder_state"] = json.dumps(state)
     _schedule(app, chat_id, pilot, state)
-    if kind == "stop":
+    if kind in {"stop", "director"}:
         return
-    if kind == "director":
-        await app.bot.send_message(
-            chat_id, f"Тест · {now:%H:%M} по сценарию. Директору: нет ответа на задачу «ТОП-18». Повторы остановлены.")
-        return
+    escalated = state.get("count") == LIMIT
+    if escalated:
+        state = {**state, "phase": "escalated", "due": None, "alerted": True}
+        pilot.task["reminder_state"] = json.dumps(state)
+        pilot.cancel_timer()
     heading = {
         "initial": "Новая задача",
         "retry": "Напоминание",
         "snoozed": f"Прошло {state.get('last_snooze', 0)} мин",
         "work_finished": "Плановое время работы истекло",
     }[kind]
-    await app.bot.send_message(chat_id, f"Тест · {now:%H:%M} по сценарию\n{heading}: ТОП-18 · 15 мин",
+    await app.bot.send_message(chat_id, notification(f"🔔 Тест · {heading}", TITLE, f"{now:%H:%M} · 15 мин"), parse_mode="HTML",
                                reply_markup=pilot.keyboard())
+    if escalated:
+        await app.bot.send_message(
+            chat_id, notification("🚨 Тест · Алерт директору", TITLE, f"{now:%H:%M} · 10 уведомлений без ответа"),
+            parse_mode="HTML")
+        await app.bot.send_message(
+            chat_id, notification("⚠️ Тест · Директор уведомлён", TITLE, "Нет реакции на 10 уведомлений"),
+            parse_mode="HTML")
+
 
 
 async def start(update, context):
@@ -135,9 +146,9 @@ async def start(update, context):
     if prior := sessions.pop(chat_id, None):
         prior.cancel_timer()
     await update.effective_message.reply_text(
-        "Пробное уведомление только в этом чате. 1 секунда = 1 минута по сценарию. "
+        "🧪 <b>Проверка уведомлений</b>\n<i>Тест только в этом чате. 1 секунда = 1 минута по сценарию. "
         "Карточка теста появится во вкладке «День» в Mini App. "
-        "Чтобы остановить тест, отправь /stop_test_notifications.")
+        "Чтобы остановить тест, отправь /stop_test_notifications.</i>", parse_mode="HTML")
     pilot = Pilot(asyncio.get_running_loop().time(), secrets.token_hex(4))
     sessions[chat_id] = pilot
     await _deliver(context.application, chat_id, pilot)
@@ -148,7 +159,7 @@ async def stop(update, context):
         return
     if pilot := context.application.bot_data.get(SESSIONS, {}).pop(update.effective_chat.id, None):
         pilot.cancel_timer()
-    await update.effective_message.reply_text("Тест остановлен.")
+    await update.effective_message.reply_text("⏹ <b>Тест остановлен.</b>", parse_mode="HTML")
 
 
 async def callback(update, context):
@@ -165,7 +176,7 @@ async def callback(update, context):
     if action == "done":
         await complete(context.application, chat_id, pilot)
         await query.answer()
-        await query.edit_message_text(f"{TITLE} выполнено.")
+        await query.edit_message_text(notification("✅ Тест завершён", TITLE, "Задача выполнена"), parse_mode="HTML")
         return
     now = pilot.now(asyncio.get_running_loop().time())
     state = answer_reminder(pilot.task, "work" if action == "work" else "snooze",
@@ -178,5 +189,5 @@ async def callback(update, context):
     await query.answer()
     due = datetime.fromisoformat(state["due"])
     text = "В работе" if action == "work" else "Отложено"
-    await query.edit_message_text(f"Тест · {text}. Напомню в {due:%H:%M} по сценарию.",
+    await query.edit_message_text(notification(f"⏱ Тест · {text}", TITLE, f"Напомню в {due:%H:%M}"), parse_mode="HTML",
                                   reply_markup=pilot.keyboard())

@@ -331,9 +331,9 @@ def shipment_router(current_user, registered_user) -> APIRouter:
 
     @router.post("/showcase/{shipment_id}/action")
     async def showcase_action(shipment_id: UUID, payload: dict, user=Depends(current_user)):
-        await registered_user(user)
+        employee = await registered_user(user)
         from app.showcase import apply_action
-        await apply_action(shipment_id, payload)
+        await apply_action(shipment_id, payload, employee["id"])
         return {"ok": True}
 
     @router.get("/inventory/{section}", dependencies=[Depends(require_director)])

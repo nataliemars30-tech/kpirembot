@@ -186,14 +186,12 @@ async def send_task(bot, florist, task_type, scheduled_time, force=False):
     if not await db.has_shift(florist["id"], today_s):
         return
     task_id = await db.create_task(task_type, florist["id"], today_s, scheduled_time)
-    texts = {
-        "vitrina_bouquets":     f"{scheduled_time} — Витрина готовых букетов!\nПришли фото:",
-        "vitrina_compositions": f"{scheduled_time} — Витрина готовых композиций!\nПришли фото:",
-        "flowwow":              f"{scheduled_time} — Пора обновить Flowwow!\nПришли скрин:",
-    }
+    from app.bot.message_style import notification
+    titles = {"vitrina_bouquets": "Витрина букетов", "vitrina_compositions": "Витрина композиций",
+              "flowwow": "Обновление Flowwow", "flowwow_copy": "Копирование в Flowwow"}
     try:
         msg = await bot.send_message(
-            florist["telegram_id"], texts.get(task_type, "Задача"),
+            florist["telegram_id"], notification("📋 Задача на смену", titles.get(task_type, "Задача"), f"{scheduled_time} · Пришлите фото или скрин"), parse_mode="HTML",
             reply_markup=kb.task_response_kb(task_id, task_type))
         await db.update_task(task_id, florist_msg_id=msg.message_id)
     except Exception as e:
@@ -230,10 +228,14 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         from uuid import UUID
         from fastapi import HTTPException
         from telegram import InputMediaPhoto
-        from app.showcase import apply_action
+        from app.showcase import apply_action, showcase_reminder_keyboard
         _, action, raw_id = data.split(":", 2)
         shipment_id = UUID(raw_id)
         if not user or not user.get("active"):
+            return
+        if action == "remind":
+            await q.message.reply_text("⏱ <b>Когда напомнить?</b>", parse_mode="HTML",
+                                       reply_markup=showcase_reminder_keyboard(shipment_id))
             return
         if action == "photos":
             async with db.pool().acquire() as conn:
@@ -249,11 +251,13 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         else:
             from html import escape
             try:
-                await apply_action(shipment_id, {"action": action})
+                minutes = {"remind15": 15, "remind30": 30, "remind60": 60}.get(action)
+                await apply_action(shipment_id, {"action": "remind", "minutes": minutes} if minutes else {"action": action}, user["id"])
             except HTTPException as error:
                 await q.message.reply_text(escape(str(error.detail)), parse_mode="HTML")
             else:
-                await safe_edit(q, "<b>Отметка сохранена.</b>", parse_mode="HTML")
+                await q.message.reply_text("✅ <b>Отметка сохранена.</b>", parse_mode="HTML")
+                await q.edit_message_reply_markup(reply_markup=None)
         return
 
     if data.startswith("assignment_ack:"):
@@ -1059,14 +1063,12 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # ── Фото ──────────────────────────────────────────────────
 
 async def resend_task_kb(bot, florist, task_type, task_id):
-    texts = {
-        "vitrina_bouquets":     "⏰ Напоминание — витрина букетов\nПришли фото:",
-        "vitrina_compositions": "⏰ Напоминание — витрина композиций\nПришли фото:",
-        "flowwow":              "⏰ Напоминание — Flowwow\nПришли фото или скрин:",
-    }
+    from app.bot.message_style import notification
+    titles = {"vitrina_bouquets": "Витрина букетов", "vitrina_compositions": "Витрина композиций",
+              "flowwow": "Обновление Flowwow", "flowwow_copy": "Копирование в Flowwow"}
     try:
         await bot.send_message(
-            florist["telegram_id"], texts.get(task_type, "Напоминание — пришли фото:"),
+            florist["telegram_id"], notification("🔔 Напоминание", titles.get(task_type, "Задача"), "Пришлите фото или скрин"), parse_mode="HTML",
             reply_markup=kb.task_response_kb(task_id, task_type))
     except Exception as e:
         log.error(f"resend_task_kb error: {e}")
@@ -1223,7 +1225,7 @@ async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         from fastapi import HTTPException
         from app.showcase import apply_action
         try:
-            await apply_action(UUID(pending[0]), {"action": pending[1], "reason": text})
+            await apply_action(UUID(pending[0]), {"action": pending[1], "reason": text}, user["id"])
         except HTTPException as error:
             await update.message.reply_text(escape(str(error.detail)), parse_mode="HTML")
             if error.status_code != 422:

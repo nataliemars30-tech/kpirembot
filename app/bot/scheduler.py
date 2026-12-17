@@ -1,6 +1,7 @@
 """Планировщик периодических задач бота."""
 import json
 import logging
+from html import escape
 from datetime import date as _date, datetime, timedelta
 
 from app.roster import name_key
@@ -123,7 +124,8 @@ async def job_flowwow_copy(app):
         task_id = await db.create_task("flowwow_copy", f["id"], today_s, "11:00")
         try:
             msg = await app.bot.send_message(
-                f["telegram_id"], "11:00 — Скопируй готовые букеты на Flowwow!",
+                f["telegram_id"], notification("🛍 Flowwow", "Скопируйте готовые букеты", "11:00"),
+                parse_mode="HTML",
                 reply_markup=kb.flowwow_copy_kb(task_id))
             await db.update_task(task_id, florist_msg_id=msg.message_id)
         except Exception as e:
@@ -168,7 +170,8 @@ async def job_all_task_reminders(app):
             if director and elapsed % 15 == 0:
                 try:
                     await app.bot.send_message(director["telegram_id"],
-                        f"Нет ответа — {f['name']}, {task_type.replace('_', ' ')} ({task_time})")
+                        notification("🚨 Нет ответа", f"{f['name']} · {task.get('title') or TASK_NAMES.get(task_type, task_type)}", escape(task_time)),
+                        parse_mode="HTML")
                 except Exception as e:
                     log.error(e)
 
@@ -190,9 +193,8 @@ async def job_timeout_check(app):
         if director:
             try:
                 await app.bot.send_message(director["telegram_id"],
-                    f"Задача закрыта — нет ответа\n"
-                    f"📋 «{t.get('title') or labels.get(t['type'], t['type'])}»\n"
-                    f"👤 {t['florist_name']}")
+                    notification("🚨 Задача закрыта без ответа", t.get("title") or labels.get(t["type"], t["type"]), escape(t["florist_name"])),
+                    parse_mode="HTML")
             except Exception as e:
                 log.error(e)
 
@@ -206,20 +208,33 @@ async def job_autorating(app):
             if not await can_notify_worker(await db.get_user(t["florist_tg"])):
                 continue
             await app.bot.send_message(t["florist_tg"],
-                f"Отчёт за {t['date']} засчитан как «Норм» автоматически")
+                notification("📋 Отчёт принят", "Автооценка «Норм»", when(t["date"], None)), parse_mode="HTML")
         except Exception as e:
             log.error(e)
 
 
 # ── Букеты и композиции ────────────────────────────────────
 
+TASK_NAMES = {
+    "vitrina_bouquets": "Витрина букетов",
+    "vitrina_compositions": "Витрина композиций",
+    "flowwow": "Flowwow",
+    "flowwow_copy": "Копирование в Flowwow",
+}
+
+
+def legacy_item_notice(heading, name, item, days):
+    detail = f"{days} дн. · Цена: {item['price']:,} ₽ · Себестоимость: {item['cost']:,} ₽"
+    return notification(heading, f"{name} №{item['id']}", detail.replace(",", " "))
+
+
 async def _notify_item_check(app, item, florist, caption, check_kb, kind: str):
     try:
         if item.get("photo_file_id"):
             await app.bot.send_photo(florist["telegram_id"], photo=item["photo_file_id"],
-                                     caption=caption, reply_markup=check_kb)
+                                     caption=caption, reply_markup=check_kb, parse_mode="HTML")
         else:
-            await app.bot.send_message(florist["telegram_id"], caption, reply_markup=check_kb)
+            await app.bot.send_message(florist["telegram_id"], caption, reply_markup=check_kb, parse_mode="HTML")
     except Exception as e:
         log.error(e)
 
@@ -231,13 +246,13 @@ async def job_bouquet_check_4day(app):
         fl = await db.get_user_by_id(b["florist_id"])
         if not await can_notify_worker(fl):
             continue
-        caption = f"Букету #{b['id']} уже {days} дня!\nЦена: {b['price']:,} ₽ · Что с ним?".replace(",", " ")
+        caption = legacy_item_notice("🌷 Проверка свежести", "Букет", b, days)
         await _notify_item_check(app, b, fl, caption, kb.bouquet_check_kb(b["id"]), "bouquet")
         await db.update_bouquet(b["id"], sent_4day=1)
         if director:
             try:
                 await app.bot.send_message(director["telegram_id"],
-                    f"Напомнила {b['florist_name']} о букете #{b['id']} ({days} дней)")
+                    notification("🌷 Проверка букета", f"№{b['id']} · {b['florist_name']}", f"{days} дн."), parse_mode="HTML")
             except Exception as e:
                 log.error(e)
 
@@ -249,13 +264,13 @@ async def job_bouquet_check_6day(app):
         fl = await db.get_user_by_id(b["florist_id"])
         if not await can_notify_worker(fl):
             continue
-        caption = f"Букету #{b['id']} уже {days} дней! Пора разобрать."
+        caption = legacy_item_notice("🗑 Пора разобрать", "Букет", b, days)
         await _notify_item_check(app, b, fl, caption, kb.bouquet_check_kb(b["id"]), "bouquet")
         await db.update_bouquet(b["id"], sent_6day=1)
         if director:
             try:
                 await app.bot.send_message(director["telegram_id"],
-                    f"Букет #{b['id']} — {b['florist_name']} — {days} дней, нужно разобрать!")
+                    notification("🗑 Разбор букета", f"№{b['id']} · {b['florist_name']}", f"{days} дн."), parse_mode="HTML")
             except Exception as e:
                 log.error(e)
 
@@ -268,14 +283,13 @@ async def job_composition_check_4day(app):
         fl = await db.get_user_by_id(c["florist_id"])
         if not await can_notify_worker(fl):
             continue
-        caption = (f"Композиции #{c['id']} уже {days} дня — срок годности истёк!\n"
-                   f"Цена: {c['price']:,} ₽ · Пора разобрать.".replace(",", " "))
+        caption = legacy_item_notice("🌷 Проверка свежести", "Композиция", c, days)
         await _notify_item_check(app, c, fl, caption, kb.composition_check_kb(c["id"]), "composition")
         await db.update_composition(c["id"], sent_4day=1)
         if director:
             try:
                 await app.bot.send_message(director["telegram_id"],
-                    f"Напомнила {c['florist_name']} разобрать композицию #{c['id']} ({days} дня, срок истёк)")
+                    notification("🌷 Проверка композиции", f"№{c['id']} · {c['florist_name']}", f"{days} дн."), parse_mode="HTML")
             except Exception as e:
                 log.error(e)
 
@@ -324,7 +338,8 @@ async def job_order_reminders(app):
         try:
             kind = "Свадебный" if order["type"] == "wedding" else "Обычный"
             await app.bot.send_message(recipient["telegram_id"],
-                f"Напоминание о заказе · {kind} · {order['client']}\n{order['date']} в {order['time']}")
+                notification("💐 Напоминание о заказе", f"{kind} · {order['client']}", when(order["date"], order["time"])),
+                parse_mode="HTML")
         except Exception:
             await db.release_order_reminder(order)
             log.exception("Could not deliver order reminder %s", order["id"])
@@ -491,12 +506,14 @@ async def job_custom_tasks(app):
                 event = f"task:{task['id']}:{reason}"
                 notified = await shifts._send_once(
                     app.bot, worker["id"], task["date"], event + ":director", director["telegram_id"],
-                    f"Задача не выполнена · {worker['name']} · {task.get('title') or 'Задача'}",
+                    notification("🚨 Задача не выполнена", f"{worker['name']} · {task.get('title') or 'Задача'}", f"Контроль в {now:%H:%M}"),
+                    parse_mode="HTML",
                 )
                 if notified and director["telegram_id"] != worker["telegram_id"]:
                     await shifts._send_once(
                         app.bot, worker["id"], task["date"], event + ":mirror", worker["telegram_id"],
-                        f"Директор уведомлён о невыполнении задачи «{task.get('title') or 'Задача'}».",
+                        notification("⚠️ Директор уведомлён", task.get("title") or "Задача", f"Контроль в {now:%H:%M}"),
+                        parse_mode="HTML",
                         reply_markup=kb.custom_task_kb(task["id"], bool(task.get("require_photo")), long_task=minutes >= 120),
                     )
         except Exception:
@@ -530,9 +547,9 @@ async def job_kpi_warning(app):
         if at_risk:
             try:
                 await app.bot.send_message(f["telegram_id"],
-                    "До конца месяца 5 дней!\n\nKPI под угрозой:\n" +
-                    "\n".join(f"— {r}" for r in at_risk) +
-                    "\n\nЕщё можно исправить. /moy_kpi для деталей.")
+                    notification("⚠️ KPI под угрозой", f["name"],
+                                 "До конца месяца 5 дней · /moy_kpi\n" + "\n".join(f"— {escape(r)}" for r in at_risk)),
+                    parse_mode="HTML")
             except Exception as e:
                 log.error(e)
 
@@ -543,10 +560,10 @@ async def job_weekly_report(app):
         return
     from app.kpi import calc_kpi
     ym = year_month()
-    lines = [f"Итог недели — {now_msk().strftime('%d.%m.%Y')}\n"]
+    lines = ["📊 <b>Итог недели</b>\n"]
     for f in await db.get_florists():
         kpi = await calc_kpi(f["id"], ym)
-        shifts = await db.get_month_shifts(f["id"], ym)
+        month_shifts = await db.get_month_shifts(f["id"], ym)
         bouquets = await db.get_month_bouquets(ym, f["id"])
         compositions = await db.get_month_compositions(ym, f["id"])
         sold_sum = sum((b.get("sold_price") or b.get("price") or 0)
@@ -555,10 +572,10 @@ async def job_weekly_report(app):
         lates = await db.get_month_lates(f["id"], ym)
         total_l = sum(lates.values())
         status = "✅ В порядке" if kpi["kpi_passed"] else "⚠️ Есть риски"
-        lines.append(f"{f['name']}: {len(shifts)} смен · "
-                     f"{sold_sum:,} ₽ · {total_l} опозданий · {status}".replace(",", " "))
+        lines.append(f"<b>{escape(f['name'])}</b> · <i>{len(month_shifts)} смен · "
+                     f"{sold_sum:,} ₽ · {total_l} опозданий · {status}</i>".replace(",", " "))
     try:
-        await app.bot.send_message(director["telegram_id"], "\n".join(lines))
+        await app.bot.send_message(director["telegram_id"], "\n".join(lines), parse_mode="HTML")
     except Exception as e:
         log.error(e)
 
@@ -571,7 +588,7 @@ async def job_monthly_report(app):
     from app.bot.claude_ai import generate_monthly_report
     report = await generate_monthly_report(prev)
     try:
-        await app.bot.send_message(director["telegram_id"], report)
+        await app.bot.send_message(director["telegram_id"], "📊 <b>Итог месяца</b>\n\n" + escape(report), parse_mode="HTML")
     except Exception as e:
         log.error(e)
 
@@ -633,7 +650,7 @@ def setup_scheduler(app) -> AsyncIOScheduler:
         scheduler.add_job(wrapn(job_explicit_task_reminders), "interval", seconds=30)
         scheduler.add_job(wrapn(job_shift_journal_sync), "interval", minutes=5)
         scheduler.add_job(wrapn(job_showcase_sync), CronTrigger(minute="0,15,30,45", timezone=tz))
-        scheduler.add_job(wrapn(job_showcase), "interval", minutes=5)
+        scheduler.add_job(wrapn(job_showcase), CronTrigger(minute="*/5", timezone=tz))
         scheduler.add_job(wrapn(job_order_approvals), CronTrigger(second=0, timezone=tz))
         scheduler.add_job(wrapn(job_order_reminders), "interval", minutes=1)
         scheduler.add_job(wrapn(job_mandatory_task_deadline), CronTrigger(hour=0, minute=5, timezone=tz),

@@ -1569,7 +1569,7 @@ function openShowcaseItem(row) {
       Цена: <strong>${showcaseMoney(row.price_kopecks)} ₽</strong> · Себестоимость: ${showcaseMoney(row.cost_kopecks)} ₽</p>
     <div class="showcase-age">${showcaseStatus(row)}</div>
     <div class="showcase-actions">
-      ${["check","overdue"].includes(row.phase) ? '<button data-action="extend">Проверено, всё ок (+2 дня)</button>' : ""}
+      ${row.phase === "check" ? '<button data-action="extend">Проверено, всё ок (+2 дня)</button>' : ""}
       <button data-action="rebuild">Пересобрать</button><button data-action="dismantle">Разобрать</button>
       <button data-action="sold">Продано</button>
       ${row.phase === "check" ? '<button data-action="remind">Отложить на 30 мин</button>' : ""}

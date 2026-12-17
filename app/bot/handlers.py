@@ -1228,6 +1228,23 @@ async def can_upload_showcase(user, ctx):
     return await is_manager(user) or await shifts.on_duty(user, today())
 
 
+def showcase_upload_key(user):
+    return f"showcase_upload_interrupted:{user['id']}"
+
+
+async def explain_interrupted_upload(update, ctx, user):
+    if (not private_chat(update) or not user.get("active")
+            or ctx.user_data.get("test_florist_enabled") or ctx.user_data.get("showcase_number")
+            or ctx.user_data.get("showcase_photo_shipment")):
+        return False
+    if not await db.get_setting(showcase_upload_key(user)):
+        return False
+    await send_showcase_prompt(update, "🔄 Загрузка прервалась",
+        "Бот перезапустился. Нажмите «Букет» или «Композиция», заново введите номер отгрузки и отправьте 6 фото.")
+    await db.set_setting(showcase_upload_key(user), "")
+    return True
+
+
 async def begin_showcase_upload(update, ctx, category):
     if not private_chat(update):
         return
@@ -1242,6 +1259,8 @@ async def begin_showcase_upload(update, ctx, category):
         ctx.user_data.pop(key, None)
     ctx.user_data["showcase_number"] = category
     demo = user["role"] == "director" and ctx.user_data.get("test_florist_enabled")
+    if not demo:
+        await db.set_setting(showcase_upload_key(user), category)
     await send_showcase_prompt(update, "🧪 Тест загрузки" if demo else "💐 Готовая позиция",
                                "Введите TEST для пробной отгрузки." if demo else "Введите номер отгрузки из МойСклад.")
 
@@ -1249,6 +1268,8 @@ async def begin_showcase_upload(update, ctx, category):
 async def photo_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = await db.get_user(update.effective_user.id)
     if not user:
+        return
+    if await explain_interrupted_upload(update, ctx, user):
         return
     file_id = update.message.photo[-1].file_id
 
@@ -1275,6 +1296,8 @@ async def photo_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 photos.pop()
                 raise
+        if not demo:
+            await db.set_setting(showcase_upload_key(user), "")
         ctx.user_data.pop("showcase_photo_shipment", None)
         ctx.user_data.pop("showcase_new_photos", None)
         detail = "6 фото приняты в тесте. Рабочая отгрузка не изменена." if demo else "Все 6 фото добавлены к отгрузке."
@@ -1288,6 +1311,21 @@ async def photo_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         else:
             await send_showcase_prompt(update, "🧪 Тестовый профиль", "Сначала откройте тест смены или загрузки.")
         return
+
+    if private_chat(update) and user.get("active") and not any(ctx.user_data.get(key) for key in (
+        "shift_open_photo", "shift_close_photo", "pending_custom_task_id", "pending_task_id", "manual_task_type",
+    )):
+        async with db.pool().acquire() as conn:
+            waiting = await conn.fetchval("""
+                SELECT EXISTS(SELECT 1 FROM tasks WHERE assigned_to=$1 AND date=$2
+                              AND status='waiting_photo' AND NOT rollover_missed)
+            """, user["id"], today())
+        if waiting:
+            await update.message.reply_text(notification(
+                "📷 Фото пока не привязано", "Ожидается фото задачи",
+                "Нажмите «Фото» в уведомлении о задаче и отправьте снимок ещё раз. Для чека сначала выберите открытие или закрытие смены."),
+                parse_mode="HTML")
+            return
 
     if await shifts.photo(update, ctx, user):
         return
@@ -1429,6 +1467,8 @@ async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     }
     if text.casefold() in showcase_menu:
         await begin_showcase_upload(update, ctx, showcase_menu[text.casefold()])
+        return
+    if await explain_interrupted_upload(update, ctx, user):
         return
     if category := ctx.user_data.get("showcase_number"):
         from app.showcase import select_photo_shipment

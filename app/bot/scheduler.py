@@ -84,6 +84,25 @@ async def job_shift_followup(app):
     await shifts.notify(app.bot, f"open-followup-{now_msk():%H%M}", today_msk())
 
 
+async def recover_shift_notifications(app):
+    """Catch up only the current shift checkpoint after downtime."""
+    now = now_msk()
+    clock = now.strftime("%H:%M")
+    day = now.date().isoformat()
+    if clock >= "21:00":
+        await shifts.notify(app.bot, "close", day)
+    if "10:20" <= clock < "21:00":
+        await shifts.escalate_unopened(app.bot, day)
+    elif "10:15" <= clock < "10:20":
+        await shifts.notify(app.bot, "open-followup-1015", day)
+    elif "10:10" <= clock < "10:15":
+        await shifts.notify(app.bot, "open-followup-1010", day)
+    elif "10:05" <= clock < "10:10":
+        await shifts.notify(app.bot, "urgent", day)
+    elif "10:00" <= clock < "10:05":
+        await shifts.notify(app.bot, "open", day)
+
+
 # ── Регламентные задачи ────────────────────────────────────
 
 async def job_vitrina_bouquets(app):
@@ -476,14 +495,24 @@ async def job_custom_tasks(app):
             fl = await db.get_user_by_id(t["assigned_to"])
             if not await can_notify_worker(fl):
                 continue
-            heading = "⏳ Повторное напоминание" if t.get("snoozed_until") else "🔔 Напоминание по задаче"
-            await app.bot.send_message(fl["telegram_id"],
-                notification(heading, t.get("title") or "Задача",
-                             when(t["date"], t.get("snoozed_until") or t["scheduled_time"])),
-                parse_mode="HTML",
-                reply_markup=kb.custom_task_kb(t["id"], require_photo=bool(t.get("require_photo")),
-                                               repeated=bool(t.get("snoozed_until")), long_task=(t.get("duration_min") or 0) >= 120))
-            await db.update_task(t["id"], sent_at=now_msk().isoformat())
+            async with db.pool().acquire() as conn, conn.transaction():
+                locked = await conn.fetchval("""
+                    SELECT id FROM tasks
+                    WHERE id=$1 AND date=$2 AND assigned_to=$3 AND scheduled_time=$4
+                      AND snoozed_until IS NOT DISTINCT FROM $5 AND status='pending'
+                      AND sent_at IS NULL
+                    FOR UPDATE SKIP LOCKED
+                """, t["id"], t["date"], t["assigned_to"], t["scheduled_time"], t.get("snoozed_until"))
+                if not locked:
+                    continue
+                heading = "⏳ Повторное напоминание" if t.get("snoozed_until") else "🔔 Напоминание по задаче"
+                await app.bot.send_message(fl["telegram_id"],
+                    notification(heading, t.get("title") or "Задача",
+                                 when(t["date"], t.get("snoozed_until") or t["scheduled_time"])),
+                    parse_mode="HTML",
+                    reply_markup=kb.custom_task_kb(t["id"], require_photo=bool(t.get("require_photo")),
+                                                   repeated=bool(t.get("snoozed_until")), long_task=(t.get("duration_min") or 0) >= 120))
+                await conn.execute("UPDATE tasks SET sent_at=$2 WHERE id=$1", t["id"], now_msk().isoformat())
         except Exception as e:
             log.error(e)
 
@@ -621,6 +650,9 @@ def setup_scheduler(app) -> AsyncIOScheduler:
         ch, cm = parse_time((await db.get_setting("vitrina_compositions_time", "18:00")) or "18:00")
         fh, fm = parse_time((await db.get_setting("flowwow_time", "15:00")) or "15:00")
 
+        startup = now_msk()
+        scheduler.add_job(wrapn(recover_shift_notifications), "date", run_date=startup,
+                          misfire_grace_time=60)
         scheduler.add_job(wrapn(job_shift_prompt), CronTrigger(hour=10, minute=0, timezone=tz),
                           misfire_grace_time=600)
         scheduler.add_job(wrapn(job_shift_reminder), CronTrigger(hour=10, minute=5, timezone=tz), misfire_grace_time=60)
@@ -649,16 +681,16 @@ def setup_scheduler(app) -> AsyncIOScheduler:
                           misfire_grace_time=3600)
         scheduler.add_job(wrapn(job_composition_check_4day), CronTrigger(hour=12, minute=0, timezone=tz),
                           misfire_grace_time=3600)
-        scheduler.add_job(wrapn(job_custom_tasks), "interval", minutes=5)
-        scheduler.add_job(wrapn(job_unacknowledged_task_alerts), "interval", seconds=30)
-        scheduler.add_job(wrapn(job_task_completions), "interval", seconds=15)
-        scheduler.add_job(wrapn(job_task_assignments), "interval", seconds=30)
-        scheduler.add_job(wrapn(job_explicit_task_reminders), "interval", seconds=30)
+        scheduler.add_job(wrapn(job_custom_tasks), "interval", minutes=5, next_run_time=startup, misfire_grace_time=60)
+        scheduler.add_job(wrapn(job_unacknowledged_task_alerts), "interval", seconds=30, next_run_time=startup, misfire_grace_time=60)
+        scheduler.add_job(wrapn(job_task_completions), "interval", seconds=15, next_run_time=startup, misfire_grace_time=60)
+        scheduler.add_job(wrapn(job_task_assignments), "interval", seconds=30, next_run_time=startup, misfire_grace_time=60)
+        scheduler.add_job(wrapn(job_explicit_task_reminders), "interval", seconds=30, next_run_time=startup, misfire_grace_time=60)
         scheduler.add_job(wrapn(job_shift_journal_sync), "interval", minutes=5)
         scheduler.add_job(wrapn(job_showcase_sync), CronTrigger(minute="0,15,30,45", timezone=tz))
         scheduler.add_job(wrapn(job_showcase), CronTrigger(minute="*/5", timezone=tz))
-        scheduler.add_job(wrapn(job_order_approvals), CronTrigger(second=0, timezone=tz))
-        scheduler.add_job(wrapn(job_order_reminders), "interval", minutes=1)
+        scheduler.add_job(wrapn(job_order_approvals), CronTrigger(second=0, timezone=tz), next_run_time=startup, misfire_grace_time=60)
+        scheduler.add_job(wrapn(job_order_reminders), "interval", minutes=1, next_run_time=startup, misfire_grace_time=60)
         scheduler.add_job(wrapn(job_mandatory_task_deadline), CronTrigger(hour=0, minute=5, timezone=tz),
                           misfire_grace_time=3600)
         scheduler.add_job(wrapn(job_close_shift_prompt), CronTrigger(hour=21, minute=0, timezone=tz))

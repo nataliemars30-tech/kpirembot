@@ -9,7 +9,7 @@ from app import db
 from app.bot import keyboards as kb
 from app.roster import name_key
 from app.config import ANTHROPIC_API_KEY, PUBLIC_URL, REGISTER_NAME
-from app.bot import shifts
+from app.bot import shifts, order_approvals
 from app.kpi import (TASK_LABELS, RATING_LABELS, calc_kpi, format_custom_tasks_stats,
                      format_kpi, format_sales_report)
 from app.utils import MSK, fmt_minutes, fmt_money, now_iso, now_time, today, year_month
@@ -205,6 +205,112 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     data = q.data
     user = await db.get_user(q.from_user.id)
+
+    if data.startswith(("longapprove:", "longdecline:")):
+        if not user or user["role"] != "director":
+            return
+        from app.bot import long_tasks
+        action, raw_id = data.split(":")
+        task_id = int(raw_id)
+        async with db.pool().acquire() as conn:
+            request = await conn.fetchrow("SELECT * FROM task_transfer_requests WHERE task_id=$1 AND decision IS NULL", task_id)
+        if not request:
+            await safe_edit(q, "Запрос уже обработан.")
+            return
+        if action == "longapprove":
+            accepted = await long_tasks.move(task_id, approved=True, expected_date=request["task_date"],
+                                             employee_id=request["employee_id"], request_required=True)
+            result = "Перенос разрешён без снижения баллов."
+        else:
+            async with db.pool().acquire() as conn:
+                accepted = await conn.fetchval("""
+                    UPDATE task_transfer_requests SET decision='declined'
+                    WHERE task_id=$1 AND decision IS NULL RETURNING task_id
+                """, task_id)
+            result = "Перенос не согласован."
+        if accepted:
+            employee = await db.get_user_by_id(request["employee_id"])
+            if employee and employee["telegram_id"] != q.from_user.id:
+                await ctx.bot.send_message(employee["telegram_id"], result)
+        await safe_edit(q, result if accepted else "Задача уже изменилась.")
+        return
+
+    if data.startswith("mtask_"):
+        task = await db.get_task(int(data.rsplit(":", 1)[-1]))
+        if not user or not task or (user["role"] != "director" and task["assigned_to"] != user["id"]):
+            return
+        if task["status"] not in ("pending", "in_hour") or task["date"] != today():
+            await q.message.reply_text("Это уведомление больше не актуально.")
+            return
+        if data.startswith(("mtask_ask_move:", "mtask_cannot_finish:")):
+            if (task.get("duration_min") or 0) < 120:
+                return
+            from app.bot import long_tasks
+            if data.startswith("mtask_cannot_finish:"):
+                moved = await long_tasks.move(task["id"], approved=False, expected_date=task["date"],
+                                              employee_id=task["assigned_to"])
+                if moved:
+                    await safe_edit(q, "Невыполнение учтено. Задача перенесена на завтра.")
+                return
+            director = await db.get_director()
+            if not director or not director.get("telegram_id"):
+                await q.message.reply_text("Не удалось найти получателя запроса.")
+                return
+            async with db.pool().acquire() as conn:
+                saved = await conn.fetchval("""
+                    INSERT INTO task_transfer_requests(task_id,task_date,employee_id) VALUES($1,$2,$3)
+                    ON CONFLICT(task_id) DO UPDATE SET task_date=excluded.task_date,
+                      employee_id=excluded.employee_id, decision=NULL
+                    WHERE task_transfer_requests.task_date <> excluded.task_date
+                    RETURNING task_id
+                """, task["id"], task["date"], task["assigned_to"])
+            if saved:
+                await db.update_task(task["id"], ack_at=now_iso())
+                try:
+                    await ctx.bot.send_message(director["telegram_id"], f"{user['name']} просит перенести «{task['title']}» на завтра.", reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton("Разрешить", callback_data=f"longapprove:{task['id']}"),
+                        InlineKeyboardButton("Отклонить", callback_data=f"longdecline:{task['id']}"),
+                    ]]))
+                except Exception:
+                    async with db.pool().acquire() as conn:
+                        await conn.execute("DELETE FROM task_transfer_requests WHERE task_id=$1 AND decision IS NULL", task["id"])
+                    raise
+                await safe_edit(q, "Запрос отправлен директору.")
+            else:
+                await q.message.reply_text("Запрос по этой задаче уже есть.")
+            return
+        if data.startswith("mtask_options:"):
+            await db.update_task(task["id"], ack_at=now_iso())
+            await q.edit_message_reply_markup(kb.custom_task_kb(task["id"], bool(task.get("require_photo"))))
+            return
+        if data.startswith("mtask_manual:"):
+            await db.update_task(task["id"], ack_at=now_iso())
+            ctx.user_data["manual_task_reminder"] = task["id"]
+            await q.message.reply_text("Во сколько напомнить сегодня? Напишите время в формате ЧЧ:ММ.")
+            return
+
+    if data.startswith("order_approval:"):
+        _, order_id, action = data.split(":", 2)
+        now = datetime.now(MSK)
+        order = await order_approvals.accessible_order(int(order_id), user, today())
+        if not order:
+            await safe_edit(q, "Согласование больше не доступно.")
+        elif action == "confirm":
+            if await db.confirm_new_order(order["id"]):
+                await safe_edit(q, "Заказ согласован.")
+        elif action == "manual":
+            ctx.user_data["order_approval_time"] = order["id"]
+            await q.message.reply_text("Во сколько напомнить? Напишите время в формате ЧЧ:ММ.")
+        else:
+            if action == "hour" and (now + timedelta(hours=1)).date() != now.date():
+                await q.message.reply_text("Срок согласования сегодня до 19:00.")
+                return
+            value = (now + timedelta(hours=1)).strftime("%H:%M") if action == "hour" else action
+            if await order_approvals.set_reminder(order, value, now):
+                await q.message.reply_text(f"Напомню в {value}.")
+            else:
+                await q.message.reply_text("Выберите время позже текущего и до 19:00.")
+        return
 
     if data.startswith("shift:"):
         if user and user["id"] == int(data.split(":")[1]):
@@ -646,8 +752,12 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         task = await db.get_task(task_id)
         if not task:
             return
-        snooze_until = (datetime.now(MSK) + timedelta(minutes=minutes)).strftime("%H:%M")
-        await db.update_task(task_id, snoozed_until=snooze_until, sent_at=None)
+        remind_at = datetime.now(MSK) + timedelta(minutes=minutes)
+        if minutes not in (15, 30, 60) or remind_at.date().isoformat() != task["date"]:
+            await q.message.reply_text("Выберите время напоминания в пределах дня задачи.")
+            return
+        snooze_until = remind_at.strftime("%H:%M")
+        await db.update_task(task_id, snoozed_until=snooze_until, ack_at=now_iso(), sent_at=None)
         await safe_edit(q, f"⏰ Напомню в {snooze_until}")
         fl = await db.get_user_by_id(task["assigned_to"])
         await send_to_director(ctx.bot,
@@ -909,6 +1019,19 @@ async def photo_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     file_id = update.message.photo[-1].file_id
 
+    if shipment_id := ctx.user_data.get("showcase_photo_shipment"):
+        from uuid import UUID
+        photos = ctx.user_data.setdefault("showcase_new_photos", [])
+        if file_id not in photos:
+            photos.append(file_id)
+        if len(photos) == 6:
+            async with db.pool().acquire() as conn:
+                await conn.execute("UPDATE showcase_tracking SET photos=$2 WHERE shipment_id=$1", UUID(shipment_id), photos)
+            ctx.user_data.pop("showcase_photo_shipment", None)
+            ctx.user_data.pop("showcase_new_photos", None)
+            await update.message.reply_text("Все 6 фото добавлены к отгрузке на «Витрине».")
+        return
+
     if await shifts.photo(update, ctx, user):
         return
 
@@ -1034,6 +1157,56 @@ async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Напиши /start чтобы зарегистрироваться.")
         return
     text = update.message.text.strip()
+
+    if text.casefold() in {"фото витрины", "добавить готовый букет", "добавить готовую композицию"}:
+        ctx.user_data.pop("showcase_photo_shipment", None)
+        ctx.user_data.pop("showcase_new_photos", None)
+        ctx.user_data["showcase_number"] = True
+        await update.message.reply_text("Введите точный номер отгрузки МойСклад.")
+        return
+    if ctx.user_data.get("showcase_number"):
+        from app.showcase import select_photo_shipment
+        from fastapi import HTTPException
+        try:
+            shipment_id = await select_photo_shipment(text)
+        except HTTPException as error:
+            await update.message.reply_text(str(error.detail))
+            return
+        if not shipment_id:
+            await update.message.reply_text("Не нашла одну отгрузку с этим номером. Проверьте номер и статус витрины.")
+            return
+        ctx.user_data.pop("showcase_number", None)
+        ctx.user_data["showcase_photo_shipment"] = shipment_id
+        await update.message.reply_text("Отправьте 6 фотографий букета или композиции.")
+        return
+
+    if task_id := ctx.user_data.get("manual_task_reminder"):
+        task = await db.get_task(task_id)
+        if not task or task["date"] != today() or task["status"] != "pending" or (
+            user["role"] != "director" and task["assigned_to"] != user["id"]
+        ):
+            ctx.user_data.pop("manual_task_reminder", None)
+            await update.message.reply_text("Эта задача больше не доступна для напоминания.")
+        elif not (when := _parse_time_str(text)) or when <= now_time():
+            await update.message.reply_text("Укажите более позднее время сегодня в формате ЧЧ:ММ.")
+        else:
+            await db.update_task(task_id, snoozed_until=when, sent_at=None)
+            ctx.user_data.pop("manual_task_reminder", None)
+            await update.message.reply_text(f"Напомню в {when}.")
+        return
+
+    if order_id := ctx.user_data.get("order_approval_time"):
+        now = datetime.now(MSK)
+        order = await order_approvals.accessible_order(order_id, user, today())
+        if not order:
+            ctx.user_data.pop("order_approval_time", None)
+            await update.message.reply_text("Согласование больше не доступно.")
+        elif await order_approvals.set_reminder(order, text, now):
+            ctx.user_data.pop("order_approval_time", None)
+            await update.message.reply_text(f"Напомню в {text}.")
+        else:
+            await update.message.reply_text("Введите время в формате ЧЧ:ММ, позже текущего и до 19:00.")
+        return
 
     # Кайдзен-идея (после /ideya без текста)
     if ctx.user_data.pop("awaiting_idea", None):

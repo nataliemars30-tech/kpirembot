@@ -12,7 +12,7 @@ from apscheduler.triggers.cron import CronTrigger
 from app import db
 from app.bot import keyboards as kb
 from app.bot.handlers import resend_task_kb, send_task
-from app.bot import shifts
+from app.bot import shifts, order_approvals
 from app.task_rollover import roll_unfinished_tasks
 from app.config import TIMEZONE
 from app.utils import MSK, now_iso, now_time, today, year_month
@@ -71,6 +71,14 @@ async def job_shift_prompt(app):
 
 async def job_shift_reminder(app):
     await shifts.notify(app.bot, "urgent", today_msk())
+
+
+async def job_shift_escalation(app):
+    await shifts.escalate_unopened(app.bot, today_msk())
+
+
+async def job_shift_followup(app):
+    await shifts.notify(app.bot, f"open-followup-{now_msk():%H%M}", today_msk())
 
 
 # ── Регламентные задачи ────────────────────────────────────
@@ -280,6 +288,28 @@ async def can_notify_worker(employee):
     return await shifts.on_duty(employee, today_msk())
 
 
+async def job_shift_journal_sync(app):
+    from app.shift_sheet import sync_shift_sheet
+    await sync_shift_sheet()
+
+
+async def job_showcase_sync(app):
+    from app.showcase import inventory
+    if 9 <= now_msk().hour <= 21:
+        await inventory()
+
+
+async def job_showcase(app):
+    from app.showcase import notify
+    now = now_msk()
+    if 10 <= now.hour <= 21:
+        await notify(app.bot, now)
+
+
+async def job_order_approvals(app):
+    await order_approvals.notify(app.bot, now_msk(), can_notify_worker)
+
+
 async def job_order_reminders(app):
     reminders = await db.due_order_reminders(now_msk())
     if not reminders:
@@ -306,7 +336,7 @@ async def job_explicit_task_reminders(app):
             await app.bot.send_message(
                 task["telegram_id"],
                 f"Напоминание · {task['title']}\n{task['date']} в {task['scheduled_time']}",
-                reply_markup=kb.custom_task_kb(task["id"], require_photo=bool(task["require_photo"])),
+                reply_markup=kb.custom_task_kb(task["id"], require_photo=bool(task["require_photo"]), long_task=(task.get("duration_min") or 0) >= 120),
             )
         except Exception:
             await db.release_task_reminder(task)
@@ -333,43 +363,67 @@ async def job_custom_tasks(app):
                 f"Новая задача: <b>«{t.get('title') or '—'}»</b>\n"
                 f"🕐 {t.get('scheduled_time', '')}\n\n<i>{diff_emoji}</i>",
                 parse_mode="HTML",
-                reply_markup=kb.custom_task_kb(t["id"], require_photo=bool(t.get("require_photo"))))
+                reply_markup=kb.custom_task_kb(t["id"], require_photo=bool(t.get("require_photo")),
+                                               repeated=bool(t.get("snoozed_until")), long_task=(t.get("duration_min") or 0) >= 120))
             await db.update_task(t["id"], sent_at=now_msk().isoformat())
         except Exception as e:
             log.error(e)
 
-    # Повторы каждые 10 минут — задачи без ответа
     now = now_msk()
-    pending = await db.get_pending_sent_custom_tasks(today_s)
-    for t in pending:
+    for task in await db.get_open_tasks():
+        if task["date"] != today_s:
+            continue
         try:
-            if t.get("snoozed_until") and now_t < t["snoozed_until"]:
+            worker = await db.get_user_by_id(task["assigned_to"])
+            if not await can_notify_worker(worker):
                 continue
-            sent_at = datetime.fromisoformat(str(t["sent_at"]))
-            if sent_at.tzinfo is None:
-                sent_at = MSK.localize(sent_at)
-            elapsed = (now - sent_at).total_seconds() / 60
-            if elapsed < 10:
-                continue
-            fl = await db.get_user_by_id(t["assigned_to"])
-            if not await can_notify_worker(fl):
-                continue
-            diff_label = {"light": "🌱 Когда-нибудь", "normal": "⭐️ Обычная",
-                          "hard": "❗️ Срочная"}.get(t.get("difficulty") or "normal", "⭐️")
-            if int(elapsed) % 10 < 5:
-                await app.bot.send_message(fl["telegram_id"],
-                    f"Напоминание: <b>«{t.get('title') or '—'}»</b>\n"
-                    f"🕐 {t.get('scheduled_time', '')}\n\n<i>{diff_label}</i>",
-                    parse_mode="HTML",
-                    reply_markup=kb.custom_task_kb(t["id"], require_photo=bool(t.get("require_photo"))))
-            if director and int(elapsed) % 60 < 5:
-                await app.bot.send_message(director["telegram_id"],
-                    f"⏳ <b>{fl['name']}</b> не отвечает на задачу\n"
-                    f"«{t.get('title') or '—'}»\n\n<i>уже {int(elapsed)} мин</i>",
-                    parse_mode="HTML",
-                    reply_markup=kb.ask_reason_kb(t["id"]))
-        except Exception as e:
-            log.error(e)
+            minutes = task.get("duration_min") or 30
+            scheduled = task.get("scheduled_time")
+            sent = task.get("sent_at")
+            deadline = None
+            reason = None
+            if minutes >= 120:
+                deadline = now.replace(hour=18, minute=0, second=0, microsecond=0)
+                reason = "long-deadline"
+            elif task.get("ack_at") and scheduled:
+                start = datetime.fromisoformat(f"{task['date']}T{scheduled}")
+                deadline = MSK.localize(start) + timedelta(minutes=minutes * 4)
+                reason = "duration-x4"
+            elif sent and not task.get("ack_at") and not task.get("snoozed_until"):
+                delivered_at = datetime.fromisoformat(str(sent))
+                if delivered_at.tzinfo is None:
+                    delivered_at = MSK.localize(delivered_at)
+                elapsed = (now - delivered_at).total_seconds() // 60
+                if elapsed >= 5:
+                    repeat_prefix = f"task:{task['id']}:repeat:"
+                    async with db.pool().acquire() as conn:
+                        repeats = await conn.fetchval(
+                            """SELECT count(*) FROM shift_notifications
+                               WHERE user_id=$1 AND date=$2 AND kind LIKE $3""",
+                            worker["id"], task["date"], repeat_prefix + "%")
+                    if repeats < 9:
+                        await shifts._send_once(
+                            app.bot, worker["id"], task["date"], repeat_prefix + str(int(elapsed // 5)),
+                            worker["telegram_id"], f"Напоминание · {task.get('title') or 'Задача'}",
+                            reply_markup=kb.custom_task_kb(task["id"], require_photo=bool(task.get("require_photo"))),
+                        )
+                    else:
+                        reason = "no-response"
+                        deadline = now
+            if director and director.get("telegram_id") and deadline and now >= deadline:
+                event = f"task:{task['id']}:{reason}"
+                notified = await shifts._send_once(
+                    app.bot, worker["id"], task["date"], event + ":director", director["telegram_id"],
+                    f"Задача не выполнена · {worker['name']} · {task.get('title') or 'Задача'}",
+                )
+                if notified and director["telegram_id"] != worker["telegram_id"]:
+                    await shifts._send_once(
+                        app.bot, worker["id"], task["date"], event + ":mirror", worker["telegram_id"],
+                        f"Директор уведомлён о невыполнении задачи «{task.get('title') or 'Задача'}».",
+                        reply_markup=kb.custom_task_kb(task["id"], bool(task.get("require_photo")), long_task=minutes >= 120),
+                    )
+        except Exception:
+            log.exception("Task reminder or escalation failed for %s", task["id"])
 
 
 async def job_mandatory_task_deadline(app):
@@ -472,6 +526,11 @@ def setup_scheduler(app) -> AsyncIOScheduler:
                           misfire_grace_time=600)
         scheduler.add_job(wrapn(job_shift_reminder), CronTrigger(hour=10, minute=5, timezone=tz), misfire_grace_time=60)
 
+        scheduler.add_job(wrapn(job_shift_followup), CronTrigger(hour=10, minute="10,15", timezone=tz),
+                          misfire_grace_time=60)
+        scheduler.add_job(wrapn(job_shift_escalation), CronTrigger(hour=10, minute=20, timezone=tz),
+                          misfire_grace_time=60)
+
         scheduler.add_job(wrapn(job_generate_standards), CronTrigger(hour=6, minute=10, timezone=tz),
                           misfire_grace_time=3600)
         scheduler.add_job(wrapn(job_generate_standards), CronTrigger(hour=14, minute=10, timezone=tz),
@@ -493,6 +552,10 @@ def setup_scheduler(app) -> AsyncIOScheduler:
                           misfire_grace_time=3600)
         scheduler.add_job(wrapn(job_custom_tasks), "interval", minutes=5)
         scheduler.add_job(wrapn(job_explicit_task_reminders), "interval", seconds=30)
+        scheduler.add_job(wrapn(job_shift_journal_sync), "interval", minutes=5)
+        scheduler.add_job(wrapn(job_showcase_sync), CronTrigger(minute="0,15,30,45", timezone=tz))
+        scheduler.add_job(wrapn(job_showcase), "interval", minutes=5)
+        scheduler.add_job(wrapn(job_order_approvals), CronTrigger(second=0, timezone=tz))
         scheduler.add_job(wrapn(job_order_reminders), "interval", minutes=1)
         scheduler.add_job(wrapn(job_mandatory_task_deadline), CronTrigger(hour=0, minute=5, timezone=tz),
                           misfire_grace_time=3600)

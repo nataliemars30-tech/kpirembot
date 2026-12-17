@@ -218,6 +218,63 @@ async def shipment_day(day: date, include_summary: bool, limit: int, offset: int
     return page
 
 
+async def showcase_shipments():
+    categories = {
+        "bouquet": os.environ.get("MOYSKLAD_SHOWCASE_BOUQUET_STATE", "").strip(),
+        "composition": os.environ.get("MOYSKLAD_SHOWCASE_COMPOSITION_STATE", "").strip(),
+    }
+    names = {
+        "bouquet": {"букет витирина", "букет витрина"},
+        "composition": {"композиция витрина"},
+    }
+    missing = [kind for kind, value in categories.items() if not value]
+    if missing:
+        metadata = await _read_json("entity/demand/metadata", {})
+        states = metadata.get("states") or []
+        for kind in missing:
+            matches = [
+                _reference_id(state) for state in states if isinstance(state, dict)
+                and " ".join(str(state.get("name", "")).casefold().split()) in names[kind]
+            ]
+            if len(matches) != 1 or not matches[0]:
+                labels = " / ".join(sorted(names[kind]))
+                raise HTTPException(503, f"Нужен один статус отгрузки МойСклад: {labels}")
+            categories[kind] = matches[0]
+    try:
+        categories = {key: str(UUID(value)) for key, value in categories.items()}
+    except ValueError:
+        raise HTTPException(503, "Неверный ID статуса «Витрины» в настройках МойСклад") from None
+    if len(set(categories.values())) != len(categories):
+        raise HTTPException(503, "Для букетов и композиций нужны разные статусы МойСклад")
+    cost_field = os.environ.get("MOYSKLAD_SHOWCASE_COST_ATTRIBUTE", "Себестоимость").strip().casefold()
+
+    async def list_category(kind, state):
+        rows = []
+        offset = 0
+        limit = 100
+        while True:
+            result = await _read_collection("entity/demand", {
+                "filter": f"state={API_ROOT}entity/demand/metadata/states/{state}",
+                "limit": limit, "offset": offset, "order": "created,desc",
+            })
+            for shipment in result["rows"]:
+                raw_cost = next((attribute.get("value") for attribute in shipment.get("attributes", [])
+                                 if cost_field and attribute.get("name", "").casefold() == cost_field), None)
+                rows.append({
+                    "id": shipment.get("id"), "number": shipment.get("name"),
+                    "created_at": shipment.get("created"), "category": kind,
+                    "price_kopecks": shipment.get("sum"),
+                    "cost_kopecks": int(Decimal(str(raw_cost)) * 100)
+                    if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) else None,
+                })
+            if len(result["rows"]) < limit:
+                return rows
+            offset += limit
+
+    groups = await asyncio.gather(*(list_category(*item) for item in categories.items()))
+    return [item for group in groups for item in group]
+
+
 def shipment_router(current_user, registered_user) -> APIRouter:
     router = APIRouter(prefix="/api/integrations/moysklad")
 
@@ -265,6 +322,19 @@ def shipment_router(current_user, registered_user) -> APIRouter:
             "discount_pct": item.get("discount"),
         } for item in payload["rows"]]
         return _page(payload, rows, limit, offset)
+
+    @router.get("/showcase")
+    async def showcase(month: str | None = None, user=Depends(current_user)):
+        await registered_user(user)
+        from app.showcase import inventory
+        return await inventory(month)
+
+    @router.post("/showcase/{shipment_id}/action")
+    async def showcase_action(shipment_id: UUID, payload: dict, user=Depends(current_user)):
+        await registered_user(user)
+        from app.showcase import apply_action
+        await apply_action(shipment_id, payload)
+        return {"ok": True}
 
     @router.get("/inventory/{section}", dependencies=[Depends(require_director)])
     async def inventory(section: str, offset: int = Query(0, ge=0)):

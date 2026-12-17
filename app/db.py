@@ -349,6 +349,23 @@ async def init_db():
             CREATE TABLE IF NOT EXISTS ren_schedule_days (
                 day DATE PRIMARY KEY, names TEXT[] NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS showcase_tracking (
+                shipment_id UUID PRIMARY KEY,
+                category TEXT NOT NULL,
+                number TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL,
+                photos TEXT[] NOT NULL DEFAULT '{}',
+                action TEXT,
+                reason TEXT,
+                extended BOOLEAN NOT NULL DEFAULT false,
+                remind_at TIMESTAMPTZ
+            );
+            CREATE TABLE IF NOT EXISTS task_transfer_requests (
+                task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                task_date TEXT NOT NULL,
+                employee_id INTEGER NOT NULL,
+                decision TEXT
+            );
             CREATE TABLE IF NOT EXISTS shift_notifications (
                 user_id INTEGER NOT NULL, date TEXT NOT NULL, kind TEXT NOT NULL,
                 PRIMARY KEY (user_id,date,kind)
@@ -757,7 +774,7 @@ async def get_due_custom_tasks(date_str: str, time_str: str) -> list:
     async with pool().acquire() as conn:
         return [dict(r) for r in await conn.fetch(
             "SELECT * FROM tasks WHERE type IN ('custom','standard') AND date = $1 AND sent_at IS NULL "
-            "AND scheduled_time <= $2 AND status = 'pending' AND reminder_minutes IS NULL "
+            "AND scheduled_time <= $2 AND status = 'pending' AND (reminder_minutes IS NULL OR snoozed_until IS NOT NULL) "
             "AND (snoozed_until IS NULL OR snoozed_until <= $2)", date_str, time_str)]
 
 

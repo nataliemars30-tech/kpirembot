@@ -110,11 +110,17 @@ async def apply_action(shipment_id, payload, actor_id=None):
                 shipment_id, action, reason or None, now, actor_id)
 
 
+def _norm_shipment_number(value: str) -> str:
+    cleaned = str(value or "").strip().lstrip("№").strip()
+    return cleaned.lstrip("0") or "0" if cleaned.isdigit() else cleaned.casefold()
+
+
 async def select_photo_shipment(text, category=None):
     from app.web.moysklad import showcase_shipments
 
+    target = _norm_shipment_number(text)
     matches = [row for row in await showcase_shipments()
-               if row["number"] == text.strip().lstrip("№").strip()
+               if _norm_shipment_number(row["number"]) == target
                and (category is None or row["category"] == category)]
     if len(matches) != 1:
         return None

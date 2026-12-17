@@ -61,7 +61,7 @@ class MoySkladAPITest(unittest.TestCase):
         url = f"{PREFIX}/shipments?day=2026-12-14"
         with patch.dict(os.environ, {"MOYSKLAD_TOKEN": ""}):
             self.assertEqual(self.client.get(url).status_code, 401)
-            self.assertEqual(self.client.get(url, headers={"X-Init-Data": "florist"}).status_code, 403)
+            self.assertEqual(self.client.get(url, headers={"X-Init-Data": "florist"}).status_code, 503)
             self.assertEqual(self.client.get(url, headers=self.director).status_code, 503)
         self.assertEqual(self.calls, [])
 

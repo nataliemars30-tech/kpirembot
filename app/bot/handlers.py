@@ -8,6 +8,8 @@ from telegram import BotCommand, BotCommandScopeChat, InlineKeyboardButton, Inli
 from telegram.ext import ContextTypes
 
 from app import db
+from app.access import is_manager
+from app.order_workflow import ORDER_STATUSES, order_status
 from app.bot.message_style import notification, when
 from app.bot import task_completion
 from app.bot import keyboards as kb
@@ -41,6 +43,7 @@ async def cmd_bind_arsen(update, ctx):
         await update.message.reply_text("<b>Активный аккаунт Арсена с таким ID не найден.</b>", parse_mode="HTML")
         return
     await db.set_setting("arsen_manager_telegram_id", str(target["telegram_id"]))
+    await set_user_commands(ctx.bot, target["telegram_id"], target["role"])
     await update.message.reply_text("<b>Доступ Арсена подтверждён.</b>", parse_mode="HTML")
 
 
@@ -79,7 +82,8 @@ async def set_user_commands(bot, telegram_id: int, role: str):
         BotCommand("otkryt", "Открыть смену"),
         BotCommand("zakryt", "Закрыть смену"),
         BotCommand("zadacha", "Поставить себе задачу"),
-        BotCommand("zadachi", "Мои открытые задачи"),
+        BotCommand("zadachi", "Открытые задачи на сегодня"),
+        BotCommand("zakazy", "Заказы на сегодня"),
         BotCommand("buket", "Добавить букет"),
         BotCommand("vitrina", "Активные букеты"),
         BotCommand("kompoziciya", "Добавить композицию"),
@@ -92,7 +96,10 @@ async def set_user_commands(bot, telegram_id: int, role: str):
     director_commands = [
         BotCommand("zadacha", "Поставить задачу"),
         BotCommand("test_florist", "Тест профиля флориста"),
-        BotCommand("zadachi", "Все открытые задачи"),
+        BotCommand("zadachi", "Все открытые задачи на сегодня"),
+        BotCommand("zakazy", "Заказы на сегодня"),
+        BotCommand("buket", "Добавить букет"),
+        BotCommand("kompoziciya", "Добавить композицию"),
         BotCommand("chasy", "Часы и переработки"),
         BotCommand("kpi", "KPI флористов"),
         BotCommand("otchet", "Отчёт"),
@@ -103,7 +110,9 @@ async def set_user_commands(bot, telegram_id: int, role: str):
         BotCommand("ideya", "Кайдзен-идеи флористов"),
     ]
     try:
-        cmds = director_commands if role == "director" else florist_commands
+        cmds = director_commands if await is_manager(await db.get_user(telegram_id)) else florist_commands
+        if role != "director":
+            cmds = [command for command in cmds if command.command not in {"test_florist", "chasy", "kpi", "otchet", "nastroyki"}]
         await bot.set_my_commands(cmds, scope=BotCommandScopeChat(chat_id=telegram_id))
     except Exception as e:
         log.error(f"set_my_commands: {e}")
@@ -182,7 +191,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     detail = "Директор" if director else "Сотрудник" if helper else "Сегодня на смене" if on_shift else "Сегодня выходной"
     label = NAMES.get(name_key(user["name"]), user["name"]) if not director else user["name"]
     await update.message.reply_text(notification("👋 Добро пожаловать", label, detail),
-                                    parse_mode="HTML", reply_markup=shifts.keyboard(director=director, helper=helper))
+                                    parse_mode="HTML", reply_markup=shifts.keyboard(director=await is_manager(user), helper=helper))
 
 
 async def cmd_florist_profile(update, ctx):
@@ -258,8 +267,9 @@ async def staff_callback(update, ctx, user):
                                        parse_mode="HTML")
         return
     await set_user_commands(ctx.bot, target, "florist")
+    manager = await is_manager(await db.get_user(target))
     await ctx.bot.send_message(target, notification("✅ Профиль привязан", name, "Откройте /start для проверки смены."),
-                               parse_mode="HTML", reply_markup=shifts.keyboard(helper=key == "arsen"))
+                               parse_mode="HTML", reply_markup=shifts.keyboard(director=manager, helper=key == "arsen"))
     await safe_edit(q, notification("✅ Сотрудник привязан", name, f"Telegram ID: {target}"), parse_mode="HTML")
 
 
@@ -1200,7 +1210,7 @@ async def can_upload_showcase(user, ctx):
         return False
     if user["role"] == "director":
         return not ctx.user_data.get("test_florist_enabled") or bool(ctx.user_data.get("test_florist_name"))
-    return await shifts.on_duty(user, today())
+    return await is_manager(user) or await shifts.on_duty(user, today())
 
 
 async def begin_showcase_upload(update, ctx, category):
@@ -1373,6 +1383,14 @@ async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Напиши /start чтобы зарегистрироваться.")
         return
     text = update.message.text.strip()
+
+    if text in (kb.TASKS, kb.ALL_TASKS, kb.ORDERS):
+        handler = cmd_view_orders if text == kb.ORDERS else cmd_view_tasks
+        await handler(update, ctx)
+        return
+    if text in (kb.BOUQUET, kb.COMPOSITION):
+        await begin_showcase_upload(update, ctx, "bouquet" if text == kb.BOUQUET else "composition")
+        return
 
     if pending := ctx.user_data.get("showcase_pending_action"):
         from uuid import UUID
@@ -2106,29 +2124,64 @@ async def _save_idea(update: Update, ctx: ContextTypes.DEFAULT_TYPE, user: dict,
         parse_mode="HTML", reply_markup=kb.idea_rate_kb(idea_id))
 
 
-async def cmd_view_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def menu_employee(update, ctx):
+    if not private_chat(update):
+        return None
     user = await db.get_user(update.effective_user.id)
+    if not user or not user.get("active"):
+        return None
+    if user["role"] == "director" and ctx.user_data.get("test_florist_enabled"):
+        await send_showcase_prompt(update, "🧪 Тестовый профиль", "Для просмотра рабочих данных выйдите из теста: /test_florist off.")
+        return None
+    return user
+
+
+async def cmd_view_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    user = await menu_employee(update, ctx)
     if not user:
         return
-    from app.access import is_manager
+    day = today()
     manager = await is_manager(user)
-    tasks = await db.get_open_tasks() if manager else await db.get_open_tasks(user["id"])
-    if not tasks:
-        await update.message.reply_text("Открытых задач нет 🌸")
+    rows = await db.get_tasks_between(day, day, None if manager else user["id"])
+    tasks = [
+        task for task in rows
+        if task["type"] in ("custom", "standard") and task["status"] in ("pending", "in_hour")
+    ]
+    await update.message.reply_text(
+        f"<b>📋 Открытые задачи</b>\n<i>Сегодня · {len(tasks)}</i>", parse_mode="HTML")
+    for task in tasks:
+        detail = when(day, task.get("scheduled_time"))
+        if manager and task.get("florist_name"):
+            detail += f" · {escape(task['florist_name'])}"
+        require_photo = bool(task.get("require_photo"))
+        if require_photo:
+            detail += " · Фото"
+        buttons = None
+        if user["role"] == "florist" and task["assigned_to"] == user["id"]:
+            buttons = kb.custom_task_kb(task["id"], require_photo=require_photo)
+        await update.message.reply_text(
+            f"<b>{escape(task.get('title') or 'Задача')}</b>\n<i>{detail}</i>",
+            parse_mode="HTML", reply_markup=buttons)
+
+
+async def cmd_view_orders(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not await menu_employee(update, ctx):
         return
-    await update.message.reply_text(f"📋 Открытых задач: {len(tasks)}")
-    for t in tasks:
-        diff = TASK_DIFFICULTY_LABELS.get(t.get("difficulty") or "normal", "")
-        mand = " 🔴 день в день" if t.get("mandatory") else ""
-        photo = " 📷 с фото" if t.get("require_photo") else ""
-        who = f"\nФлорист: {t['florist_name']}" if manager else ""
-        text = (f"«{t.get('title') or '—'}»{who}\n"
-                f"{t['date']} {t['scheduled_time']} · {diff}{mand}{photo}")
-        if user["role"] == "florist":
-            await update.message.reply_text(
-                text, reply_markup=kb.custom_task_kb(t["id"], require_photo=bool(t.get("require_photo"))))
-        else:
-            await update.message.reply_text(text)
+    day = today()
+    orders = await db.get_orders(day, day)
+    heading = f"<b>🛍 Заказы</b>\n<i>Сегодня · {len(orders)}</i>"
+    message = heading
+    for order in orders:
+        status = ORDER_STATUSES.get(order_status(order.get("status")), "Статус уточняется")
+        kind = "Свадебный" if order.get("type") == "wedding" else "Обычный"
+        time_label = when(day, order.get("time")) if order.get("time") else "Время уточняется"
+        client = escape((order.get("client") or "Клиент не указан")[:250])
+        line = f"\n\n<b>{client}</b>\n<i>{time_label} · {kind} · {status}</i>"
+        if len(message) + len(line) > 4000:
+            await update.message.reply_text(message, parse_mode="HTML")
+            message = heading
+        message += line
+    await update.message.reply_text(message, parse_mode="HTML")
 
 
 async def cmd_buket(update: Update, ctx: ContextTypes.DEFAULT_TYPE):

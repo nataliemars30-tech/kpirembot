@@ -3,6 +3,13 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from app.config import PUBLIC_URL
 
 
+BOUQUET = "💐 Букет"
+COMPOSITION = "🎋 Композиция"
+TASKS = "📋 Задачи"
+ALL_TASKS = "📋 Все задачи"
+ORDERS = "🛍 Заказы"
+
+
 def miniapp_kb():
     """Кнопка открытия Mini App."""
     return InlineKeyboardMarkup([[

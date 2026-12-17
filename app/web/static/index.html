@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>REN flowers</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/style.css?v=ren-showcase-alerts">
+  <link rel="stylesheet" href="/static/style.css?v=ren-responsive">
 </head>
 <body>
   <div class="app">
@@ -18,7 +18,9 @@
         </div>
         <div class="shift-pill" id="shift-pill"><span class="dot"></span><span id="on-shift"></span></div>
       </div>
-      <div class="role-bar" id="roleBar"></div>
+      <div class="header-tools"><div class="role-bar" id="roleBar"></div>
+        <button id="refreshView" class="view-refresh" type="button" aria-label="Обновить экран" title="Обновить экран">↻</button>
+      </div>
     </header>
 
     <main id="viewContainer"></main>
@@ -37,6 +39,6 @@
     <div class="modal-sheet" id="modalSheet"></div>
   </div>
 
-  <script src="/static/app.js?v=ren-showcase-alerts"></script>
+  <script src="/static/app.js?v=ren-responsive"></script>
 </body>
 </html>

@@ -10,6 +10,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from app import db
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from app.bot import keyboards as kb
 from app.bot.handlers import resend_task_kb, send_task
 from app.bot import shifts, order_approvals
@@ -346,7 +347,10 @@ async def job_task_assignments(app):
                 app.bot, employee["id"], today_msk(),
                 f"assignment:{row['task_id']}:{row['requested_at'].isoformat()}",
                 employee["telegram_id"],
-                f"Вам назначена задача «{row['title']}» · {row['date']} {row['scheduled_time'] or ''}".rstrip(),
+                f"Новая задача «{row['title']}» · {row['date']} {row['scheduled_time'] or ''}".rstrip(),
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("Принять", callback_data=f"assignment_ack:{row['task_id']}")
+                ]]),
             )
             if delivered:
                 async with db.pool().acquire() as conn:
@@ -417,7 +421,8 @@ async def job_custom_tasks(app):
                 reason = "long-deadline"
             elif task.get("ack_at") and scheduled:
                 start = datetime.fromisoformat(f"{task['date']}T{scheduled}")
-                deadline = MSK.localize(start) + timedelta(minutes=minutes * 4)
+                deadline = min(MSK.localize(start) + timedelta(minutes=minutes * 4),
+                               now.replace(hour=18, minute=0, second=0, microsecond=0))
                 reason = "duration-x4"
             elif sent and not task.get("ack_at") and not task.get("snoozed_until"):
                 delivered_at = datetime.fromisoformat(str(sent))

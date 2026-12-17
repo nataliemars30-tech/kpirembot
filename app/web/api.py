@@ -447,7 +447,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             await db.update_task(tid, kind="custom", points=duration_points(duration), duration_scored=True,
                                  category=payload.get("category") or "общее",
                                  assign_mode=assign_mode, **extra)
-            if assigned_to and assigned_to != u["id"] and assign_mode == "fixed":
+            if assigned_to and assigned_to != u["id"]:
                 await db.queue_task_assignment(tid, assigned_to)
             created.append(tid)
         return {"created": created}

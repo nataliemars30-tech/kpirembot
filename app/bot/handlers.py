@@ -206,6 +206,14 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     data = q.data
     user = await db.get_user(q.from_user.id)
 
+    if data.startswith("assignment_ack:"):
+        task_id = int(data.split(":")[1])
+        task = await db.get_task(task_id)
+        if user and task and task["assigned_to"] == user["id"] and task["status"] == "pending" and not task.get("rollover_missed"):
+            await db.update_task(task_id, ack_at=now_iso())
+            await safe_edit(q, f"Принято · {task['title']}")
+        return
+
     if data.startswith(("longapprove:", "longdecline:")):
         if not user or user["role"] != "director":
             return

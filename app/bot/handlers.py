@@ -830,6 +830,7 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         actor = await db.get_user(q.from_user.id)
         if not actor or (actor["role"] != "director" and task["assigned_to"] != actor["id"]):
             return
+        await db.update_task(task_id, ack_at=now_iso())
         limit = db.task_move_limit(task)
         if limit is not None and (task.get("carried") or 0) >= limit:
             await q.answer("Лимит переносов исчерпан", show_alert=True)

@@ -375,9 +375,73 @@ async def job_explicit_task_reminders(app):
                 parse_mode="HTML",
                 reply_markup=kb.custom_task_kb(task["id"], require_photo=bool(task["require_photo"]), long_task=(task.get("duration_min") or 0) >= 120),
             )
+            if not task.get("sent_at"):
+                await db.update_task(task["id"], sent_at=now_msk().isoformat())
         except Exception:
             await db.release_task_reminder(task)
             log.exception("Could not deliver task reminder %s", task["id"])
+
+
+async def job_unacknowledged_task_alerts(app):
+    now = now_msk()
+    director = await db.get_director()
+    for task in await db.get_unacknowledged_task_alerts(today_msk()):
+        try:
+            worker = await db.get_user_by_id(task["assigned_to"])
+            if not await can_notify_worker(worker) or not worker.get("telegram_id"):
+                continue
+            await repeat_without_response(app.bot, task, worker, director, now)
+        except Exception:
+            log.exception("Task no-response reminder failed for %s", task["id"])
+
+
+async def repeat_without_response(bot, task, worker, director, now):
+    if task.get("ack_at") or task.get("snoozed_until") or task["status"] != "pending":
+        return
+    first = task.get("assignment_delivered_at") or task.get("sent_at")
+    if not first:
+        return
+    first = datetime.fromisoformat(str(first))
+    if first.tzinfo is None:
+        first = MSK.localize(first)
+    prefix = f"task-no-response:{task['id']}:{int(first.timestamp())}:"
+    progress = await db.task_repeat_progress(worker["id"], task["date"], prefix + "repeat:")
+    count, previous = progress["repeats"], progress["last_repeat"] or first
+    if count < 9:
+        if now - previous < timedelta(minutes=5):
+            return
+        current = await db.get_task(task["id"])
+        if not current or current.get("ack_at") or current.get("snoozed_until") or current["status"] != "pending" or (
+            current["assigned_to"] != worker["id"] or current["date"] != task["date"] or current.get("rollover_missed")
+        ):
+            return
+        markup = kb.custom_task_kb(task["id"], bool(task.get("require_photo")),
+                                   long_task=(task.get("duration_min") or 0) >= 120)
+        if task["date"] > today_msk():
+            markup = InlineKeyboardMarkup([[
+                InlineKeyboardButton("Принять", callback_data=f"assignment_ack:{task['id']}")
+            ]])
+        delivered = await shifts._send_once(
+            bot, worker["id"], task["date"], f"{prefix}repeat:{count + 1}", worker["telegram_id"],
+            notification("🔔 Напоминание по задаче", task["title"], when(task["date"], task["scheduled_time"])),
+            parse_mode="HTML", reply_markup=markup,
+        )
+        if not delivered or count < 8:
+            return
+
+    if not director or not director.get("telegram_id"):
+        return
+    from html import escape
+    delivered = await shifts._send_once(
+        bot, worker["id"], task["date"], prefix + "director", director["telegram_id"],
+        notification("🚨 10 уведомлений без ответа", task["title"], escape(worker["name"])), parse_mode="HTML",
+    )
+    if delivered and director["telegram_id"] != worker["telegram_id"]:
+        await shifts._send_once(
+            bot, worker["id"], task["date"], prefix + "mirror", worker["telegram_id"],
+            notification("⚠️ Директор уведомлён", task["title"], "Нет реакции на 10 уведомлений"),
+            parse_mode="HTML",
+        )
 
 
 async def job_custom_tasks(app):
@@ -413,7 +477,6 @@ async def job_custom_tasks(app):
                 continue
             minutes = task.get("duration_min") or 30
             scheduled = task.get("scheduled_time")
-            sent = task.get("sent_at")
             deadline = None
             reason = None
             if minutes >= 120:
@@ -424,27 +487,6 @@ async def job_custom_tasks(app):
                 deadline = min(MSK.localize(start) + timedelta(minutes=minutes * 4),
                                now.replace(hour=18, minute=0, second=0, microsecond=0))
                 reason = "duration-x4"
-            elif sent and not task.get("ack_at") and not task.get("snoozed_until"):
-                delivered_at = datetime.fromisoformat(str(sent))
-                if delivered_at.tzinfo is None:
-                    delivered_at = MSK.localize(delivered_at)
-                elapsed = (now - delivered_at).total_seconds() // 60
-                if elapsed >= 5:
-                    repeat_prefix = f"task:{task['id']}:repeat:"
-                    async with db.pool().acquire() as conn:
-                        repeats = await conn.fetchval(
-                            """SELECT count(*) FROM shift_notifications
-                               WHERE user_id=$1 AND date=$2 AND kind LIKE $3""",
-                            worker["id"], task["date"], repeat_prefix + "%")
-                    if repeats < 9:
-                        await shifts._send_once(
-                            app.bot, worker["id"], task["date"], repeat_prefix + str(int(elapsed // 5)),
-                            worker["telegram_id"], f"Напоминание · {task.get('title') or 'Задача'}",
-                            reply_markup=kb.custom_task_kb(task["id"], require_photo=bool(task.get("require_photo"))),
-                        )
-                    else:
-                        reason = "no-response"
-                        deadline = now
             if director and director.get("telegram_id") and deadline and now >= deadline:
                 event = f"task:{task['id']}:{reason}"
                 notified = await shifts._send_once(
@@ -586,6 +628,7 @@ def setup_scheduler(app) -> AsyncIOScheduler:
         scheduler.add_job(wrapn(job_composition_check_4day), CronTrigger(hour=12, minute=0, timezone=tz),
                           misfire_grace_time=3600)
         scheduler.add_job(wrapn(job_custom_tasks), "interval", minutes=5)
+        scheduler.add_job(wrapn(job_unacknowledged_task_alerts), "interval", seconds=30)
         scheduler.add_job(wrapn(job_task_assignments), "interval", seconds=30)
         scheduler.add_job(wrapn(job_explicit_task_reminders), "interval", seconds=30)
         scheduler.add_job(wrapn(job_shift_journal_sync), "interval", minutes=5)

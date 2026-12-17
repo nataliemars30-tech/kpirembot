@@ -280,7 +280,8 @@ def shipment_router(current_user, registered_user) -> APIRouter:
 
     async def require_director(user=Depends(current_user)):
         employee = await registered_user(user)
-        if employee["role"] != "director":
+        from app.access import is_manager
+        if not await is_manager(employee):
             raise HTTPException(403, "Этот раздел доступен только директору")
 
     @router.get("/shipments")

@@ -20,6 +20,8 @@ from app.bot.claude_ai import ai_enabled, ask_claude
 from app.kpi import calc_kpi
 from app.order_workflow import order_status, ORDER_STATUSES, approval_assignee, approvals_for_day
 from app.sales_accounting import refresh_sales
+from app.bot import task_completion
+from app.bot.message_style import notification, when
 from app.access import is_manager
 from app.roster import NAMES, name_key, studio_team
 from app.standards import describe_template, ensure_recurring_range
@@ -47,8 +49,6 @@ async def _registered_user(tg_user: WebAppUser) -> dict:
     user = await db.get_user(tg_user.id)
     if not user or not user.get("active", True):
         raise HTTPException(status_code=403, detail="Нет доступа к REN")
-    if user["role"] != "director" and await is_manager(user):
-        return {**user, "role": "director", "assistant_manager": True}
     return user
 
 
@@ -151,7 +151,7 @@ async def store_task_photo(photo) -> str | None:
 async def visible_task(task_id: int, user: WebAppUser):
     employee = await _registered_user(user)
     task = await db.get_task(task_id)
-    if not task or (employee["role"] != "director" and task["assigned_to"] != employee["id"] and task.get("visibility") != "all"):
+    if not task or (not await is_manager(employee) and task["assigned_to"] != employee["id"] and task.get("visibility") != "all"):
         raise HTTPException(404, "Задача не найдена")
     return task
 
@@ -222,18 +222,19 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     @routes.get("/api/me")
     async def me(user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
+        manager = await is_manager(u)
         florists = studio_team(await db.get_florists())
         on_shift = await db.get_scheduled_florists(today())
         return {
             "id": u["id"],
             "name": staff_name(u["name"]),
-            "role": u["role"],
-            "assistant_manager": u.get("assistant_manager", False),
+            "role": "director" if manager else u["role"],
+            "assistant_manager": u["role"] != "director" and manager,
             "today": today(),
             **({"test_sample_date": await db.get_setting("test_sample_date")} if test_mode else {}),
             "florists": [{"id": f["id"], "name": f["name"],
                           "shift_staff": f["name"] in ("Аня", "Кристина")}
-                         for f in florists] if u["role"] == "director" else [],
+                         for f in florists] if manager else [],
             "on_shift": [f["name"] for f in on_shift],
             "ai_enabled": ai_enabled(),
         }
@@ -266,7 +267,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     @routes.get("/api/shift-journal")
     async def shift_journal(start: _date, end: _date, user: WebAppUser = Depends(current_user)):
         employee = await _registered_user(user)
-        employee_filter = None if employee["role"] == "director" else employee["id"]
+        employee_filter = None if await is_manager(employee) else employee["id"]
         if not 0 <= (end - start).days <= 92:
             raise HTTPException(422, "Выберите период не длиннее 93 дней")
         async with db.pool().acquire() as conn:
@@ -286,7 +287,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             date = _date.fromisoformat(date).isoformat()
         except ValueError:
             raise HTTPException(status_code=400, detail="Выберите корректную дату")
-        fid = None if u["role"] == "director" else u["id"]
+        fid = None if await is_manager(u) else u["id"]
         rows = await db.get_day_tasks(date)
         if fid is not None:
             rows = [task for task in rows if task["assigned_to"] == fid or task.get("visibility") == "all"]
@@ -328,7 +329,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                     "quadrants": quadrants, "briefing": briefing}
         response["order_approvals"] = await approvals_for_day(date, u)
         response["shift_reports"] = await db.get_shift_summaries(date, fid)
-        if u["role"] == "director":
+        if await is_manager(u):
             pilot = notification_pilot.get_pilot(bot_app, user.id)
             if pilot and (snapshot := pilot.snapshot())["date"] == date:
                 response["notification_test"] = snapshot
@@ -337,7 +338,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     @routes.post("/api/notification-test/complete")
     async def complete_notification_test(payload: dict, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
-        pilot = notification_pilot.get_pilot(bot_app, user.id) if u["role"] == "director" else None
+        pilot = notification_pilot.get_pilot(bot_app, user.id) if await is_manager(u) else None
         if not pilot or pilot.token != payload.get("token"):
             raise HTTPException(status_code=404, detail="Эта проверка завершилась.")
         await notification_pilot.complete(bot_app, user.id, pilot)
@@ -346,7 +347,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     @routes.post("/api/tasks")
     async def create_task(payload: dict, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
-        if u["role"] != "director":
+        if not await is_manager(u):
             # флорист может ставить только себе
             payload["assigned_to"] = u["id"]
         title = (payload.get("title") or "").strip()
@@ -473,7 +474,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
 
     @routes.get("/api/tasks/{task_id}/history")
     async def task_history(task_id: int, user: WebAppUser = Depends(current_user)):
-        if (await _registered_user(user))["role"] != "director":
+        if not await is_manager(await _registered_user(user)):
             raise HTTPException(403, "История изменений доступна руководителям")
         await visible_task(task_id, user)
         async with db.pool().acquire() as conn:
@@ -508,7 +509,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     @routes.delete("/api/tasks/{task_id}")
     async def delete_task(task_id: int, following: bool = False, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
-        if u["role"] != "director":
+        if not await is_manager(u):
             raise HTTPException(status_code=403, detail="Удаление доступно только директору")
         if not await db.delete_task(task_id, following=following):
             raise HTTPException(status_code=404, detail="Задача не найдена")
@@ -518,7 +519,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     async def edit_task(task_id: int, payload: dict, user: WebAppUser = Depends(current_user)):
         """Редактирование/перенос задачи — только директор (директорский контур)."""
         u = await _registered_user(user)
-        if u["role"] != "director":
+        if not await is_manager(u):
             raise HTTPException(status_code=403, detail="Редактирование — только для директора")
         task = await db.get_task(task_id)
         if not task or task.get("rollover_missed"):
@@ -592,11 +593,18 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                 raise HTTPException(409, "Перенос уже выполнен или лимит переносов исчерпан")
         elif kw:
             await db.update_task(task_id, **kw)
-        if kw.get("assigned_to") and kw["assigned_to"] != task["assigned_to"] and kw["assigned_to"] != u["id"]:
-            await db.queue_task_assignment(task_id, kw["assigned_to"])
         if "recurrence" in payload:
-            task = await db.get_task(task_id)
-            await edit_task_recurrence(task, recurrence)
+            updated = await db.get_task(task_id)
+            await edit_task_recurrence(updated, recurrence)
+        assignee = kw.get("assigned_to", task["assigned_to"])
+        if assignee and assignee != task["assigned_to"] and assignee != u["id"]:
+            await db.queue_task_assignment(task_id, assignee)
+        elif any(key in kw and kw[key] != task.get(key) for key in
+                 ("date", "scheduled_time", "title", "duration_min", "comment", "require_photo", "attachment_id")):
+            moved = any(key in kw and kw[key] != task.get(key) for key in ("date", "scheduled_time"))
+            await notify_change(assignee, u["id"], "↪️ Задача перенесена" if moved else "✏️ Задача обновлена",
+                                kw.get("title", task["title"]),
+                                when(kw.get("date", task["date"]), kw.get("scheduled_time", task["scheduled_time"])))
         return {"ok": True}
 
     async def edit_task_recurrence(task, recurrence):
@@ -652,7 +660,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     @routes.post("/api/orders/import/reminders")
     async def import_reminders(payload: dict, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
-        if u["role"] != "director":
+        if not await is_manager(u):
             raise HTTPException(403, "Только директор")
         reminders = payload.get("orders")
         if not isinstance(reminders, list) or not 1 <= len(reminders) <= 200:
@@ -695,6 +703,18 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         return {"created": created, "duplicates": duplicates, "needs_time": needs_time,
                 "dates": [dict(row) for row in dates]}
 
+    async def notify_change(assignee, actor_id, heading, title, detail):
+        if test_mode or bot_app is None or not assignee or assignee == actor_id:
+            return
+        from app.bot.scheduler import can_notify_worker
+        try:
+            employee = await db.get_user_by_id(assignee)
+            if await can_notify_worker(employee) and employee.get("telegram_id"):
+                await bot_app.bot.send_message(employee["telegram_id"], notification(heading, title, detail),
+                                               parse_mode="HTML")
+        except Exception:
+            log.exception("Could not deliver change notification")
+
     @routes.post("/api/orders/{order_id}/status")
     async def set_order_status(order_id: int, payload: dict, user: WebAppUser = Depends(current_user)):
         employee = await _registered_user(user)
@@ -704,7 +724,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         status = order_status(payload["status"]) if payload.get("status") else None
         if status not in ORDER_STATUSES:
             raise HTTPException(400, "Выберите статус заказа")
-        if employee["role"] != "director":
+        if not await is_manager(employee):
             if status != "confirmed" or await approval_assignee(order) != employee["id"]:
                 raise HTTPException(403, "Статус доступен директору")
             changed = await db.confirm_new_order(order_id)
@@ -712,6 +732,11 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                 raise HTTPException(409, "Статус заказа уже изменился")
         else:
             await db.update_order(order_id, status=status)
+        if not test_mode and bot_app is not None and status != order_status(order.get("status")):
+            recipient = await approval_assignee(order)
+            await notify_change(recipient, employee["id"], "📦 Статус заказа изменён",
+                                f"Заказ №{order_id} · {order['client']}",
+                                f"{ORDER_STATUSES[status]} · {when(order['date'], order.get('time'))}")
         return {"ok": True}
 
     def order_schedule(payload, current=None):
@@ -800,7 +825,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     @routes.post("/api/orders")
     async def create_order(payload: dict, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
-        if u["role"] != "director":
+        if not await is_manager(u):
             raise HTTPException(status_code=403, detail="Только директор")
         client = (payload.get("client") or "").strip()
         if not client:
@@ -829,7 +854,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     @routes.put("/api/orders/{order_id}")
     async def edit_order(order_id: int, payload: dict, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
-        if u["role"] != "director":
+        if not await is_manager(u):
             raise HTTPException(status_code=403, detail="Только директор")
         order = await db.get_order(order_id)
         if not order:
@@ -869,7 +894,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     async def sales_day(date: _date | None = None, month: str | None = None,
                         user: WebAppUser = Depends(current_user)):
         employee = await _registered_user(user)
-        florist_id = None if employee["role"] == "director" else employee["id"]
+        florist_id = None if await is_manager(employee) else employee["id"]
         if month and not date:
             return {"month": month, **await db.get_month_sales(month, florist_id)}
         date = date or _date.fromisoformat(today())
@@ -898,7 +923,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     async def stats(florist_id: int, month: str | None = None,
                     user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
-        if u["role"] != "director" and u["id"] != florist_id:
+        if not await is_manager(u) and u["id"] != florist_id:
             raise HTTPException(status_code=403, detail="Нельзя смотреть чужую статистику")
         ym = month or year_month()
         try:
@@ -908,16 +933,16 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         sync = "test" if test_mode else await refresh_sales(start)
         pts = await db.get_points_stats(ym, florist_id)
         base = await db.get_standards_stats(ym, florist_id)
-        shifts = await db.get_shift_points(florist_id, ym)
+        shift_points = await db.get_shift_points(florist_id, ym)
         fl = await db.get_user_by_id(florist_id)
         return {"florist": staff_name(fl["name"]) if fl else "?", "month": ym,
-                "points": pts, "base": base, "shifts": shifts, "sales_sync": sync}
+                "points": pts, "base": base, "shifts": shift_points, "sales_sync": sync}
 
     @routes.post("/api/tasks/{task_id}/status")
     async def task_status(task_id: int, payload: dict, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         task = await db.get_task(task_id)
-        if not task or (u["role"] != "director" and task["assigned_to"] != u["id"]):
+        if not task or (not await is_manager(u) and task["assigned_to"] != u["id"]):
             raise HTTPException(status_code=404, detail="Задача не найдена")
         if task.get("rollover_missed"):
             raise HTTPException(409, "Задача перенесена. Откройте её в новом дне.")
@@ -927,13 +952,14 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                 raise HTTPException(status_code=400, detail="Уже выполнена")
             if task.get("require_photo"):
                 raise HTTPException(status_code=400, detail="Для этой задачи нужен фотоотчёт")
-            await db.update_task(task_id, status="done", submitted_at=now_iso())
+            if not await task_completion.complete(task, u, notify=not test_mode):
+                raise HTTPException(409, "Задача уже изменилась. Откройте её заново.")
         elif action == "snooze":
             minutes = int(payload.get("minutes") or 30)
             snooze_str = (datetime.now(MSK) + timedelta(minutes=minutes)).strftime("%H:%M")
             await db.update_task(task_id, snoozed_until=snooze_str, sent_at=None)
         elif action == "cancel":
-            if u["role"] != "director":
+            if not await is_manager(u):
                 raise HTTPException(status_code=403, detail="Только директор")
             await db.update_task(task_id, status="cancelled")
         else:
@@ -989,14 +1015,12 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                 last = _date(y, m + 1, 1) - timedelta(days=1)
         except ValueError:
             raise HTTPException(status_code=400, detail="Формат месяца: YYYY-MM")
-        fid = florist_id if u["role"] == "director" else None
+        manager = await is_manager(u)
+        fid = florist_id if manager else None
         rows = await db.get_tasks_between(first.isoformat(), last.isoformat(), fid)
         days: dict[str, list] = {}
         for t in rows:
-            if u["role"] != "director" and t["assigned_to"] != u["id"] and t.get("visibility") != "all":
-                continue
-            # Hide the obsolete December calendar entries without changing KPI history.
-            if "2026-12-01" <= t["date"] <= "2026-12-16":
+            if not manager and t["assigned_to"] != u["id"] and t.get("visibility") != "all":
                 continue
             tj = _task_json(t)
             tj["overdue"] = _is_overdue(t)
@@ -1008,7 +1032,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         shift_days = {day: [f["id"] for f in entries] for day, entries in schedule.items()}
         return {"month": ym, "days": days, "done": done, "total": total, "shift_days": shift_days,
                 "florists": [{"id": f["id"], "name": f["name"]} for f in team]
-                if u["role"] == "director" else []}
+                if manager else []}
 
     # ── Стандарты (v6) ────────────────────────────────────
 
@@ -1029,12 +1053,12 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                 "assign_mode": t.get("assign_mode") or "shift", "assignee": assignee,
                 "progress": prog,
             })
-        disc = await db.get_standards_stats(ym, None if u["role"] == "director" else u["id"])
+        disc = await db.get_standards_stats(ym, None if await is_manager(u) else u["id"])
         ideas = await db.get_ideas()
         return {"month": ym, "discipline": disc, "templates": templates,
                 "ideas": [{"id": i["id"], "text": i["text"], "author": i.get("author", ""),
                            "status": i["status"], "points": i.get("points", 2)} for i in ideas],
-                "is_director": u["role"] == "director"}
+                "is_director": await is_manager(u)}
 
     @routes.post("/api/kaizen")
     async def kaizen(payload: dict, user: WebAppUser = Depends(current_user)):
@@ -1051,7 +1075,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     async def kpi(month: str | None = None, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         ym = month or year_month()
-        if u["role"] == "director":
+        if await is_manager(u):
             result = []
             for f in await db.get_florists():
                 k = await calc_kpi(f["id"], ym)
@@ -1112,7 +1136,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     @routes.post("/api/ai")
     async def ai(payload: dict, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
-        if test_mode or u["role"] != "director":
+        if test_mode or not await is_manager(u):
             raise HTTPException(status_code=403, detail="Этот запрос доступен в рабочем режиме директора")
         question = (payload.get("question") or "").strip()
         if not question:

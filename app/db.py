@@ -266,6 +266,16 @@ async def init_db():
             CREATE TABLE IF NOT EXISTS task_attachments (
                 id UUID PRIMARY KEY, media_type TEXT NOT NULL, content BYTEA NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS task_completion_delivery (
+                task_id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL,
+                actor_name TEXT NOT NULL,
+                completed_at TIMESTAMPTZ NOT NULL,
+                photo_id TEXT,
+                rating_buttons BOOLEAN NOT NULL DEFAULT false,
+                delivered_at TIMESTAMPTZ,
+                retry_after TIMESTAMPTZ NOT NULL DEFAULT now()
+            );
             CREATE TABLE IF NOT EXISTS task_assignment_delivery (
                 task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
                 employee_id INTEGER NOT NULL,

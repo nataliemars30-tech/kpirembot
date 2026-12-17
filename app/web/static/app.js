@@ -874,7 +874,7 @@ async function renderProgress(version) {
       </div>` : ""}
 
     ${(day.shift_reports || []).filter(report => report.user_id === fid).map(shiftReportCard).join("")}
-    ${ME.role === "director" && !testMode ? `<div class="inventory-links"><button class="btn-secondary" onclick="showInventory('display')">Витрина</button><button class="btn-secondary" onclick="showInventory('low')">Низкие остатки</button></div>` : ""}
+    ${ME.role === "director" && !testMode ? '<button class="btn-secondary" onclick="openShiftJournal()">Учёт смен и опозданий</button>' : ""}
     ${salesSyncNotice(stats.sales_sync)}
     <div class="hero-bonus">
       <div>
@@ -1526,14 +1526,167 @@ async function saveOrder(form, order) {
 
 // ── Рендер и навигация ────────────────────────────────────
 
+const showcaseMoney = value => value == null ? "—" : fmt(value / 100);
+const showcaseStatus = row => ({
+  check:"5-й день · Проверить",
+  extended:"Продлено +2 дня",
+  overdue:"Срок проверки истёк",
+  dismantle:"Обязательно разобрать",
+})[row.phase] || `${row.age}-й день`;
+
+async function showcasePhoto(id, index) {
+  const response = await fetch(`/api/showcase/${id}/photos/${index}`, {headers:H});
+  if (!response.ok) throw new Error("Фото недоступно");
+  return URL.createObjectURL(await response.blob());
+}
+
+function loadShowcasePhotos(root) {
+  root.querySelectorAll("img[data-showcase-photo]").forEach(async image => {
+    try {
+      const url = await showcasePhoto(image.dataset.showcasePhoto, image.dataset.index || 0);
+      if (!image.isConnected) { URL.revokeObjectURL(url); return; }
+      image.onload = image.onerror = () => URL.revokeObjectURL(url);
+      image.src = url;
+    } catch { image.replaceWith(Object.assign(document.createElement("span"), {textContent:"Фото недоступно"})); }
+  });
+}
+
+async function showcaseAction(row, action, reason = "") {
+  try {
+    await api(`/api/integrations/moysklad/showcase/${row.id}/action`, {
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({action,reason}),
+    });
+    closeModal();
+    render();
+  } catch (error) { window.alert(error.message); }
+}
+
+function openShowcaseItem(row) {
+  openModal(`<div class="section-title">Отгрузка №${esc(row.number)}</div>
+    <div class="showcase-gallery">${Array.from({length:row.photo_count}, (_, i) =>
+      `<img data-showcase-photo="${esc(row.id)}" data-index="${i}" alt="Фото ${i+1}">`).join("") || "Фото пока нет"}</div>
+    ${row.photo_count === 6 ? '<button id="showcaseDownload" class="btn-secondary">Скачать все 6 фото</button>' : ""}
+    <p>${esc(new Date(row.created_at).toLocaleString("ru-RU",{timeZone:"Europe/Moscow"}))}<br>
+      Цена: <strong>${showcaseMoney(row.price_kopecks)} ₽</strong> · Себестоимость: ${showcaseMoney(row.cost_kopecks)} ₽</p>
+    <div class="showcase-age">${showcaseStatus(row)}</div>
+    <div class="showcase-actions">
+      ${["check","overdue"].includes(row.phase) ? '<button data-action="extend">Проверено, всё ок (+2 дня)</button>' : ""}
+      <button data-action="rebuild">Пересобрать</button><button data-action="dismantle">Разобрать</button>
+      <button data-action="sold">Продано</button>
+      ${row.phase === "check" ? '<button data-action="remind">Отложить на 30 мин</button>' : ""}
+    </div><button class="btn-secondary" onclick="closeModal()">Закрыть</button>`);
+  const modal = document.getElementById("modalSheet");
+  loadShowcasePhotos(modal);
+  modal.querySelectorAll("button[data-action]").forEach(button => button.onclick = () => {
+    const action = button.dataset.action;
+    if (action === "rebuild" || action === "dismantle") {
+      const reason = window.prompt("Причина непродажи");
+      if (!reason?.trim()) return;
+      showcaseAction(row, action, reason.trim());
+    } else {
+      showcaseAction(row, action);
+    }
+  });
+  const download = document.getElementById("showcaseDownload");
+  if (download) download.onclick = async () => {
+    try {
+      const url = await showcasePhoto(row.id, "all");
+      const link = Object.assign(document.createElement("a"), {href:url,download:`REN-${row.number}.zip`});
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+    } catch (error) { window.alert(error.message); }
+  };
+}
+
+async function renderShowcase(version) {
+  const { rows, month, statistics, reasons } = await api("/api/integrations/moysklad/showcase" +
+    (state.showcaseMonth ? "?" + new URLSearchParams({month:state.showcaseMonth}) : ""));
+  if (version !== state.viewVersion) return;
+  const [sold, total] = Object.values(statistics).reduce(([sold, total], [a, b]) => [sold + a, total + b], [0,0]);
+  const percent = total ? Math.round(sold / total * 100) : 0;
+  const root = document.getElementById("viewContainer");
+  root.innerHTML = `
+    <div class="showcase-head"><h2 class="section-title">Витрина</h2>
+      <input id="showcaseMonth" type="month" aria-label="Месяц продаж" value="${esc(month)}"></div>
+    <div class="showcase-metrics">
+      <span>Продано</span><strong>${percent}% · ${sold} из ${total}</strong>
+      <progress value="${percent}" max="100"></progress><small>Цель — не менее 50%</small>
+      <small>Букеты ${statistics.bouquet.join(" из ")} · Композиции ${statistics.composition.join(" из ")}</small>
+    </div>
+    <details class="showcase-reasons"><summary>Причины непродаж</summary>
+      ${Object.entries(reasons).map(([reason, count]) => `<p>${esc(reason)} · ${count}</p>`).join("") || "<p>Причины пока не указаны</p>"}
+    </details>
+    ${[["bouquet", "Букеты"], ["composition", "Композиции"]].map(([category, label]) => {
+      const items = rows.filter(row => row.category === category);
+      return `<section class="showcase-section"><h3>${label} <small>${items.length}</small></h3>
+        ${items.length ? `<div class="showcase-grid">${items.map(row => `<article class="showcase-tile">
+          <button type="button" class="showcase-details" data-showcase-open="${esc(row.id)}">
+            ${row.photo_count ? `<img class="showcase-cover" data-showcase-photo="${esc(row.id)}" alt="Фото позиции">` : '<span class="showcase-no-photo">Фото пока нет</span>'}
+            <small>№${esc(row.number)}</small>
+            <span class="showcase-money"><strong>${showcaseMoney(row.price_kopecks)}</strong> / ${showcaseMoney(row.cost_kopecks)} ₽</span>
+            <span class="showcase-age" data-phase="${row.phase}">${showcaseStatus(row)}</span>
+          </button>
+          <button type="button" class="showcase-sold" data-showcase-sold="${esc(row.id)}">Продано</button>
+        </article>`).join("")}</div>` : '<div class="empty-state">Готовых позиций нет</div>'}</section>`;
+    }).join("")}`;
+  root.querySelector("#showcaseMonth").onchange = event => {
+    state.showcaseMonth = event.target.value;
+    render();
+  };
+  const lookup = new Map(rows.map(row => [row.id,row]));
+  root.querySelectorAll("[data-showcase-open]").forEach(button => button.onclick = () => openShowcaseItem(lookup.get(button.dataset.showcaseOpen)));
+  root.querySelectorAll("[data-showcase-sold]").forEach(button => button.onclick = () => {
+    const row = lookup.get(button.dataset.showcaseSold);
+    if (window.confirm(`Отметить отгрузку №${row.number} проданной?`)) showcaseAction(row,"sold");
+  });
+  loadShowcasePhotos(root);
+  if (state.openShowcaseId) {
+    const row = lookup.get(state.openShowcaseId);
+    state.openShowcaseId = null;
+    if (row) openShowcaseItem(row);
+  }
+}
+
+async function openShiftJournal() {
+  openModal(`<div class="section-title">Учёт смен и опозданий</div>
+    <div class="journal-dates">
+      <label>С <input type="date" id="journalStart" value="${esc(ME.today.slice(0, 7))}-01"></label>
+      <label>По <input type="date" id="journalEnd" value="${esc(ME.today)}"></label>
+    </div><div id="journalRows" aria-live="polite"></div>`);
+  const start = document.getElementById("journalStart");
+  const end = document.getElementById("journalEnd");
+  const target = document.getElementById("journalRows");
+  let request = 0;
+  async function load() {
+    const current = ++request;
+    target.textContent = "Загрузка…";
+    try {
+      const { rows } = await api("/api/shift-journal?" + new URLSearchParams({start:start.value,end:end.value}));
+      if (current !== request) return;
+      const late = {light:"Тип 1", heavy:"Тип 2", medium:"Среднее", no_show:"Критическое"};
+      target.innerHTML = rows.length ? `<div class="journal-table"><table>
+        <thead><tr><th>Дата</th><th>Сотрудник</th><th>Начало</th><th>Окончание</th>
+        <th>Опоздание</th><th>Переработка</th></tr></thead>
+        <tbody>${rows.map(row => `<tr><td>${esc(row.date)}</td><td>${esc(row.name)}</td>
+          <td>${esc(row.receipt_time || "—")}</td><td>${esc(row.closed_at || "—")}</td>
+          <td>${esc(late[row.late_type] || "—")}</td><td>${fmt(row.overtime_minutes || 0)} мин</td>
+          </tr>`).join("")}</tbody></table></div>` : "За этот период смен нет.";
+    } catch (error) {
+      if (current === request) target.textContent = error.message;
+    }
+  }
+  start.onchange = end.onchange = load;
+  await load();
+}
+
 function render() {
   const addButton = document.getElementById("navAdd");
-  addButton.hidden = ME.role !== "director" || state.tab === "inventory";
+  addButton.hidden = ME.role !== "director" || ["inventory", "showcase"].includes(state.tab);
   addButton.setAttribute("aria-label", state.tab === "orders" ? "Добавить заказ" : "Добавить задачу");
   const version = ++state.viewVersion;
   renderHeader();
   document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === state.tab));
-  const views = { day: renderDay, orders: renderOrders, calendar: renderCalendar, progress: renderProgress, inventory: renderInventory };
+  const views = { day: renderDay, orders: renderOrders, calendar: renderCalendar, progress: renderProgress, inventory: renderInventory, showcase: renderShowcase };
   views[state.tab](version).catch(e => {
     if (version === state.viewVersion && e.message !== "auth") {
       document.getElementById("viewContainer").innerHTML =
@@ -1573,5 +1726,27 @@ document.addEventListener("visibilitychange", () => {
     "REN flowers · " + (ME.role === "director" ? "Директор" : ME.name);
   state.ordersDay = state.calendarDay = state.selectedDay = ME.test_sample_date || ME.today;
   if (ME.role !== "director") state.role = "florist";
+  const params = new URLSearchParams(location.search);
+  if (/^[0-9a-f-]{36}$/i.test(params.get("showcase") || "")) {
+    state.tab = "showcase";
+    state.openShowcaseId = params.get("showcase");
+    render();
+    return;
+  }
+  if (params.get("shiftJournal") === "1" && ME.role === "director") {
+    state.tab = "progress";
+    render();
+    await openShiftJournal();
+    return;
+  }
+  const orderId = params.get("order");
+  const orderDay = params.get("day");
+  if (orderId && /^\d+$/.test(orderId) && /^\d{4}-\d{2}-\d{2}$/.test(orderDay || "")) {
+    state.tab = "orders";
+    state.ordersDay = orderDay;
+    render();
+    if (ME.role === "director") await openEditOrderModal(Number(orderId));
+    return;
+  }
   render();
 })();

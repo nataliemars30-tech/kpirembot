@@ -8,7 +8,7 @@ import logging
 from contextlib import asynccontextmanager, suppress
 from datetime import date as _date, datetime, timedelta
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, Response
@@ -235,6 +235,45 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         }
 
     # ── Задачи (день) ─────────────────────────────────────
+
+    @routes.get("/api/showcase/{shipment_id}/photos/{index}")
+    async def showcase_photo(shipment_id: UUID, index: str, user: WebAppUser = Depends(current_user)):
+        from io import BytesIO
+        from zipfile import ZipFile
+        from fastapi.responses import Response
+        await _registered_user(user)
+        async with db.pool().acquire() as conn:
+            photos = await conn.fetchval("SELECT photos FROM showcase_tracking WHERE shipment_id=$1", shipment_id)
+        if not photos or bot_app is None:
+            raise HTTPException(404, "Фото не найдено")
+        async def original(file_id):
+            file = await bot_app.bot.get_file(file_id)
+            return bytes(await file.download_as_bytearray())
+        if index == "all" and len(photos) == 6:
+            archive = BytesIO()
+            with ZipFile(archive, "w") as bundle:
+                for number, content in enumerate(await asyncio.gather(*(original(p) for p in photos)), 1):
+                    bundle.writestr(f"{number}.jpg", content)
+            return Response(archive.getvalue(), media_type="application/zip")
+        if not index.isdecimal() or len(index) > 1 or not 0 <= int(index) < len(photos):
+            raise HTTPException(404, "Фото не найдено")
+        return Response(await original(photos[int(index)]), media_type="image/jpeg")
+
+    @routes.get("/api/shift-journal")
+    async def shift_journal(start: _date, end: _date, user: WebAppUser = Depends(current_user)):
+        employee = await _registered_user(user)
+        if employee["role"] != "director":
+            raise HTTPException(403, "Этот раздел доступен только директору")
+        if not 0 <= (end - start).days <= 92:
+            raise HTTPException(422, "Выберите период не длиннее 93 дней")
+        async with db.pool().acquire() as conn:
+            rows = await conn.fetch("""
+                SELECT s.date, u.name, s.receipt_time, s.closed_at, s.late_type, s.overtime_minutes
+                FROM shifts s JOIN users u ON u.id=s.user_id
+                WHERE s.date BETWEEN $1 AND $2
+                ORDER BY s.date DESC, u.name
+            """, start.isoformat(), end.isoformat())
+        return {"rows": [dict(row) for row in rows]}
 
     @routes.get("/api/tasks")
     async def tasks(date: str | None = None, user: WebAppUser = Depends(current_user)):

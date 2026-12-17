@@ -106,17 +106,28 @@ def task_photo_confirm_kb():
     ]])
 
 
-def custom_task_kb(task_id, require_photo=False):
+def custom_task_kb(task_id, require_photo=False, repeated=False, long_task=False):
     done_cb = f"mtask_done_photo:{task_id}" if require_photo else f"mtask_done:{task_id}"
-    done_label = "✅ Сделано (с фото)" if require_photo else "✅ Сделано"
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("👍 Принято", callback_data=f"mtask_ack:{task_id}")],
-        [InlineKeyboardButton(done_label, callback_data=done_cb),
-         InlineKeyboardButton("❌ Не сделано", callback_data=f"mtask_no:{task_id}")],
-        [InlineKeyboardButton("30 мин", callback_data=f"mtask_snooze:30:{task_id}"),
-         InlineKeyboardButton("1 час", callback_data=f"mtask_snooze:60:{task_id}"),
-         InlineKeyboardButton("Перенести", callback_data=f"mtask_move:{task_id}")],
-    ])
+    done_label = "Отправить фото" if require_photo else "Выполнено"
+    actions = [
+        [InlineKeyboardButton("В работе", callback_data=f"mtask_ack:{task_id}"),
+         InlineKeyboardButton(done_label, callback_data=done_cb)],
+    ]
+    if long_task:
+        return InlineKeyboardMarkup(actions + [
+            [InlineKeyboardButton("Попросить директора перенести", callback_data=f"mtask_ask_move:{task_id}")],
+            [InlineKeyboardButton("Не успею", callback_data=f"mtask_cannot_finish:{task_id}")],
+        ])
+    if repeated:
+        actions.append([InlineKeyboardButton("Отложить ещё", callback_data=f"mtask_options:{task_id}")])
+    else:
+        actions += [
+            [InlineKeyboardButton(label, callback_data=f"mtask_snooze:{minutes}:{task_id}")
+             for minutes, label in ((15, "Отложить 15 мин"), (30, "Отложить 30 мин"), (60, "Отложить на 1 ч"))],
+            [InlineKeyboardButton("Своё время (вручную)", callback_data=f"mtask_manual:{task_id}")],
+        ]
+    actions.append([InlineKeyboardButton("Перенести", callback_data=f"mtask_move:{task_id}")])
+    return InlineKeyboardMarkup(actions)
 
 
 def rating_kb(task_id):

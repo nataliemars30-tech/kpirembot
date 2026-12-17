@@ -2,11 +2,10 @@
 import logging
 from datetime import datetime, time
 
-from telegram import KeyboardButton, ReplyKeyboardMarkup, WebAppInfo
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, WebAppInfo
 
 from app import db
 from app.config import PUBLIC_URL
-from app.kpi import get_late_type
 from app.roster import name_key
 from app.utils import MSK, fmt_minutes, today
 
@@ -25,6 +24,8 @@ def keyboard(report=False, *, director=False, helper=False):
         rows = [["/zadachi", "/zadacha"], ["/pravila"]]
     else:
         rows = [[OPEN, CLOSE], ["/zadachi", "/moy_kpi"]]
+    if not helper:
+        rows.append(["Фото витрины"])
     if report:
         rows.append([PHOTOS_DONE])
     if PUBLIC_URL.startswith("https://"):
@@ -154,8 +155,10 @@ async def photo(update, context, worker):
         return False
     await db.start_shift(worker["id"], day)
     late_type = None
-    if received.time() > time(10, 5):
-        late_type = get_late_type(received.strftime("%H:%M"), "10:00") or "light"
+    if received.time() >= time(10, 15):
+        late_type = "heavy"
+    elif received.time() > time(10, 5):
+        late_type = "light"
     async with db.pool().acquire() as conn:
         saved = await conn.fetchval("""
             UPDATE shifts SET open_receipt_photo=$3, receipt_time=$4, late_type=$5
@@ -165,6 +168,13 @@ async def photo(update, context, worker):
     if saved:
         message = f"Смена открыта в {received:%H:%M}. " + ("Опоздание зафиксировано." if late_type else "Чек принят вовремя.")
         await msg.reply_text(message, reply_markup=keyboard())
+        if late_type == "hard":
+            director = await db.get_director()
+            if director and director.get("telegram_id"):
+                await context.bot.send_message(
+                    director["telegram_id"],
+                    f"{worker['name']} открыла смену в {received:%H:%M}. Опоздание типа 2.",
+                )
     return True
 
 
@@ -201,7 +211,14 @@ async def notify(bot, kind, day):
         shift = await db.get_shift(worker_id, day)
         if kind == "close" and shift and shift["closed_at"]:
             continue
-        if kind != "close" and shift and shift["open_receipt_photo"]:
+        opened = bool(shift and shift["open_receipt_photo"])
+        if kind not in ("open", "close") and opened:
+            continue
+        if kind == "open" and opened:
+            director = await db.get_director()
+            if director and director.get("telegram_id"):
+                await _send_once(bot, worker_id, day, "opened-at-ten", director["telegram_id"],
+                                 f"{worker['name']} открыла смену в {shift['receipt_time']}.")
             continue
         async with db.pool().acquire() as conn:
             claimed = await conn.fetchval("""
@@ -220,7 +237,7 @@ async def notify(bot, kind, day):
                 "open": "Открыть смену. Пришлите фото чека открытия до 10:05.",
                 "urgent": "Срочно. Фото чека открытия смены ещё не получено. Пришлите его сейчас.",
                 "close": "Закрыть смену. Пришлите фото чека закрытия после нажатия кнопки.",
-            }[kind]
+            }.get(kind, "Фото чека открытия смены ещё не получено. Пришлите его сейчас.")
             await bot.send_message(worker["telegram_id"], text, reply_markup=keyboard())
             # Menu buttons call the same guarded handlers as the commands.
         except Exception:
@@ -228,3 +245,43 @@ async def notify(bot, kind, day):
             async with db.pool().acquire() as conn:
                 await conn.execute("DELETE FROM shift_notifications WHERE user_id=$1 AND date=$2 AND kind=$3",
                                    worker_id, day, kind)
+
+
+async def _send_once(bot, worker_id, day, kind, telegram_id, message, **kwargs):
+    async with db.pool().acquire() as conn:
+        claimed = await conn.fetchval(
+            """INSERT INTO shift_notifications(user_id,date,kind) VALUES($1,$2,$3)
+               ON CONFLICT DO NOTHING RETURNING user_id""", worker_id, day, kind)
+    if not claimed:
+        return True
+    try:
+        await bot.send_message(telegram_id, message, **kwargs)
+        return True
+    except Exception:
+        log.exception("Shift alert delivery failed: %s", kind)
+        async with db.pool().acquire() as conn:
+            await conn.execute(
+                "DELETE FROM shift_notifications WHERE user_id=$1 AND date=$2 AND kind=$3",
+                worker_id, day, kind)
+        return False
+
+
+async def escalate_unopened(bot, day):
+    director = await db.get_director()
+    if not director or not director.get("telegram_id"):
+        return
+    for worker in await db.get_scheduled_florists(day):
+        worker_id = worker["id"]
+        shift = await db.get_shift(worker_id, day)
+        if shift and shift["open_receipt_photo"]:
+            continue
+        journal = InlineKeyboardMarkup([[
+            InlineKeyboardButton("Учёт смен и опозданий", web_app=WebAppInfo(f"{PUBLIC_URL}/?shiftJournal=1"))
+        ]]) if PUBLIC_URL.startswith("https://") else None
+        delivered = await _send_once(
+            bot, worker_id, day, "unopened-director", director["telegram_id"],
+            f"Смена не открыта после 10:15 · {worker['name']} · {day}", reply_markup=journal)
+        if delivered:
+            await _send_once(
+                bot, worker_id, day, "unopened-mirror", worker["telegram_id"],
+                "Директор уведомлён об опоздании.")

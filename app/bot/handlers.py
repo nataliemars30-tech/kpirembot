@@ -1,16 +1,18 @@
 import logging
+from html import escape
+from secrets import token_hex
 import re
 from datetime import date as _date, datetime, timedelta
 
 from telegram import BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.ext import ContextTypes, ConversationHandler
+from telegram.ext import ContextTypes
 
 from app import db
 from app.bot.message_style import notification, when
 from app.bot import task_completion
 from app.bot import keyboards as kb
-from app.roster import name_key
-from app.config import ANTHROPIC_API_KEY, PUBLIC_URL, REGISTER_NAME
+from app.roster import NAMES, name_key
+from app.config import ANTHROPIC_API_KEY, PUBLIC_URL
 from app.bot import shifts, order_approvals
 from app.kpi import (TASK_LABELS, RATING_LABELS, calc_kpi, format_custom_tasks_stats,
                      format_kpi, format_sales_report)
@@ -81,6 +83,7 @@ async def set_user_commands(bot, telegram_id: int, role: str):
         BotCommand("buket", "Добавить букет"),
         BotCommand("vitrina", "Активные букеты"),
         BotCommand("kompoziciya", "Добавить композицию"),
+        BotCommand("florist", "Проверить привязку"),
         BotCommand("kompozicii", "Активные композиции"),
         BotCommand("moy_kpi", "Мой KPI"),
         BotCommand("pravila", "Правила"),
@@ -88,6 +91,7 @@ async def set_user_commands(bot, telegram_id: int, role: str):
     ]
     director_commands = [
         BotCommand("zadacha", "Поставить задачу"),
+        BotCommand("test_florist", "Тест профиля флориста"),
         BotCommand("zadachi", "Все открытые задачи"),
         BotCommand("chasy", "Часы и переработки"),
         BotCommand("kpi", "KPI флористов"),
@@ -136,41 +140,155 @@ def _florist_help():
 
 # ── /start ────────────────────────────────────────────────
 
+STAFF_NAMES = {"anya": "Аня", "kristina": "Кристина", "arsen": "Арсен"}
+
+
+def private_chat(update):
+    chat, user = update.effective_chat, update.effective_user
+    return bool(chat and user and chat.type == "private" and chat.id == user.id)
+
+
+async def choose_staff(update, *, test=False):
+    keys = ("anya", "kristina") if test else tuple(STAFF_NAMES)
+    await update.effective_message.reply_text(
+        notification("👤 Тестовый профиль" if test else "👤 Кто зашёл?", "REN flowers",
+                     "Выберите имя. Рабочий аккаунт не изменится." if test else "Выберите своё имя из команды."),
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton(f"Я {STAFF_NAMES[key]}", callback_data=f"staff:{'test' if test else 'pick'}:{key}")
+            for key in keys
+        ]]), parse_mode="HTML",
+    )
+
+
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    user = await db.get_user(update.effective_user.id)
-    if user:
-        await set_user_commands(ctx.bot, update.effective_user.id, user["role"])
-        role = "директор" if user["role"] == "director" else ("сотрудник" if name_key(user["name"]) == "арсен" else "флорист")
-        await update.message.reply_text(
-            f"Привет, {user['name']}! Твоя роль в REN — {role}.\n\n"
-            + (_director_help() if user["role"] == "director" else _florist_help()),
-            reply_markup=shifts.keyboard(director=role == "директор", helper=role == "сотрудник"))
+    if not private_chat(update):
         return
-    await update.message.reply_text("Добро пожаловать в REN Bot!\n\nКак тебя зовут?")
-    return REGISTER_NAME
-
-
-async def register_name(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    name = update.message.text.strip()
     tid = update.effective_user.id
-    director = await db.get_director()
-    role = "director" if not director else "florist"
-    await db.create_user(tid, name, role)
-    await set_user_commands(ctx.bot, tid, role)
-    if role == "director":
-        await update.message.reply_text(
-            f"{name}, ты зарегистрирована как директор!\n\n" + _director_help(),
-            reply_markup=shifts.keyboard(director=True))
+    user = await db.get_user(tid)
+    if user and user["role"] == "director" and ctx.user_data.get("test_florist_enabled"):
+        await choose_staff(update, test=True)
+        return
+    if not user or (user["role"] != "director" and name_key(user["name"]) not in NAMES):
+        await choose_staff(update)
+        return
+    if not user.get("active"):
+        await update.message.reply_text(notification("🔒 Профиль отключён", user["name"], "Обратитесь к Директору."),
+                                        parse_mode="HTML")
+        return
+    await set_user_commands(ctx.bot, tid, user["role"])
+    director = user["role"] == "director"
+    helper = name_key(user["name"]) == "арсен"
+    on_shift = not director and not helper and await shifts.on_duty(user, today())
+    detail = "Директор" if director else "Сотрудник" if helper else "Сегодня на смене" if on_shift else "Сегодня выходной"
+    label = NAMES.get(name_key(user["name"]), user["name"]) if not director else user["name"]
+    await update.message.reply_text(notification("👋 Добро пожаловать", label, detail),
+                                    parse_mode="HTML", reply_markup=shifts.keyboard(director=director, helper=helper))
+
+
+async def cmd_florist_profile(update, ctx):
+    if private_chat(update):
+        user = await db.get_user(update.effective_user.id)
+        if not user or user["role"] != "director":
+            await choose_staff(update)
+
+
+async def cmd_test_florist(update, ctx):
+    if not private_chat(update) or not await is_director(update.effective_user.id):
+        return
+    stop = ctx.args == ["off"]
+    for key in ("test_florist_name", "test_florist_photo", "showcase_number", "showcase_photo_shipment", "showcase_new_photos"):
+        ctx.user_data.pop(key, None)
+    if stop:
+        ctx.user_data.pop("test_florist_enabled", None)
+        await start(update, ctx)
     else:
-        is_helper = name_key(name) == "арсен"
-        label = "сотрудник" if is_helper else "флорист"
-        await update.message.reply_text(
-            f"{name}, регистрация завершена. Твоя роль в REN — {label}.\n\n"
-            + ("Задачи можно открыть в Mini App." if is_helper else _florist_help()),
-            reply_markup=shifts.keyboard(helper=is_helper))
-        if director:
-            await ctx.bot.send_message(director["telegram_id"], f"Регистрация · {label}: {name}")
-    return ConversationHandler.END
+        ctx.user_data["test_florist_enabled"] = True
+        await choose_staff(update, test=True)
+
+
+async def staff_callback(update, ctx, user):
+    q = update.callback_query
+    if not private_chat(update):
+        return
+    _, action, key, *extra = q.data.split(":")
+    if key not in STAFF_NAMES:
+        return
+    name = STAFF_NAMES[key]
+    tid = update.effective_user.id
+    if action == "test":
+        if user and user["role"] == "director" and ctx.user_data.get("test_florist_enabled") and key != "arsen":
+            ctx.user_data["test_florist_name"] = name
+            ctx.user_data.pop("test_florist_photo", None)
+            on_shift = await shifts.test_on_duty(name, today())
+            status = "Сегодня на смене" if on_shift else "Сегодня выходной"
+            await q.message.reply_text(notification("🧪 Тестовый профиль", name, f"{status} · Выход: /test_florist off"),
+                                       parse_mode="HTML", reply_markup=shifts.keyboard())
+        return
+    if action == "pick":
+        if user and (user["role"] == "director" or (
+            name_key(user["name"]) in NAMES and NAMES[name_key(user["name"])] != name
+        )):
+            await q.message.reply_text("<b>🔒 Аккаунт уже привязан к другой роли.</b>", parse_mode="HTML")
+            return
+        director = await db.get_director()
+        if not director or not director.get("telegram_id"):
+            await q.message.reply_text("<b>⚠️ Нет Директора для подтверждения регистрации.</b>", parse_mode="HTML")
+            return
+        nonce = token_hex(4)
+        await db.set_setting(f"staff_signup:{tid}", f"{key}:{nonce}")
+        buttons = InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ Принять", callback_data=f"staff:approve:{key}:{tid}:{nonce}"),
+            InlineKeyboardButton("❌ Отказать", callback_data=f"staff:decline:{key}:{tid}:{nonce}"),
+        ]])
+        await ctx.bot.send_message(director["telegram_id"],
+                                   notification("👤 Запрос на регистрацию", name,
+                                                f"Telegram: {escape(q.from_user.full_name)} · ID: {tid}"),
+                                   parse_mode="HTML", reply_markup=buttons)
+        await safe_edit(q, notification("📨 Запрос отправлен", name, "Ожидайте подтверждения Директора."),
+                        parse_mode="HTML")
+        return
+    if action not in ("approve", "decline") or not user or user["role"] != "director" or len(extra) != 2:
+        return
+    target, nonce = int(extra[0]), extra[1]
+    result = await confirm_staff_signup(target, key, nonce, action == "approve")
+    if result != "Привязка подтверждена.":
+        await safe_edit(q, notification("📋 Регистрация", name, escape(result)), parse_mode="HTML")
+        if result == "В регистрации отказано.":
+            await ctx.bot.send_message(target, notification("🔒 Регистрация отклонена", name, "Уточните у Директора."),
+                                       parse_mode="HTML")
+        return
+    await set_user_commands(ctx.bot, target, "florist")
+    await ctx.bot.send_message(target, notification("✅ Профиль привязан", name, "Откройте /start для проверки смены."),
+                               parse_mode="HTML", reply_markup=shifts.keyboard(helper=key == "arsen"))
+    await safe_edit(q, notification("✅ Сотрудник привязан", name, f"Telegram ID: {target}"), parse_mode="HTML")
+
+
+async def confirm_staff_signup(target, key, nonce, approve):
+    name = STAFF_NAMES[key]
+    async with db.pool().acquire() as conn, conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock(1598794317)")
+        setting = f"staff_signup:{target}"
+        pending = await conn.fetchval("SELECT value FROM settings WHERE key=$1 FOR UPDATE", setting)
+        if pending != f"{key}:{nonce}":
+            return "Запрос уже обработан или заменён."
+        if not approve:
+            await conn.execute("DELETE FROM settings WHERE key=$1", setting)
+            return "В регистрации отказано."
+        employees = await conn.fetch("SELECT telegram_id,name,role,active FROM users")
+        current = next((employee for employee in employees if employee["telegram_id"] == target), None)
+        if current and (current["role"] != "florist" or not current["active"] or
+                        NAMES.get(name_key(current["name"]), name) != name):
+            return "Эту учётную запись нельзя привязать к другому сотруднику."
+        if any(employee["telegram_id"] != target and employee["role"] == "florist" and
+               NAMES.get(name_key(employee["name"])) == name for employee in employees):
+            return "Это имя уже связано с другим аккаунтом. Старая привязка сохранена."
+        await conn.execute("""
+            INSERT INTO users(telegram_id,name,role) VALUES($1,$2,'florist')
+            ON CONFLICT(telegram_id) DO UPDATE SET name=excluded.name
+            WHERE users.role='florist' AND users.active=1
+        """, target, name)
+        await conn.execute("DELETE FROM settings WHERE key=$1", setting)
+    return "Привязка подтверждена."
 
 
 # ── Смена ─────────────────────────────────────────────────
@@ -225,6 +343,10 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     data = q.data
     user = await db.get_user(q.from_user.id)
+
+    if data.startswith("staff:"):
+        await staff_callback(update, ctx, user)
+        return
 
     if data.startswith("show:"):
         from uuid import UUID
@@ -1068,23 +1190,78 @@ async def resend_task_kb(bot, florist, task_type, task_id):
         log.error(f"resend_task_kb error: {e}")
 
 
+async def send_showcase_prompt(update, heading, detail):
+    await update.effective_message.reply_text(notification(heading, "Витрина REN", escape(detail)),
+                                            parse_mode="HTML")
+
+
+async def can_upload_showcase(user, ctx):
+    if not user or not user.get("active"):
+        return False
+    if user["role"] == "director":
+        return not ctx.user_data.get("test_florist_enabled") or bool(ctx.user_data.get("test_florist_name"))
+    return await shifts.on_duty(user, today())
+
+
+async def begin_showcase_upload(update, ctx, category):
+    if not private_chat(update):
+        return
+    user = await db.get_user(update.effective_user.id)
+    if not await can_upload_showcase(user, ctx):
+        await send_showcase_prompt(update, "🌿 Загрузка недоступна", "Загрузка доступна сотруднику на смене. В тесте сначала выберите профиль.")
+        return
+    ctx.user_data.pop("showcase_photo_shipment", None)
+    ctx.user_data.pop("showcase_new_photos", None)
+    for key in ("adding_bouquet", "adding_composition", "bouquet_cost_step", "composition_cost_step",
+                "bouquet_photo", "composition_photo", "showcase_pending_action"):
+        ctx.user_data.pop(key, None)
+    ctx.user_data["showcase_number"] = category
+    demo = user["role"] == "director" and ctx.user_data.get("test_florist_enabled")
+    await send_showcase_prompt(update, "🧪 Тест загрузки" if demo else "💐 Готовая позиция",
+                               "Введите TEST для пробной отгрузки." if demo else "Введите номер отгрузки из МойСклад.")
+
+
 async def photo_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = await db.get_user(update.effective_user.id)
     if not user:
         return
     file_id = update.message.photo[-1].file_id
 
+    demo = user["role"] == "director" and ctx.user_data.get("test_florist_enabled")
     if shipment_id := ctx.user_data.get("showcase_photo_shipment"):
         from uuid import UUID
+        if not private_chat(update) or not await can_upload_showcase(user, ctx):
+            return
         photos = ctx.user_data.setdefault("showcase_new_photos", [])
-        if file_id not in photos:
-            photos.append(file_id)
-        if len(photos) == 6:
-            async with db.pool().acquire() as conn:
-                await conn.execute("UPDATE showcase_tracking SET photos=$2 WHERE shipment_id=$1", UUID(shipment_id), photos)
-            ctx.user_data.pop("showcase_photo_shipment", None)
-            ctx.user_data.pop("showcase_new_photos", None)
-            await update.message.reply_text("Все 6 фото добавлены к отгрузке на «Витрине».")
+        if file_id in photos:
+            return
+        photos.append(file_id)
+        if len(photos) < 6:
+            await send_showcase_prompt(update, "📷 Фото принято", f"Добавлено {len(photos)} из 6.")
+            return
+        if demo:
+            saved = shipment_id == "TEST"
+        else:
+            try:
+                async with db.pool().acquire() as conn:
+                    saved = await conn.fetchval("""
+                        UPDATE showcase_tracking SET photos=$2 WHERE shipment_id=$1 AND action IS NULL RETURNING shipment_id
+                    """, UUID(shipment_id), photos[:6])
+            except Exception:
+                photos.pop()
+                raise
+        ctx.user_data.pop("showcase_photo_shipment", None)
+        ctx.user_data.pop("showcase_new_photos", None)
+        detail = "6 фото приняты в тесте. Рабочая отгрузка не изменена." if demo else "Все 6 фото добавлены к отгрузке."
+        await send_showcase_prompt(update, "✅ Загрузка завершена" if saved else "⚠️ Позиция уже обработана",
+                                   detail if saved else "Заново проверьте номер рабочей отгрузки.")
+        return
+
+    if demo:
+        if ctx.user_data.pop("test_florist_photo", None):
+            await send_showcase_prompt(update, "🧪 Чек принят в тесте", "Рабочая смена не изменена.")
+        else:
+            await send_showcase_prompt(update, "🧪 Тестовый профиль", "Сначала откройте тест смены или загрузки.")
         return
 
     if await shifts.photo(update, ctx, user):
@@ -1213,26 +1390,38 @@ async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("<b>Причина сохранена.</b>", parse_mode="HTML")
         return
 
-    if text.casefold() in {"фото витрины", "добавить готовый букет", "добавить готовую композицию"}:
-        ctx.user_data.pop("showcase_photo_shipment", None)
-        ctx.user_data.pop("showcase_new_photos", None)
-        ctx.user_data["showcase_number"] = True
-        await update.message.reply_text("Введите точный номер отгрузки МойСклад.")
+    showcase_menu = {
+        "фото витрины": "any", "добавить букет": "bouquet", "добавить готовый букет": "bouquet",
+        "добавить композицию": "composition", "добавить готовую композицию": "composition",
+    }
+    if text.casefold() in showcase_menu:
+        await begin_showcase_upload(update, ctx, showcase_menu[text.casefold()])
         return
-    if ctx.user_data.get("showcase_number"):
+    if category := ctx.user_data.get("showcase_number"):
         from app.showcase import select_photo_shipment
         from fastapi import HTTPException
+        if not private_chat(update) or not await can_upload_showcase(user, ctx):
+            return
+        demo = user["role"] == "director" and ctx.user_data.get("test_florist_enabled")
         try:
-            shipment_id = await select_photo_shipment(text)
+            if demo:
+                shipment_id = "TEST" if text.upper() == "TEST" else None
+            else:
+                shipment_id = await select_photo_shipment(text, category if category in ("bouquet", "composition") else None)
         except HTTPException as error:
-            await update.message.reply_text(str(error.detail))
+            await send_showcase_prompt(update, "⚠️ МойСклад недоступен", str(error.detail))
             return
         if not shipment_id:
-            await update.message.reply_text("Не нашла одну отгрузку с этим номером. Проверьте номер и статус витрины.")
+            await send_showcase_prompt(update, "🔎 Отгрузка не найдена",
+                "Введите TEST." if demo else "Проверьте номер, тип букета или композиции и статус витрины.")
             return
         ctx.user_data.pop("showcase_number", None)
         ctx.user_data["showcase_photo_shipment"] = shipment_id
-        await update.message.reply_text("Отправьте 6 фотографий букета или композиции.")
+        await send_showcase_prompt(update, "📷 Отгрузка найдена", "Отправьте 6 разных фото. Можно одним альбомом.")
+        return
+
+    if user["role"] == "director" and ctx.user_data.get("test_florist_enabled"):
+        await send_showcase_prompt(update, "🧪 Тестовый профиль", "Выберите действие в меню. Выход: /test_florist off.")
         return
 
     if task_id := ctx.user_data.get("manual_task_reminder"):
@@ -1943,21 +2132,11 @@ async def cmd_view_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_buket(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    user = await db.get_user(update.effective_user.id)
-    if not user or user["role"] != "florist":
-        await update.message.reply_text("Эта команда только для флористов.")
-        return
-    ctx.user_data["adding_bouquet"] = True
-    await update.message.reply_text("Пришли фото нового готового букета:")
+    await begin_showcase_upload(update, ctx, "bouquet")
 
 
 async def cmd_kompoziciya(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    user = await db.get_user(update.effective_user.id)
-    if not user or user["role"] != "florist":
-        await update.message.reply_text("Эта команда только для флористов.")
-        return
-    ctx.user_data["adding_composition"] = True
-    await update.message.reply_text("Пришли фото новой готовой композиции:")
+    await begin_showcase_upload(update, ctx, "composition")
 
 
 async def cmd_vitrina(update: Update, ctx: ContextTypes.DEFAULT_TYPE):

@@ -110,10 +110,12 @@ async def apply_action(shipment_id, payload, actor_id=None):
                 shipment_id, action, reason or None, now, actor_id)
 
 
-async def select_photo_shipment(text):
+async def select_photo_shipment(text, category=None):
     from app.web.moysklad import showcase_shipments
 
-    matches = [row for row in await showcase_shipments() if row["number"] == text.strip().lstrip("№").strip()]
+    matches = [row for row in await showcase_shipments()
+               if row["number"] == text.strip().lstrip("№").strip()
+               and (category is None or row["category"] == category)]
     if len(matches) != 1:
         return None
     row = matches[0]

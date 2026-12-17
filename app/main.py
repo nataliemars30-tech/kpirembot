@@ -5,7 +5,7 @@ import os
 
 from telegram import Update
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
-                          ConversationHandler, MessageHandler, filters)
+                          MessageHandler, filters)
 
 logging.basicConfig(format="%(asctime)s [%(levelname)s] %(name)s: %(message)s", level=logging.INFO)
 log = logging.getLogger(__name__)
@@ -17,17 +17,13 @@ def build_bot_app() -> Application:
     from app.bot import notification_pilot
     from app.bot.test_workspace import open_test_app
     from app.bot import shifts
-    from app.config import BOT_TOKEN, REGISTER_NAME
+    from app.config import BOT_TOKEN
 
     app = Application.builder().token(BOT_TOKEN).build()
 
-    reg_conv = ConversationHandler(
-        entry_points=[CommandHandler("start", h.start)],
-        states={REGISTER_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, h.register_name)]},
-        fallbacks=[],
-        per_message=False,
-    )
-    app.add_handler(reg_conv)
+    app.add_handler(CommandHandler("start", h.start))
+    app.add_handler(CommandHandler("florist", h.cmd_florist_profile))
+    app.add_handler(CommandHandler("test_florist", h.cmd_test_florist))
     app.add_handler(CallbackQueryHandler(notification_pilot.callback, pattern=r"^renpilot:[0-9a-f]{8}:(15|30|work|done)$"))
     app.add_handler(CommandHandler("test_app", open_test_app))
     app.add_handler(CommandHandler("test_notifications", notification_pilot.start))

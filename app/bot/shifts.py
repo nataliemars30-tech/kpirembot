@@ -47,7 +47,7 @@ def keyboard(report=False, *, director=False, helper=False):
     else:
         rows = [[OPEN, CLOSE], ["/zadachi", "/moy_kpi"]]
     if not helper:
-        rows.append(["Фото витрины"])
+        rows.append(["Добавить букет", "Добавить композицию"])
     if report:
         rows.append([PHOTOS_DONE])
     if PUBLIC_URL.startswith("https://"):
@@ -70,6 +70,27 @@ async def on_duty(worker, day):
     return any(member["id"] == worker["id"] for member in await db.get_scheduled_florists(day))
 
 
+async def test_on_duty(name, day):
+    return any(member["name"] == name for member in await db.get_scheduled_florists(day))
+
+
+async def test_shift(update, context, step):
+    if not context.user_data.get("test_florist_enabled"):
+        return False
+    actor = await db.get_user(update.effective_user.id)
+    if not actor or actor["role"] != "director" or update.effective_chat.type != "private":
+        return False
+    name = context.user_data.get("test_florist_name")
+    if not name:
+        await reply(update.effective_message, "🧪 Тест смены", "Сначала выберите профиль через /start.")
+    elif not await test_on_duty(name, today()):
+        await reply(update.effective_message, "🧪 Сегодня выходной", f"{name} не стоит в графике смен.")
+    else:
+        context.user_data["test_florist_photo"] = step
+        await reply(update.effective_message, "🧪 Тест смены", f"Пришлите фото чека {'открытия' if step == 'open' else 'закрытия'}. Рабочая смена не изменится.")
+    return True
+
+
 async def pending_report(worker_id):
     async with db.pool().acquire() as conn:
         return db.row_to_dict(await conn.fetchrow("""
@@ -79,8 +100,13 @@ async def pending_report(worker_id):
 
 
 async def start_open(update, context):
+    if await test_shift(update, context, "open"):
+        return
     worker = await employee(update)
-    if not worker or not await on_duty(worker, today()):
+    if not worker:
+        return
+    if not await on_duty(worker, today()):
+        await reply(update.effective_message, "🌿 Сегодня выходной", "В графике нет вашей смены.")
         return
     if await db.has_receipt(worker["id"], today()):
         await reply(update.effective_message, "✅ Смена открыта", "Чек уже принят.")
@@ -93,11 +119,14 @@ async def start_open(update, context):
 
 
 async def start_close(update, context):
+    if await test_shift(update, context, "close"):
+        return
     worker = await employee(update)
     if not worker:
         return
     existing = await pending_report(worker["id"])
     if existing is None and not await on_duty(worker, today()):
+        await reply(update.effective_message, "🌿 Сегодня выходной", "В графике нет вашей смены.")
         return
     if existing is None and await db.has_shift_closed(worker["id"], today()):
         await reply(update.effective_message, "✅ Смена закрыта", "Фотоотчёт уже принят.")

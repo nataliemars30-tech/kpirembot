@@ -263,7 +263,10 @@ async def _send_once(bot, worker_id, day, kind, telegram_id, message, **kwargs):
             from html import escape
             message = escape(message)
             kwargs["parse_mode"] = "HTML"
-        await bot.send_message(telegram_id, message, **kwargs)
+        if photo := kwargs.pop("photo", None):
+            await bot.send_photo(telegram_id, photo=photo, caption=message, **kwargs)
+        else:
+            await bot.send_message(telegram_id, message, **kwargs)
         return True
     except Exception:
         log.exception("Shift alert delivery failed: %s", kind)

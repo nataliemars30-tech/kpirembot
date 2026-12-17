@@ -58,11 +58,12 @@ def std_category_kb():
 
 
 def task_response_kb(task_id, task_type):
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ Сделано", callback_data=f"task_done:{task_id}:{task_type}")],
-        [InlineKeyboardButton("⏱ 1ч", callback_data=f"task_hour:{task_id}:{task_type}")],
-        [InlineKeyboardButton("❌ Не готово", callback_data=f"task_no:{task_id}:{task_type}")],
-    ])
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Готово" if task_type == "flowwow_copy" else "📷 Фото",
+                             callback_data=f"task_done:{task_id}:{task_type}"),
+        InlineKeyboardButton("⏱ 1ч", callback_data=f"task_hour:{task_id}:{task_type}"),
+        InlineKeyboardButton("❌ Не готово", callback_data=f"task_no:{task_id}:{task_type}"),
+    ]])
 
 
 def task_after_hour_kb(task_id, task_type):

@@ -366,6 +366,12 @@ async def init_db():
                 extended BOOLEAN NOT NULL DEFAULT false,
                 remind_at TIMESTAMPTZ
             );
+            ALTER TABLE showcase_tracking ADD COLUMN IF NOT EXISTS price_kopecks BIGINT;
+            ALTER TABLE showcase_tracking ADD COLUMN IF NOT EXISTS cost_kopecks BIGINT;
+            ALTER TABLE showcase_tracking ADD COLUMN IF NOT EXISTS extended_at TIMESTAMPTZ;
+            ALTER TABLE showcase_tracking ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;
+            ALTER TABLE showcase_tracking ADD COLUMN IF NOT EXISTS reacted_at TIMESTAMPTZ;
+            ALTER TABLE showcase_tracking ADD COLUMN IF NOT EXISTS reacted_by INTEGER;
             CREATE TABLE IF NOT EXISTS task_transfer_requests (
                 task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
                 task_date TEXT NOT NULL,

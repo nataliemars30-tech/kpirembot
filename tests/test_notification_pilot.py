@@ -42,18 +42,20 @@ class NotificationPilotTest(unittest.IsolatedAsyncioTestCase):
             await pilot.start(self.update, self.context)
         self.assertEqual(self.app.bot.send_message.await_args.args[0], 70)
 
-    async def test_four_attempts_one_escalation_and_stop(self):
+    async def test_ten_attempts_one_escalation_and_stop(self):
         with patch.object(pilot, "is_director", AsyncMock(return_value=True)), patch.object(
             pilot.asyncio, "get_running_loop", return_value=self.clock):
             await pilot.start(self.update, self.context)
             session = self.app.bot_data[pilot.SESSIONS][70]
-            for step in (5, 10, 15, 20, 25):
+            for step in range(5, 56, 5):
                 self.elapsed = 100 + step
                 await pilot._deliver(self.app, 70, session)
             messages = [call.args[1] for call in self.app.bot.send_message.await_args_list]
-            self.assertEqual(len(messages), 5)
-            self.assertIn("11:20", messages[-1])
-            self.assertIn("Директору", messages[-1])
+            self.assertEqual(len(messages), 12)
+            self.assertIn("11:45", messages[-2])
+            self.assertIn("Алерт директору", messages[-2])
+            self.assertIn("Директор уведомлён", messages[-1])
+            self.assertTrue(all(call.kwargs["parse_mode"] == "HTML" for call in self.app.bot.send_message.await_args_list))
             await pilot.stop(self.update, self.context)
             self.assertNotIn(70, self.app.bot_data[pilot.SESSIONS])
 
@@ -75,8 +77,10 @@ class NotificationPilotTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.app.bot.send_message.await_count, 2)
             chat_id, message = self.app.bot.send_message.await_args.args
             self.assertEqual(chat_id, 70)
-            self.assertIn("Тест для директора · ТОП-18 выполнено", message)
-            self.assertEqual(self.query.edit_message_text.await_args.args[0], "Тест · ТОП-18 выполнено.")
+            self.assertIn("<b>Тест · ТОП-18</b>", message)
+            self.assertIn("<i>Задача выполнена</i>", message)
+            self.assertIn("<i>Задача выполнена</i>", self.query.edit_message_text.await_args.args[0])
+            self.assertEqual(self.query.edit_message_text.await_args.kwargs["parse_mode"], "HTML")
 
     async def test_miniapp_shares_state_only_with_the_director_who_started_the_test(self):
         session = pilot.Pilot(100, "test-token")

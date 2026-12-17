@@ -69,15 +69,6 @@ def build_bot_app() -> Application:
     app.add_handler(MessageHandler(filters.PHOTO, h.photo_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, h.text_handler))
 
-    async def post_init(application: Application):
-        from app.standards import generate_for_date
-        from app.utils import today as _today
-        n = await generate_for_date(_today())
-        if n:
-            log.info(f"[standards] при старте создано {n} задач")
-        await h.sync_user_commands(application.bot)
-
-    app.post_init = post_init
     return app
 
 
@@ -91,9 +82,12 @@ async def main():
     from app.utils import MSK
     from datetime import datetime
     await sync_roster()
+    from app.standards import generate_for_date
+    from app.utils import today
     current = datetime.now(MSK)
     if (current.hour, current.minute) >= (0, 5):
         await roll_unfinished_tasks(current.date())
+    await generate_for_date(today())
     roster_worker = asyncio.create_task(roster_refresh_loop())
 
     bot_app = build_bot_app()

@@ -25,6 +25,8 @@ _STATUSES_SOLD = ("sold_studio", "sold_flowwow", "sold_discount")
 
 def connection_options() -> dict:
     p = urllib.parse.urlparse(DATABASE_URL)
+    if p.scheme not in ("postgres", "postgresql") or not p.hostname or not p.path.strip("/"):
+        raise RuntimeError("DATABASE_URL должна указывать на сервер и базу PostgreSQL")
     return dict(
         host=p.hostname,
         port=p.port or 5432,
@@ -343,9 +345,18 @@ async def init_db():
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS details JSONB NOT NULL DEFAULT '{}'::jsonb;
             UPDATE orders SET status='assembled' WHERE status='in_progress';
             UPDATE orders SET status='done' WHERE status='delivered';
-            ALTER TABLE tasks ALTER COLUMN points TYPE DOUBLE PRECISION;
+            DO $$
+            BEGIN
+                IF (SELECT atttypid FROM pg_attribute
+                    WHERE attrelid = 'tasks'::regclass AND attname = 'points') <> 'float8'::regtype THEN
+                    ALTER TABLE tasks ALTER COLUMN points TYPE DOUBLE PRECISION;
+                END IF;
+                IF (SELECT atttypid FROM pg_attribute
+                    WHERE attrelid = 'task_templates'::regclass AND attname = 'points') <> 'float8'::regtype THEN
+                    ALTER TABLE task_templates ALTER COLUMN points TYPE DOUBLE PRECISION;
+                END IF;
+            END $$;
             ALTER TABLE tasks ADD COLUMN IF NOT EXISTS duration_scored BOOLEAN NOT NULL DEFAULT false;
-            ALTER TABLE task_templates ALTER COLUMN points TYPE DOUBLE PRECISION;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS reminder_source_id TEXT;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS reminder_original JSONB;
             CREATE UNIQUE INDEX IF NOT EXISTS orders_reminder_source ON orders(reminder_source_id);
@@ -1338,7 +1349,8 @@ async def due_order_reminders(now: datetime) -> list[dict]:
             FROM orders WHERE reminder_minutes IS NOT NULL AND time != '' AND status NOT IN ('done','delivered')
               AND date BETWEEN $2 AND $3
               AND (date || ' ' || NULLIF(time, ''))::timestamp - make_interval(mins => reminder_minutes)
-                BETWEEN $1::timestamp - interval '15 minutes' AND $1
+                <= $1::timestamp
+              AND (date || ' ' || NULLIF(time, ''))::timestamp >= $1::timestamp - interval '15 minutes'
               AND reminder_sent_for IS DISTINCT FROM date || ' ' || time || '/' || reminder_minutes::text
         """, local, str((local-timedelta(days=1)).date()), str((local+timedelta(days=7)).date()))]
 

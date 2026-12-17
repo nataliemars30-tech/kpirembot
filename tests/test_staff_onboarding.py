@@ -75,7 +75,7 @@ class StaffOnboardingTests(unittest.IsolatedAsyncioTestCase):
         actor = {"name":"Аня", "role":"florist", "active":1, "id":3}
         update, ctx = update_for(), SimpleNamespace(user_data={})
         shipment_id = UUID(int=4)
-        conn = SimpleNamespace(fetchval=AsyncMock(return_value=shipment_id))
+        conn = SimpleNamespace(fetchval=AsyncMock(return_value=shipment_id), execute=AsyncMock())
         @asynccontextmanager
         async def acquire():
             yield conn

@@ -118,6 +118,7 @@ body {
 
 /* Задачи */
 .task-item { --task-tint: #f8f3e8; --task-border: #e6ddcc; --task-pill: #eee5d4; background: var(--task-tint); border: 1px solid var(--task-border); border-radius: 14px; padding: 10px 11px; margin-bottom: 8px; cursor: pointer; box-shadow: 0 2px 4px #241c1810; }
+.task-tone-neutral { --task-tint: #fff; --task-border: var(--line); }
 .task-tone-pink { --task-tint: #fbe7ef; --task-border: #edbdd0; --task-pill: #f4c9d8; }
 .task-tone-yellow { --task-tint: #fbe7bc; --task-border: #ebd199; --task-pill: #f5d992; }
 .task-tone-blue { --task-tint: #eaf0fc; --task-border: #bccce5; --task-pill: #d2dff4; }

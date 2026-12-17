@@ -413,28 +413,10 @@ function shiftDay(n) {
   render();
 }
 
-const TASK_CATEGORIES = {
-  "открытие": { label: "Открытие", color: "neutral" },
-  "витрина": { label: "Витрина", color: "yellow" },
-  "уход": { label: "Уход за цветами", color: "blue" },
-  "поставка": { label: "Поставка", color: "green" },
-};
-
 const tColors = ["yellow", "blue", "green", "neutral"];
 
 function taskCardColor(task) {
-  const category = String(task.category || "").toLowerCase();
-  if (tColors.includes(task.card_color) && task.mandatory) return task.card_color;
-  if (!task.mandatory) {
-    return { "urg-today": "red", "urg-win": "green", "urg-imp": "yellow" }[urgencyOf(task).cls] || "neutral";
-  }
-  if (Object.hasOwn(TASK_CATEGORIES, category)) return TASK_CATEGORIES[category].color;
-  const title = task.title.toLowerCase();
-  if (/топ[\s‑–-]*18/.test(title)) return "yellow";
-  if (title.includes("витрин")) return "yellow";
-  if (/вод[аыуе]|стебл/.test(title)) return "blue";
-  if (title.includes("поставк")) return "green";
-  return "neutral";
+  return tColors.includes(task.card_color) ? task.card_color : "neutral";
 }
 
 function taskCardHtml(t) {
@@ -446,7 +428,7 @@ function taskCardHtml(t) {
   const transfer = t.carried > 0
     ? `перенос ${fmt(t.carried)}${t.move_limit != null ? "/" + fmt(t.move_limit) : ""}` : "";
   return `
-    <div class="task-item day-task-card ${t.done ? "done" : ""}" data-taskmodal="${t.id}">
+    <div class="task-item day-task-card task-tone-${taskCardColor(t)} ${t.done ? "done" : ""}" data-taskmodal="${t.id}">
       <div class="task-row-1">
         <time class="task-time">${esc(t.scheduled_time)}</time>
         <div class="task-name">${esc(t.title)}${t.mandatory ? ' <span class="card-base">БАЗА</span>' : ""}</div>

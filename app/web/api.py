@@ -447,6 +447,8 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             await db.update_task(tid, kind="custom", points=duration_points(duration), duration_scored=True,
                                  category=payload.get("category") or "общее",
                                  assign_mode=assign_mode, **extra)
+            if assigned_to and assigned_to != u["id"] and assign_mode == "fixed":
+                await db.queue_task_assignment(tid, assigned_to)
             created.append(tid)
         return {"created": created}
 
@@ -583,6 +585,8 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                 raise HTTPException(409, "Перенос уже выполнен или лимит переносов исчерпан")
         elif kw:
             await db.update_task(task_id, **kw)
+        if kw.get("assigned_to") and kw["assigned_to"] != task["assigned_to"] and kw["assigned_to"] != u["id"]:
+            await db.queue_task_assignment(task_id, kw["assigned_to"])
         if "recurrence" in payload:
             task = await db.get_task(task_id)
             await edit_task_recurrence(task, recurrence)

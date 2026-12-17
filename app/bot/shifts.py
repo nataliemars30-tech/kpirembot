@@ -9,7 +9,7 @@ from app import db
 from app.bot import keyboards as kb
 from app.bot.message_style import notification, when
 from app.config import PUBLIC_URL
-from app.roster import name_key
+from app.roster import NAMES, name_key
 from app.utils import MSK, fmt_minutes, today
 
 log = logging.getLogger(__name__)
@@ -65,11 +65,21 @@ async def employee(update):
 
 
 async def on_duty(worker, day):
-    return any(member["id"] == worker["id"] for member in await db.get_scheduled_florists(day))
+    if not worker or not worker.get("active", True):
+        return False
+    name = NAMES.get(name_key(worker.get("name") or ""))
+    if name not in ("Аня", "Кристина"):
+        return False
+    scheduled = await db.get_scheduled_florists(day)
+    if not any(NAMES.get(name_key(member["name"])) == name for member in scheduled):
+        from app.roster_sync import sync_roster
+        await sync_roster()
+        scheduled = await db.get_scheduled_florists(day)
+    return any(NAMES.get(name_key(member["name"])) == name for member in scheduled)
 
 
 async def test_on_duty(name, day):
-    return any(member["name"] == name for member in await db.get_scheduled_florists(day))
+    return await on_duty({"name": name, "active": True}, day)
 
 
 async def test_shift(update, context, step):

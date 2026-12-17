@@ -3,9 +3,10 @@ import logging
 from datetime import datetime, time
 from html import escape
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, WebAppInfo
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, WebAppInfo
 
 from app import db
+from app.bot import keyboards as kb
 from app.bot.message_style import notification, when
 from app.config import PUBLIC_URL
 from app.roster import name_key
@@ -41,17 +42,13 @@ def opening_button(worker_id):
 
 def keyboard(report=False, *, director=False, helper=False):
     if director:
-        rows = [["/zadachi", "/zadacha"], ["/kpi", "/otchet"]]
+        rows = [[kb.ALL_TASKS, kb.ORDERS], [kb.BOUQUET, kb.COMPOSITION]]
     elif helper:
-        rows = [["/zadachi", "/zadacha"], ["/pravila"]]
+        rows = [[kb.TASKS, kb.ORDERS]]
     else:
-        rows = [[OPEN, CLOSE], ["/zadachi", "/moy_kpi"]]
-    if not helper:
-        rows.append(["Добавить букет", "Добавить композицию"])
+        rows = [[OPEN, CLOSE], [kb.BOUQUET, kb.COMPOSITION], [kb.TASKS, kb.ORDERS]]
     if report:
         rows.append([PHOTOS_DONE])
-    if PUBLIC_URL.startswith("https://"):
-        rows.append([KeyboardButton("📱 Открыть приложение", web_app=WebAppInfo(PUBLIC_URL))])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
 

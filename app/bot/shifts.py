@@ -29,6 +29,7 @@ def opening_lateness(received):
 
 
 async def reply(message, heading, detail, **kwargs):
+    kwargs.setdefault("reply_markup", keyboard())
     await message.reply_text(notification(heading, "REN flowers", escape(detail)),
                              parse_mode="HTML", **kwargs)
 

@@ -3,10 +3,11 @@ from datetime import datetime, timedelta
 from uuid import UUID
 
 from fastapi import HTTPException
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+from html import escape
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from app import db
-from app.config import PUBLIC_URL
 from app.utils import MSK
 
 ACTIONS = {"sold", "rebuild", "dismantle", "extend", "remind"}
@@ -120,6 +121,18 @@ async def select_photo_shipment(text):
     return row["id"]
 
 
+def showcase_keyboard(item_id, state):
+    def button(label, action):
+        return InlineKeyboardButton(label, callback_data=f"show:{action}:{item_id}")
+    first = [button("👌 +2 дня", "extend"), button("🔄 Пересобр.", "rebuild"), button("🗑 Разобрать", "dismantle")]
+    second = [button("💰 Продан", "sold"), button("⏱ Отложить", "remind"), button("🖼 6 фото", "photos")]
+    if state == "dismantle":
+        return InlineKeyboardMarkup([[first[2], second[2]]])
+    if state != "check":
+        second.remove(second[1])
+    return InlineKeyboardMarkup([first, second])
+
+
 async def notify(bot, now):
     from app.bot.shifts import _send_once
 
@@ -147,10 +160,9 @@ async def notify(bot, now):
             events.append(state)
             label = "Обязательно разобрать" if state == "dismantle" else "Срок проверки истёк"
         item_id = row["shipment_id"]
-        markup = InlineKeyboardMarkup([[
-            InlineKeyboardButton("Открыть витрину", web_app=WebAppInfo(f"{PUBLIC_URL}/?showcase={item_id}"))
-        ]]) if PUBLIC_URL.startswith("https://") else None
+        markup = showcase_keyboard(item_id, state)
         for worker in staff:
             for event in events:
                 await _send_once(bot, worker["id"], now.date().isoformat(), f"showcase:{item_id}:{event}",
-                                 worker["telegram_id"], f"{label} · отгрузка №{row['number']}", reply_markup=markup)
+                                 worker["telegram_id"], f"🌷 <b>{label}</b>\n<b>Отгрузка №{escape(row['number'])}</b>"
+                                 f"\n<i>Время: {now:%H:%M}</i>", reply_markup=markup, parse_mode="HTML")

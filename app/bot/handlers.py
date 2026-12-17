@@ -206,6 +206,36 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     data = q.data
     user = await db.get_user(q.from_user.id)
 
+    if data.startswith("show:"):
+        from uuid import UUID
+        from fastapi import HTTPException
+        from telegram import InputMediaPhoto
+        from app.showcase import apply_action
+        _, action, raw_id = data.split(":", 2)
+        shipment_id = UUID(raw_id)
+        if not user or not user.get("active"):
+            return
+        if action == "photos":
+            async with db.pool().acquire() as conn:
+                photos = await conn.fetchval(
+                    "SELECT photos FROM showcase_tracking WHERE shipment_id=$1", shipment_id)
+            if photos and len(photos) == 6:
+                await q.message.reply_media_group([InputMediaPhoto(photo) for photo in photos])
+            else:
+                await q.message.reply_text("<i>Не все 6 фото загружены.</i>", parse_mode="HTML")
+        elif action in {"rebuild", "dismantle"}:
+            ctx.user_data["showcase_pending_action"] = (raw_id, action)
+            await q.message.reply_text("<b>Причина непродажи</b>\n<i>Ответьте текстом.</i>", parse_mode="HTML")
+        else:
+            from html import escape
+            try:
+                await apply_action(shipment_id, {"action": action})
+            except HTTPException as error:
+                await q.message.reply_text(escape(str(error.detail)), parse_mode="HTML")
+            else:
+                await safe_edit(q, "<b>Отметка сохранена.</b>", parse_mode="HTML")
+        return
+
     if data.startswith("assignment_ack:"):
         task_id = int(data.split(":")[1])
         task = await db.get_task(task_id)
@@ -1166,6 +1196,22 @@ async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     text = update.message.text.strip()
 
+    if pending := ctx.user_data.get("showcase_pending_action"):
+        from uuid import UUID
+        from html import escape
+        from fastapi import HTTPException
+        from app.showcase import apply_action
+        try:
+            await apply_action(UUID(pending[0]), {"action": pending[1], "reason": text})
+        except HTTPException as error:
+            await update.message.reply_text(escape(str(error.detail)), parse_mode="HTML")
+            if error.status_code != 422:
+                ctx.user_data.pop("showcase_pending_action", None)
+        else:
+            ctx.user_data.pop("showcase_pending_action", None)
+            await update.message.reply_text("<b>Причина сохранена.</b>", parse_mode="HTML")
+        return
+
     if text.casefold() in {"фото витрины", "добавить готовый букет", "добавить готовую композицию"}:
         ctx.user_data.pop("showcase_photo_shipment", None)
         ctx.user_data.pop("showcase_new_photos", None)
@@ -1574,7 +1620,7 @@ async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 def kb_inline_reason_rate(task_id):
     from telegram import InlineKeyboardButton, InlineKeyboardMarkup
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton("👎 Плохая причина", callback_data=f"reason_rate:bad:{task_id}"),
+        InlineKeyboardButton("👎 Слабая", callback_data=f"reason_rate:bad:{task_id}"),
         InlineKeyboardButton("👌 Норм", callback_data=f"reason_rate:norm:{task_id}"),
     ]])
 

@@ -5,6 +5,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
 from app import db
 from app.bot.shifts import _send_once
+from app.bot.message_style import notification, when
 from app.config import PUBLIC_URL
 from app.order_workflow import approval_assignee, approval_day
 
@@ -12,15 +13,14 @@ from app.order_workflow import approval_assignee, approval_day
 def keyboard(order_id, delivery_day):
     def action(label, key):
         return InlineKeyboardButton(label, callback_data=f"order_approval:{order_id}:{key}")
-    first = [action("Согласовано", "confirm")]
+    first = [action("✅ Ок", "confirm")]
     if PUBLIC_URL:
-        first.append(InlineKeyboardButton("Открыть заказ", web_app=WebAppInfo(
+        first.append(InlineKeyboardButton("📄 Заказ", web_app=WebAppInfo(
             f"{PUBLIC_URL.rstrip('/')}/?order={order_id}&day={delivery_day}")))
     return InlineKeyboardMarkup([
         first,
-        [action("Напомнить через 1 ч", "hour")],
-        [action("Напомнить в 17:00", "17:00"), action("Напомнить в 18:00", "18:00")],
-        [action("Своё время (вручную)", "manual")],
+        [action("+1ч", "hour"), action("В 17:00", "17:00"), action("В 18:00", "18:00")],
+        [action("✏️ Своё время", "manual")],
     ])
 
 
@@ -40,7 +40,7 @@ async def notify(bot, now, can_notify):
         employee = await db.get_user_by_id(assignee) if assignee else None
         active = await can_notify(employee)
         order_id = order["id"]
-        description = f"Согласовать заказ · {order['client']} · выдача {order['date']}"
+        description = notification(f"💐 Согласование заказа №{order_id}", order["client"], when(order["date"], order.get("time")))
         if "19:00" <= current_time:
             if not director or not director.get("telegram_id"):
                 continue
@@ -50,7 +50,7 @@ async def notify(bot, now, can_notify):
             )
             if active and employee["telegram_id"] != director["telegram_id"]:
                 await _send_once(bot, assignee, day, f"order:{order_id}:repeat", employee["telegram_id"],
-                                 description, reply_markup=keyboard(order_id, order["date"]))
+                                 description, parse_mode="HTML", reply_markup=keyboard(order_id, order["date"]))
                 if delivered:
                     await _send_once(bot, assignee, day, f"order:{order_id}:mirror", employee["telegram_id"],
                                      "Директор уведомлён о несогласовании заказа.")
@@ -61,10 +61,10 @@ async def notify(bot, now, can_notify):
         reminder = await db.get_setting(reminder_key(order_id, day))
         if first and first <= current_time:
             await _send_once(bot, assignee, day, f"order:{order_id}:first", employee["telegram_id"],
-                             description, reply_markup=keyboard(order_id, order["date"]))
+                             description, parse_mode="HTML", reply_markup=keyboard(order_id, order["date"]))
         if reminder and reminder <= current_time:
             await _send_once(bot, assignee, day, f"order:{order_id}:remind:{reminder}", employee["telegram_id"],
-                             description, reply_markup=keyboard(order_id, order["date"]))
+                             description, parse_mode="HTML", reply_markup=keyboard(order_id, order["date"]))
 
 
 async def accessible_order(order_id, actor, day):

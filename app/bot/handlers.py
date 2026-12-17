@@ -299,20 +299,17 @@ async def confirm_staff_signup(target, key, nonce, approve):
         if not approve:
             await conn.execute("DELETE FROM settings WHERE key=$1", setting)
             return "В регистрации отказано."
-        employees = await conn.fetch("SELECT telegram_id,name,role,active FROM users")
-        current = next((employee for employee in employees if employee["telegram_id"] == target), None)
-        if current and (current["role"] != "florist" or not current["active"] or
-                        NAMES.get(name_key(current["name"]), name) != name):
-            return "Эту учётную запись нельзя привязать к другому сотруднику."
-        if any(employee["telegram_id"] != target and employee["role"] == "florist" and
-               NAMES.get(name_key(employee["name"])) == name for employee in employees):
-            return "Это имя уже связано с другим аккаунтом. Старая привязка сохранена."
+        current = await conn.fetchrow(
+            "SELECT telegram_id, name, role, active FROM users WHERE telegram_id=$1", target
+        )
+        if current and current["role"] == "director":
+            return "Эту учётную запись нельзя переключить с роли директора."
         await conn.execute("""
-            INSERT INTO users(telegram_id,name,role) VALUES($1,$2,'florist')
-            ON CONFLICT(telegram_id) DO UPDATE SET name=excluded.name
-            WHERE users.role='florist' AND users.active=1
+            INSERT INTO users(telegram_id, name, role, active)
+            VALUES($1, $2, 'florist', 1)
+            ON CONFLICT(telegram_id) DO UPDATE
+            SET name = excluded.name, role = 'florist', active = 1
         """, target, name)
-        await conn.execute("DELETE FROM settings WHERE key=$1", setting)
     return "Привязка подтверждена."
 
 

@@ -643,9 +643,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
 
     @routes.get("/api/orders/{order_id}")
     async def order_by_id(order_id: int, user: WebAppUser = Depends(current_user)):
-        u = await _registered_user(user)
-        if u["role"] != "director":
-            raise HTTPException(status_code=403, detail="Только директор")
+        await _registered_user(user)
         order = await db.get_order(order_id)
         if not order:
             raise HTTPException(status_code=404, detail="Заказ не найден")

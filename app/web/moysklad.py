@@ -182,6 +182,40 @@ async def shipment_details(rows: list[dict]) -> None:
 
 async def shipment_day(day: date, include_summary: bool, limit: int, offset: int) -> dict:
     next_day = day + timedelta(days=1)
+    query = {"filter": f"moment>={day} 00:00:00;moment<{next_day} 00:00:00", "order": "moment,asc"}
+    params = {**query, "limit": 1000 if include_summary else limit,
+              "offset": 0 if include_summary else offset}
+    payload = await demand_collection(params)
+
+    all_rows = list(payload["rows"])
+    if include_summary:
+        while _page(payload, payload["rows"], params["limit"], params["offset"])["has_more"]:
+            params["offset"] += len(payload["rows"])
+            if not payload["rows"]:
+                break
+            payload = await demand_collection(params)
+            all_rows.extend(payload["rows"])
+
+    selected = all_rows[offset:offset + limit] if include_summary else all_rows
+    await shipment_details(selected)
+    rows = []
+    for item in selected:
+        order = item.get("customerOrder") or {}
+        amount = shipment_amount(item.get("sum") or 0)
+        rows.append({
+            "id": item.get("id"), "number": item.get("name"), "document_time": item.get("moment"),
+            "created_at": item.get("created"), "conducted": item.get("applicable"),
+            "owner_id": _reference_id(item.get("owner")),
+            "customer_order_id": _reference_id(order), "order_number": order.get("name"),
+            "channel": channel_name(item), "sum_kopecks": amount,
+            "points": shipment_points(amount) if item.get("applicable") and amount > 0 else 0,
+            "minutes": estimated_minutes(amount) if item.get("applicable") and amount > 0 else 0,
+        })
+    page = _page(payload, rows, limit, offset)
+    if include_summary:
+        page["has_more"] = offset + len(rows) < len(all_rows)
+        page["total_kopecks"] = sum(shipment_amount(item.get("sum") or 0) for item in all_rows if item.get("applicable"))
+    return page
     async def showcase_shipments():
     import re
 

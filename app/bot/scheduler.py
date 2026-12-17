@@ -345,6 +345,11 @@ async def job_order_reminders(app):
             log.exception("Could not deliver order reminder %s", order["id"])
 
 
+async def job_task_completions(app):
+    from app.bot.task_completion import deliver
+    await deliver(app.bot)
+
+
 async def job_task_assignments(app):
     async with db.pool().acquire() as conn:
         rows = await conn.fetch("""
@@ -646,6 +651,7 @@ def setup_scheduler(app) -> AsyncIOScheduler:
                           misfire_grace_time=3600)
         scheduler.add_job(wrapn(job_custom_tasks), "interval", minutes=5)
         scheduler.add_job(wrapn(job_unacknowledged_task_alerts), "interval", seconds=30)
+        scheduler.add_job(wrapn(job_task_completions), "interval", seconds=15)
         scheduler.add_job(wrapn(job_task_assignments), "interval", seconds=30)
         scheduler.add_job(wrapn(job_explicit_task_reminders), "interval", seconds=30)
         scheduler.add_job(wrapn(job_shift_journal_sync), "interval", minutes=5)

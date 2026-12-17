@@ -6,6 +6,8 @@ from telegram import BotCommand, BotCommandScopeChat, InlineKeyboardButton, Inli
 from telegram.ext import ContextTypes, ConversationHandler
 
 from app import db
+from app.bot.message_style import notification, when
+from app.bot import task_completion
 from app.bot import keyboards as kb
 from app.roster import name_key
 from app.config import ANTHROPIC_API_KEY, PUBLIC_URL, REGISTER_NAME
@@ -384,12 +386,11 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         task = await db.get_task(task_id)
         if not task or task["status"] in ("done", "rated", "submitted"):
             return
+        if not user or task["assigned_to"] != user["id"]:
+            return
         if task_type == "flowwow_copy":
-            await db.update_task(task_id, status="submitted", submitted_at=now_iso())
-            await q.message.edit_text("✅ Отлично! Букеты скопированы на Flowwow.", reply_markup=None)
-            fl = await db.get_user_by_id(task["assigned_to"])
-            await send_to_director(ctx.bot,
-                f"✅ {fl['name'] if fl else '?'} скопировала букеты на Flowwow")
+            if await task_completion.complete(task, user, submitted=True):
+                await q.message.edit_text("✅ Букеты скопированы на Flowwow.", reply_markup=None)
         else:
             await db.update_task(task_id, status="waiting_photo")
             await q.message.edit_text("Отлично! Пришли фото.", reply_markup=None)
@@ -775,16 +776,10 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         task = await db.get_task(task_id)
         if not task or task["status"] in ("done", "rated"):
             return
-        if not await db.update_task(task_id, status="done", submitted_at=now_iso()):
-            await safe_edit(q, "Задача перенесена. Открой её новую карточку в Mini App.")
+        if not await task_completion.complete(task, user, rating_buttons=True):
+            await safe_edit(q, "Задача уже изменилась. Открой её заново.")
             return
         await safe_edit(q, f"✅ {task.get('title') or 'Задача'} — выполнено!")
-        fl = await db.get_user_by_id(task["assigned_to"])
-        diff_label = TASK_DIFFICULTY_LABELS.get(task.get("difficulty") or "normal", "⭐️ Обычная")
-        await send_to_director(ctx.bot,
-            f"✅ <b>{fl['name'] if fl else '?'}</b> выполнила задачу\n"
-            f"«{task.get('title') or '—'}»\n\n<i>{diff_label}</i>",
-            parse_mode="HTML", reply_markup=kb.rating_kb(task_id))
 
     elif data.startswith("mtask_done_photo:"):
         task_id = int(data.split(":")[1])
@@ -925,11 +920,10 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         task_id = int(parts[2])
         director = await db.get_director()
         if action == "done":
-            await db.update_task(task_id, status="submitted", submitted_at=now_iso())
-            await q.message.edit_text("✅ Отлично! Букеты скопированы на Flowwow.", reply_markup=None)
-            if director:
-                await ctx.bot.send_message(director["telegram_id"],
-                    f"✅ {user['name'] if user else '—'} скопировала букеты на Flowwow")
+            task = await db.get_task(task_id)
+            if task and user and task["assigned_to"] == user["id"] and task["status"] in ("pending", "in_hour"):
+                if await task_completion.complete(task, user, submitted=True):
+                    await q.message.edit_text("✅ Букеты скопированы на Flowwow.", reply_markup=None)
         elif action == "later":
             snooze_until = (datetime.now(MSK) + timedelta(minutes=15)).strftime("%H:%M")
             await db.update_task(task_id, snoozed_until=snooze_until, sent_at=None)
@@ -1100,35 +1094,25 @@ async def photo_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if "pending_custom_task_id" in ctx.user_data:
         task_id = ctx.user_data.pop("pending_custom_task_id")
         task = await db.get_task(task_id)
-        if not await db.update_task(task_id, status="done", photo_file_id=file_id, submitted_at=now_iso()):
-            await update.message.reply_text("Задача перенесена. Отправь фото из новой карточки в Mini App.")
+        if not task or task["assigned_to"] != user["id"] or task["status"] != "waiting_photo" or not await task_completion.complete(
+            task, user, photo=file_id, rating_buttons=True
+        ):
+            await update.message.reply_text("Задача уже изменилась. Открой её заново.")
             return
         await update.message.reply_text("✅ Фото получено, задача засчитана!")
-        fl = await db.get_user_by_id(task["assigned_to"]) if task else None
-        diff_label = TASK_DIFFICULTY_LABELS.get(task.get("difficulty") or "normal", "⭐️ Обычная") if task else ""
-        d = await db.get_director()
-        if d:
-            await ctx.bot.send_photo(d["telegram_id"], photo=file_id,
-                caption=f"✅ {fl['name'] if fl else user['name']} выполнила задачу\n"
-                        f"«{task.get('title') or '—'}» ({diff_label})\n\nОцени:",
-                reply_markup=kb.rating_kb(task_id))
         return
 
     # Фото регламентной задачи
     if "pending_task_id" in ctx.user_data:
         task_id = ctx.user_data.pop("pending_task_id")
         task_type = ctx.user_data.pop("pending_task_type", "")
-        if not await db.update_task(task_id, status="submitted", photo_file_id=file_id, submitted_at=now_iso()):
-            await update.message.reply_text("Задача перенесена. Отправь фото из новой карточки в Mini App.")
+        task = await db.get_task(task_id)
+        if not task or task["assigned_to"] != user["id"] or task["status"] != "waiting_photo" or not await task_completion.complete(
+            task, user, photo=file_id, submitted=True, rating_buttons=True
+        ):
+            await update.message.reply_text("Задача уже изменилась. Открой её заново.")
             return
         await update.message.reply_text("Фото получено! Отправляю директору.")
-        d = await db.get_director()
-        if d:
-            msg = await ctx.bot.send_photo(d["telegram_id"], photo=file_id,
-                caption=f"{TASK_LABELS.get(task_type, task_type)}\n"
-                        f"{user['name']} — {datetime.now().strftime('%d.%m %H:%M')}\n\nОцени:",
-                reply_markup=kb.rating_kb(task_id))
-            await db.update_task(task_id, director_msg_id=msg.message_id)
         if task_type == "vitrina_bouquets":
             active_count = await db.count_active_bouquets()
             min_v = int(await db.get_setting("min_vitrina_bouquets", "6") or 6)
@@ -1144,15 +1128,9 @@ async def photo_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if "manual_task_type" in ctx.user_data:
         task_type = ctx.user_data.pop("manual_task_type")
         task_id = await db.create_task(task_type, user["id"], today(), now_time())
-        await db.update_task(task_id, status="submitted", photo_file_id=file_id, submitted_at=now_iso())
-        await update.message.reply_text("Фото получено! Отправляю директору на оценку.")
-        d = await db.get_director()
-        if d:
-            msg = await ctx.bot.send_photo(d["telegram_id"], photo=file_id,
-                caption=f"[Ручной] {TASK_LABELS.get(task_type, task_type)}\n"
-                        f"{user['name']} — {datetime.now().strftime('%d.%m %H:%M')}\n\nОцени:",
-                reply_markup=kb.rating_kb(task_id))
-            await db.update_task(task_id, director_msg_id=msg.message_id)
+        task = await db.get_task(task_id)
+        if task and await task_completion.complete(task, user, photo=file_id, submitted=True, rating_buttons=True):
+            await update.message.reply_text("Фото получено! Отправляю директору на оценку.")
         return
 
     # Букет — фото
@@ -1401,13 +1379,11 @@ async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                                              sent_at=None, snoozed_until=None, status="pending"):
             await update.message.reply_text("Перенос уже выполнен или лимит переносов исчерпан.")
             return
-        await update.message.reply_text(
-            f"✅ Задача «{task.get('title') or '—'}» перенесена\n📅 {new_date} в {new_time}")
-        fl = await db.get_user_by_id(task["assigned_to"]) if task else None
-        await send_to_director(ctx.bot,
-            f"📅 <b>{fl['name'] if fl else user['name']}</b> перенесла задачу\n"
-            f"«{task.get('title') if task else '—'}» → {new_date} в {new_time}",
-            parse_mode="HTML")
+        title = task.get("title") or "Задача"
+        detail = when(new_date, new_time)
+        await update.message.reply_text(notification("↪️ Задача перенесена", title, detail), parse_mode="HTML")
+        await send_to_director(ctx.bot, notification("↪️ Задача перенесена", f"{user['name']} · {title}", detail),
+                               parse_mode="HTML")
         return
 
     # Причина невыполнения задачи

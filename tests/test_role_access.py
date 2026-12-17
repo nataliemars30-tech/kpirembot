@@ -53,6 +53,10 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
         )
         stack.enter_context(patch.multiple(api.db, **mocks))
         stack.enter_context(patch.object(api, "refresh_sales", AsyncMock(return_value="test")))
+        self.complete = stack.enter_context(patch.object(api.task_completion, "complete", AsyncMock(return_value=True)))
+        stack.enter_context(patch.object(api.db, "get_tasks_between", AsyncMock(side_effect=lambda *_: [dict(self.task, date="2026-12-10")])))
+        stack.enter_context(patch.object(api.db, "get_florists", AsyncMock(return_value=[])))
+        stack.enter_context(patch.object(api.db, "roster_for_range", AsyncMock(return_value={})))
         web = api.create_app()
         web.dependency_overrides[api.current_user] = lambda: WebAppUser(id=self.actor)
         self.client = await stack.enter_async_context(httpx.AsyncClient(
@@ -75,6 +79,9 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
                 expected = 404 if actor == 104 else 200
                 response = await self.client.post("/api/tasks/17/status", json={"action": "done"})
                 self.assertEqual(response.status_code, expected)
+                if expected == 200:
+                    self.assertEqual(self.complete.await_args.args[1]["id"], EMPLOYEES[actor]["id"])
+                    self.assertTrue(self.complete.await_args.kwargs["notify"])
         self.task["visibility"] = "private"
         self.actor = 104
         self.assertEqual((await self.client.get("/api/task/17")).status_code, 404)
@@ -99,3 +106,10 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json()["client"], "Тест")
                 self.assertEqual((await self.client.delete("/api/tasks/17")).status_code, deletion)
+
+    async def test_december_tasks_are_visible_in_calendar(self):
+        for actor in (101, 102, 103, 104):
+            self.actor = actor
+            response = await self.client.get("/api/month", params={"month": "2026-12"})
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("2026-12-10", response.json()["days"])

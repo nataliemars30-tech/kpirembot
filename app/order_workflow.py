@@ -2,6 +2,7 @@
 from datetime import date, timedelta
 
 from app import db
+from app.access import is_manager
 
 ORDER_STATUSES = {
     "new": "Новый",
@@ -29,12 +30,13 @@ async def approval_assignee(order: dict) -> int | None:
 async def approvals_for_day(day: str, user: dict) -> list:
     today = date.fromisoformat(day)
     rows = await db.get_orders(str(today + timedelta(days=1)), str(today + timedelta(days=2)))
+    manager = await is_manager(user)
     approvals = []
     for order in rows:
         if approval_day(order) != day:
             continue
         assignee = await approval_assignee(order)
-        if user["role"] != "director" and assignee != user["id"]:
+        if not manager and assignee != user["id"]:
             continue
         approvals.append({
             "order_id": order["id"], "client": order["client"], "delivery_date": order["date"],

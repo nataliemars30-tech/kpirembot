@@ -217,7 +217,7 @@ async def shipment_day(day: date, include_summary: bool, limit: int, offset: int
         page["total_kopecks"] = sum(shipment_amount(item.get("sum") or 0) for item in all_rows if item.get("applicable"))
     return page
     async def showcase_shipments():
-    import re
+        import re
 
     def _norm_state_name(value: str) -> str:
         cleaned = re.sub(r"[-_]+", " ", str(value or "").casefold())

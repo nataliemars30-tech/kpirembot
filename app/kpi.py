@@ -230,7 +230,7 @@ def format_kpi(florist_name: str, kpi_data: dict, custom_stats: str = "") -> str
             f"  Стандарты: {d.get('done', 0)}/{d.get('total', 0)} · дисциплина {d.get('pct', 0)}%",
             f"  Разовые и проекты: {p['custom']} б.",
             f"  Внеплановые: +{p['adhoc']} б. · Кайдзен: +{p['kaizen']} б.",
-            f"  Штрафы: —{p['penalty']} б.",
+            f"  Штрафы: {(-abs(float(p['penalty'])) if p['penalty'] else 0.0):.1f} б.",
             f"  Рейтинг: {p['total']} б. (норма {kpi_data.get('points_norm', 40)})",
         ]
     if custom_stats:

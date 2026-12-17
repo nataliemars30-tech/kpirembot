@@ -1216,15 +1216,21 @@ async def resend_task_kb(bot, florist, task_type, task_id):
 
 
 async def send_showcase_prompt(update, heading, detail):
+    user = await db.get_user(update.effective_user.id)
+    manager = await is_manager(user)
+    helper = bool(user and name_key(user["name"]) == "арсен")
     await update.effective_message.reply_text(notification(heading, "Витрина REN", escape(detail)),
-                                            parse_mode="HTML")
+                                            parse_mode="HTML", reply_markup=shifts.keyboard(director=manager, helper=helper))
 
 
 async def can_upload_showcase(user, ctx):
     if not user or not user.get("active"):
         return False
     if user["role"] == "director":
-        return not ctx.user_data.get("test_florist_enabled") or bool(ctx.user_data.get("test_florist_name"))
+        if ctx.user_data.get("test_florist_enabled"):
+            name = ctx.user_data.get("test_florist_name")
+            return bool(name and await shifts.test_on_duty(name, today()))
+        return True
     return await is_manager(user) or await shifts.on_duty(user, today())
 
 
@@ -1250,7 +1256,16 @@ async def begin_showcase_upload(update, ctx, category):
         return
     user = await db.get_user(update.effective_user.id)
     if not await can_upload_showcase(user, ctx):
-        await send_showcase_prompt(update, "🌿 Загрузка недоступна", "Загрузка доступна сотруднику на смене. В тесте сначала выберите профиль.")
+        test = bool(user and user["role"] == "director" and ctx.user_data.get("test_florist_enabled"))
+        if test:
+            name = ctx.user_data.get("test_florist_name")
+            detail = (f"Тестовый профиль: {name}. Сегодня выходной по графику. Выход из теста: /test_florist off."
+                      if name else "Тестовый режим. Выберите профиль через /start. Выход: /test_florist off.")
+        elif not user or not user.get("active"):
+            detail = "Профиль не активен. Проверьте регистрацию через /start."
+        else:
+            detail = f"{NAMES.get(name_key(user['name']), user['name'])}: сегодня выходной. В графике нет вашей смены."
+        await send_showcase_prompt(update, "🌿 Загрузка недоступна", detail)
         return
     ctx.user_data.pop("showcase_photo_shipment", None)
     ctx.user_data.pop("showcase_new_photos", None)

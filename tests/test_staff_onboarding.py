@@ -62,6 +62,7 @@ class StaffOnboardingTests(unittest.IsolatedAsyncioTestCase):
         update = update_for()
         ctx = SimpleNamespace(user_data={"test_florist_enabled":True,"test_florist_name":"Аня"})
         with patch.object(handlers.db, "get_user", AsyncMock(return_value=actor)), \
+             patch.object(shifts, "test_on_duty", AsyncMock(return_value=True)), \
              patch.object(handlers.db, "pool", side_effect=AssertionError("test wrote production")):
             await handlers.cmd_buket(update, ctx)
             update.message.text = "TEST"

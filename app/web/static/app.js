@@ -37,12 +37,54 @@ const state = {
 
 // ── Утилиты ───────────────────────────────────────────────
 
-async function api(path, options = {}) {
+const readCache = new Map();
+const readsInFlight = new Map();
+const pendingTasks = new Map();
+const CACHE_TTL = 25000;
+const CACHE_LIMIT = 48;
+let cacheEpoch = 0;
+let cardRequest = 0;
+
+function clearDataCache() {
+  cacheEpoch++;
+  readCache.clear();
+  readsInFlight.clear();
+}
+
+function api(path, options = {}) {
+  const method = options.method || "GET";
+  const cacheable = method === "GET" && !testMode &&
+    /^\/api\/(?:tasks\?|task\/\d+$|orders(?:\?|$)|month\?|stats\?|sales\?|standards(?:\?|$)|kpi(?:\?|$)|integrations\/moysklad\/(?:shipments\?|showcase(?:\?|$)))/.test(path);
+  if (!cacheable) {
+    return requestApi(path, options).then(result => {
+      if (method !== "GET") clearDataCache();
+      return result;
+    });
+  }
+  const cached = readCache.get(path);
+  if (cached && Date.now() - cached.at < CACHE_TTL) return Promise.resolve(cached.data);
+  if (readsInFlight.has(path)) return readsInFlight.get(path);
+  const epoch = cacheEpoch;
+  const request = requestApi(path, options).then(data => {
+    if (epoch === cacheEpoch) {
+      readCache.delete(path);
+      readCache.set(path, {data, at: Date.now()});
+      if (readCache.size > CACHE_LIMIT) readCache.delete(readCache.keys().next().value);
+    }
+    return data;
+  }).finally(() => {
+    if (readsInFlight.get(path) === request) readsInFlight.delete(path);
+  });
+  readsInFlight.set(path, request);
+  return request;
+}
+
+async function requestApi(path, options = {}) {
   const res = await fetch((testMode ? "/test" : "") + path, {
     ...options,
     headers: { ...H, ...options.headers },
   });
-  if (res.status === 401 || res.status === 403) {
+  if (res.status === 401 || (res.status === 403 && path === "/api/me")) {
     document.body.innerHTML =
       `<div style="max-width:400px;margin:60px auto;text-align:center;color:#767068;font-family:sans-serif">` +
       `Откройте приложение из Telegram.<br>Новый сотрудник — напишите боту /start.</div>`;
@@ -114,7 +156,7 @@ function openModal(html) {
   document.getElementById("modalSheet").innerHTML = html;
   document.getElementById("modalBackdrop").classList.add("open");
 }
-function closeModal() { document.getElementById("modalBackdrop").classList.remove("open"); }
+function closeModal() { cardRequest++; document.getElementById("modalBackdrop").classList.remove("open"); }
 
 // ── Шапка и роли ──────────────────────────────────────────
 
@@ -179,17 +221,18 @@ async function renderDay(version = state.viewVersion) {
   const data = await loadDayData(ds, fid);
   if (version !== state.viewVersion) return;
   const { notification_test: notificationTest } = data;
-  const tasks = data.tasks.filter(matchesTaskRole);
-  tasks.sort((a, b) => Number(a.done) - Number(b.done) || a.scheduled_time.localeCompare(b.scheduled_time));
   const isOff = isFlorist && !data.shift_ids?.includes(fid || ME.id);
-  state.tasks = tasks;
   const sales = data.sales;
   const approvals = (data.order_approvals || []).filter(order =>
     state.role === "all" || ME.role !== "director" ||
     order.assignee === (state.role === "my" ? ME.id : fid));
+  state.dayProjection = { ds, version, original: data.tasks, approvals, isFlorist, isOff,
+                          salesMins: sales.reduce((total, sale) => total + (sale.minutes || 0), 0) };
+  const tasks = visibleDayTasks(state.dayProjection);
+  state.tasks = tasks;
   const doneCount = tasks.filter(t => t.done).length + approvals.filter(order => order.done).length;
   const taskCount = tasks.length + approvals.length;
-  const salesMins = sales.reduce((total, sale) => total + (sale.minutes || 0), 0);
+  const { salesMins } = state.dayProjection;
   const daysOrders = data.orders;
   const completedOrders = daysOrders.filter(order => order.status === "done").length;
   const notDone = taskCount ? Math.round((taskCount - doneCount) * 100 / taskCount) : 0;
@@ -223,6 +266,50 @@ async function renderDay(version = state.viewVersion) {
         </div>`).join("")}
     </div>` : "";
 
+  if (version !== state.viewVersion) return;
+  container.innerHTML = `
+    <div style="display:flex;justify-content:space-between;margin-bottom:10px;">
+      <button class="btn-secondary day-arrow" aria-label="Предыдущий день" onclick="shiftDay(-1)">‹</button>
+      <strong class="day-selected-date">${esc(dayLabel(ds))}</strong>
+      <button class="btn-secondary day-arrow" aria-label="Следующий день" onclick="shiftDay(1)">›</button>
+    </div>
+    ${tiles}
+    <div id="dayShiftBlock" data-minutes="${shiftTaskMins}">${shiftHtml}</div>
+    ${localSales}
+    ${isFlorist ? salesSyncNotice(data.salesSync) : ""}
+    ${notificationTest && !fid ? notificationTestCard(notificationTest) : ""}
+    <div class="section-head">
+      <div class="section-title">Задачи</div>
+    </div>
+    <div id="dayTaskRows">${dayTaskRows(tasks, approvals, isOff)}</div>
+    ${!testMode ? `
+      <section class="card" id="shipmentPanel" aria-label="Отгрузки МойСклад">
+        <strong>Отгрузки МойСклад</strong>
+        <div class="summary-stat-label">Загрузка…</div>
+      </section>` : ""}`;
+
+  if (container.querySelector("#shipmentPanel")) loadShipments(ds, null, sales);
+  const testButton = container.querySelector("[data-complete-notification-test]");
+  if (testButton) testButton.onclick = () => completeNotificationTest(notificationTest, testButton);
+  document.getElementById("dayTaskRows").onclick = event => {
+    const toggle = event.target.closest("[data-toggle]");
+    if (toggle) return toggleTaskDone(toggle.dataset.toggle);
+    const card = event.target.closest("[data-taskmodal]");
+    if (card) openTaskModal(card.dataset.taskmodal);
+  };
+}
+
+function visibleDayTasks(projection) {
+  const byId = new Map(projection.original.map(task => [task.id, task]));
+  for (const {before, after} of pendingTasks.values()) {
+    if (before.date === projection.ds) byId.delete(before.id);
+    if (after.date === projection.ds) byId.set(after.id, after);
+  }
+  return [...byId.values()].filter(matchesTaskRole)
+    .sort((a,b) => Number(a.done) - Number(b.done) || a.scheduled_time.localeCompare(b.scheduled_time));
+}
+
+function dayTaskRows(tasks, approvals, isOff) {
   const pending = tasks.filter(task => !task.done);
   const completed = tasks.filter(task => task.done);
   let tasksHtml = "";
@@ -241,33 +328,69 @@ async function renderDay(version = state.viewVersion) {
   }
   if (!tasksHtml) tasksHtml = `<div class="empty-state">${isOff ? "Выходной день — задач нет" : "На этот день задач нет"}</div>`;
 
-  if (version !== state.viewVersion) return;
-  container.innerHTML = `
-    <div style="display:flex;justify-content:space-between;margin-bottom:10px;">
-      <button class="btn-secondary day-arrow" aria-label="Предыдущий день" onclick="shiftDay(-1)">‹</button>
-      <strong class="day-selected-date">${esc(dayLabel(ds))}</strong>
-      <button class="btn-secondary day-arrow" aria-label="Следующий день" onclick="shiftDay(1)">›</button>
-    </div>
-    ${tiles}
-    ${shiftHtml}
-    ${localSales}
-    ${isFlorist ? salesSyncNotice(data.salesSync) : ""}
-    ${notificationTest && !fid ? notificationTestCard(notificationTest) : ""}
-    <div class="section-head">
-      <div class="section-title">Задачи</div>
-    </div>
-    ${tasksHtml}
-    ${!testMode ? `
-      <section class="card" id="shipmentPanel" aria-label="Отгрузки МойСклад">
-        <strong>Отгрузки МойСклад</strong>
-        <div class="summary-stat-label">Загрузка…</div>
-      </section>` : ""}`;
+  return tasksHtml;
+}
 
-  if (container.querySelector("#shipmentPanel")) loadShipments(ds, null, sales);
-  const testButton = container.querySelector("[data-complete-notification-test]");
-  if (testButton) testButton.onclick = () => completeNotificationTest(notificationTest, testButton);
-  container.querySelectorAll("[data-toggle]").forEach(b => b.onclick = (e) => { e.stopPropagation(); toggleTaskDone(b.dataset.toggle); });
-  container.querySelectorAll("[data-taskmodal]").forEach(elm => elm.onclick = () => openTaskModal(elm.dataset.taskmodal));
+function patchDayTasks() {
+  const projection = state.dayProjection;
+  const list = document.getElementById("dayTaskRows");
+  if (state.tab !== "day" || !projection || projection.version !== state.viewVersion || !list) return;
+  const {approvals, isOff, isFlorist, salesMins} = projection;
+  const tasks = visibleDayTasks(projection);
+  state.tasks = tasks;
+  const done = tasks.filter(t => t.done).length + approvals.filter(o => o.done).length;
+  const count = tasks.length + approvals.length;
+  document.querySelector(".metric-tasks strong").textContent = `${done} из ${count}`;
+  document.querySelector(".metric-sales strong").textContent = (count ? Math.round((count-done)*100/count) : 0) + "%";
+  const template = document.createElement("template");
+  template.innerHTML = dayTaskRows(tasks, approvals, isOff);
+  const old = new Map([...list.children].map(element => [element.outerHTML, element]));
+  const next = [...template.content.children].map(element => old.get(element.outerHTML) || element);
+  const keep = new Set(next);
+  for (const element of [...list.children]) if (!keep.has(element)) element.remove();
+  next.forEach((element, index) => {
+    if (list.children[index] !== element) list.insertBefore(element, list.children[index] || null);
+  });
+  const shiftTasks = state.role === "all" && ME.role === "director"
+    ? tasks.filter(t => t.florist_id === ME.id) : tasks;
+  const minutes = shiftTasks.reduce((sum,t) => sum + (t.duration_min || 30), 0);
+  const shiftBlock = document.getElementById("dayShiftBlock");
+  const shiftMarkup = renderShiftTime(minutes, isFlorist ? salesMins : 0, isOff);
+  if (shiftBlock.dataset.minutes !== String(minutes)) {
+    shiftBlock.innerHTML = shiftMarkup;
+    shiftBlock.dataset.minutes = minutes;
+  }
+}
+
+function showActionError(error) {
+  if (error.message === "auth") return;
+  if (typeof tg?.showAlert === "function") tg.showAlert(error.message);
+  else window.alert(error.message);
+}
+
+async function optimisticTask(before, changes, request) {
+  if (pendingTasks.has(before.id)) return;
+  const after = {...before, ...changes};
+  pendingTasks.set(before.id, {before, after});
+  const movedNodes = state.tab === "calendar" && before.date !== after.date ? [
+    ...document.querySelectorAll(`[data-taskid="${before.id}"],[data-calendar-task="${before.id}"]`)
+  ] : [];
+  for (const node of movedNodes) node.hidden = true;
+  patchDayTasks();
+  let saved = false;
+  try {
+    await request();
+    saved = true;
+    const projection = state.dayProjection;
+    if (projection) {
+      projection.original = projection.original.filter(task => task.id !== before.id);
+      if (after.date === projection.ds) projection.original.push(after);
+    }
+  } finally {
+    pendingTasks.delete(before.id);
+    if (!saved) for (const node of movedNodes) node.hidden = false;
+    patchDayTasks();
+  }
 }
 
 function renderShiftTime(taskMins, salesMins, isOff) {
@@ -434,7 +557,7 @@ function taskCardHtml(t) {
         <span class="card-points">${points}</span>
         <button class="check-btn ${t.done ? "checked" : ""}" data-toggle="${t.id}"
           aria-label="${t.done ? "Задача выполнена" : "Отметить выполненной"}"
-          ${ME.role !== "director" && t.florist_id !== ME.id ? "disabled" : ""} aria-pressed="${t.done}">${t.done ? "✓" : ""}</button>
+          ${ME.role !== "director" && t.florist_id !== ME.id ? "disabled" : ""} ${pendingTasks.has(t.id) ? 'disabled aria-busy="true"' : ""} aria-pressed="${t.done}">${t.done ? "✓" : ""}</button>
       </div>
       <div class="task-row-2">
         <span class="badge-urg ${urgency.cls}">${label}</span>
@@ -465,10 +588,10 @@ async function toggleTaskDone(id) {
     return;
   }
   try {
-    await api(`/api/tasks/${id}/status`, { method: "POST", body: JSON.stringify({ action: "done" }) });
+    await optimisticTask(t, {done:true,status:"done"}, () =>
+      api(`/api/tasks/${id}/status`, { method: "POST", body: JSON.stringify({ action: "done" }) }));
     tg?.HapticFeedback?.notificationOccurred("success");
-    render();
-  } catch (e) { tg?.showAlert?.(e.message); }
+  } catch (e) { showActionError(e); }
 }
 
 async function submitTestPhoto(id, button) {
@@ -750,7 +873,7 @@ async function renderCalendar(version) {
         const pills = [];
         dayOrders.forEach(o => pills.push(`<div class="cal-pill order-pill">${esc((o.type === "wedding" ? "Свад. " : "") + (o.last_name || o.client?.trim().split(/\s+/)[0] || "Заказ"))}</div>`));
         dayTasks.filter(t => !t.done).slice(0, 3).forEach(t => {
-          pills.push(`<div class="cal-pill task-tone-${taskCardColor(t)}" title="${esc(t.title)}">${esc(t.title.split(" · ", 1)[0])}</div>`);
+          pills.push(`<div class="cal-pill task-tone-${taskCardColor(t)}" data-calendar-task="${t.id}" title="${esc(t.title)}">${esc(t.title.split(" · ", 1)[0])}</div>`);
         });
         return `
           <button type="button" class="cal-cell ${off ? "off-shift" : ""} ${ds === dstr ? "selected" : ""}" data-calday="${dstr}"
@@ -1009,9 +1132,11 @@ function readTaskDuration(prefix) {
 const taskCloseButton = '<button type="button" class="task-form-close" aria-label="Закрыть" onclick="closeModal()">×</button>';
 
 function openTaskModal(id) {
+  const request = ++cardRequest;
   let t = state.tab === "day" ? state.tasks.find(x => x.id === Number(id) && x.date === state.selectedDay) : null;
   const build = () => {
-    if (!t) return;
+    if (!t || request !== cardRequest) return;
+    state.openTask = t;
     if (ME.role !== "director") {
       openModal(`<div class="form-hero form-edit"><h2>${esc(t.title)}</h2>
         <p>${esc(shortDay(t.date))} · ${esc(t.scheduled_time)}</p></div>
@@ -1071,7 +1196,10 @@ function openTaskModal(id) {
     document.getElementById("deleteTaskButton").onclick = () => confirmTaskDeletion(t);
   };
   if (t) return build();
-  api(`/api/task/${id}`).then(remote => { t = remote; build(); }).catch(() => {});
+  openModal('<div class="summary-stat-label" role="status">Загрузка задачи…</div>');
+  api(`/api/task/${id}`).then(remote => { t = remote; build(); }).catch(error => {
+    if (request === cardRequest) { closeModal(); showActionError(error); }
+  });
 }
 
 function taskDetailsButtons(task) {
@@ -1140,7 +1268,7 @@ function confirmTaskDeletion(task) {
 async function saveTaskEdit(id, explicitReminders) {
   try {
     const repeat = document.getElementById("edTRepeat").value;
-    await api(`/api/tasks/${id}`, { method: "PUT", body: JSON.stringify({
+    const payload = {
       title: document.getElementById("edTTitle").value,
       date: document.getElementById("edTDate").value,
       scheduled_time: document.getElementById("edTTime").value,
@@ -1158,16 +1286,42 @@ async function saveTaskEdit(id, explicitReminders) {
       attachment: await readTaskPhoto("edTPhoto"),
       assigned_to: document.getElementById("edTAssignee").value === "my" ? ME.id : document.getElementById("edTAssignee").value,
       visibility: document.getElementById("edTVis").value,
-    })});
-    closeModal(); render();
-  } catch (e) { tg?.showAlert?.(e.message); }
+    };
+    const t = state.openTask;
+    const save = () => api(`/api/tasks/${id}`, { method:"PUT", body:JSON.stringify(payload) });
+    if (t && t.id === Number(id) && t.date !== payload.date) {
+      if (pendingTasks.has(t.id)) return;
+      const version = state.viewVersion;
+      closeModal();
+      try {
+        await optimisticTask(t, {date:payload.date, scheduled_time:payload.scheduled_time}, save);
+        if (state.tab !== "day" && state.viewVersion === version) render();
+      } catch (error) {
+        if (state.viewVersion === version && !document.getElementById("modalBackdrop")?.classList.contains("open")) openTaskModal(id);
+        throw error;
+      }
+    } else {
+      await save();
+      closeModal();
+      render();
+    }
+  } catch (e) { showActionError(e); }
 }
 
 async function moveTaskTomorrow(id) {
+  const t = state.openTask;
+  if (!t || t.id !== Number(id) || pendingTasks.has(t.id)) return;
+  const version = state.viewVersion;
+  closeModal();
   try {
-    await api(`/api/tasks/${id}`, { method: "PUT", body: JSON.stringify({ action: "move_tomorrow" }) });
-    closeModal(); render();
-  } catch (e) { tg?.showAlert?.(e.message); }
+    await optimisticTask(t, {date:addDays(t.date,1), status:"pending", done:false,
+                             carried:(t.carried || 0) + 1}, () =>
+      api(`/api/tasks/${id}`, { method: "PUT", body: JSON.stringify({ action:"move_tomorrow" }) }));
+    if (state.tab !== "day" && state.viewVersion === version) render();
+  } catch (e) {
+    if (state.viewVersion === version && !document.getElementById("modalBackdrop")?.classList.contains("open")) openTaskModal(id);
+    showActionError(e);
+  }
 }
 
 function reminderFields(prefix, offsets = []) {
@@ -1683,6 +1837,15 @@ function render() {
   addButton.hidden = ME.role !== "director" || ["inventory", "showcase"].includes(state.tab);
   addButton.setAttribute("aria-label", state.tab === "orders" ? "Добавить заказ" : "Добавить задачу");
   const version = ++state.viewVersion;
+  cardRequest++;
+  const root = document.getElementById("viewContainer");
+  const key = [state.tab, state.role, state.tab === "day" ? state.selectedDay : state.tab === "orders"
+    ? state.ordersDay : state.tab === "calendar" ? state.calendarDay + state.calendarMode : ""].join("|");
+  if (root.dataset.viewKey !== key) {
+    root.dataset.viewKey = key;
+    root.innerHTML = '<div class="view-loading" role="status">Загрузка…</div>';
+  }
+  root.setAttribute("aria-busy","true");
   renderHeader();
   document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === state.tab));
   const views = { day: renderDay, orders: renderOrders, calendar: renderCalendar, progress: renderProgress, inventory: renderInventory, showcase: renderShowcase };
@@ -1691,9 +1854,16 @@ function render() {
       document.getElementById("viewContainer").innerHTML =
         `<div class="empty-state">${esc(e.message)} <button class="btn-secondary" onclick="render()">Повторить</button></div>`;
     }
+  }).finally(() => {
+    if (version === state.viewVersion) root.removeAttribute("aria-busy");
   });
 }
 
+document.getElementById("refreshView").addEventListener("click", () => {
+  if (!ME) return;
+  clearDataCache();
+  render();
+});
 document.getElementById("navAdd").addEventListener("click", () => {
   if (state.tab === "orders") openNewOrderModal(state.ordersDay);
   else openNewTaskModal(state.tab === "calendar" ? state.calendarDay : state.selectedDay);
@@ -1712,6 +1882,7 @@ document.getElementById("modalBackdrop").addEventListener("click", e => {
 
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && ME && ["day", "progress"].includes(state.tab)) {
+    clearDataCache();
     render();
   }
 });

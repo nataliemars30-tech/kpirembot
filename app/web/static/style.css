@@ -460,3 +460,15 @@ button.shipment-row { cursor: pointer; }
 .showcase-actions { display:grid; gap:6px; margin:9px 0; }
 .showcase-gallery { display:flex; gap:6px; overflow:auto; scroll-snap-type:x mandatory; margin:8px 0; }
 .showcase-gallery img { width:85%; flex:none; aspect-ratio:4/3; object-fit:cover; scroll-snap-align:start; border-radius:10px; }
+
+.header-tools { display:flex; align-items:center; gap:5px; }
+.header-tools .role-bar { flex:1; min-width:0; }
+.view-refresh { align-self:center; min-width:34px; min-height:36px; border:1px solid var(--line); border-radius:12px; background:var(--surface); color:var(--ink); font-size:19px; cursor:pointer; }
+.view-loading { padding:18px 10px; color:var(--muted); font-size:13px; }
+:where(.btn-primary,.btn-secondary,.nav-btn,.nav-add,.check-btn,.role-btn,.view-refresh) { transition:transform 130ms ease, opacity 130ms ease, background-color 130ms ease; }
+:where(.btn-primary,.btn-secondary,.nav-btn,.nav-add,.check-btn,.role-btn,.view-refresh):active:not(:disabled) { transform:scale(.97); }
+.check-btn[aria-busy=true] { opacity:.65; }
+@media (prefers-reduced-motion: reduce) {
+  :where(.btn-primary,.btn-secondary,.nav-btn,.nav-add,.check-btn,.role-btn,.view-refresh) { transition:none; }
+}
+[data-calendar-task][hidden], [data-taskid][hidden] { display:none !important; }

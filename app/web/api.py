@@ -166,10 +166,44 @@ def _is_overdue(t: dict) -> bool:
 
 
 def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
+    sales_requests: set[_date] = set()
+    sales_wakeup = asyncio.Event()
+    sales_status: dict[_date, str] = {}
+
+    def request_sales_refresh(day: _date):
+        if test_mode:
+            return "test"
+        month = day.replace(day=1)
+        if month > _date.fromisoformat(today()):
+            return "future"
+        if getattr(app.state, "moysklad", None) == "unconfigured":
+            return "unconfigured"
+        if len(sales_requests) < 12:
+            sales_requests.add(month)
+            sales_wakeup.set()
+        return sales_status.get(month, "stale")
+
     async def sync_sales_loop(app):
+        current_month = _date.fromisoformat(today()).replace(day=1)
+        sales_requests.add(current_month)
         while True:
-            app.state.sales_sync = await refresh_sales(_date.fromisoformat(today()))
-            await asyncio.sleep(300)
+            while sales_requests:
+                month = min(sales_requests)
+                try:
+                    sales_status[month] = await refresh_sales(month)
+                    if month == _date.fromisoformat(today()).replace(day=1):
+                        app.state.sales_sync = sales_status[month]
+                    if len(sales_status) > 24:
+                        sales_status.pop(next(iter(sales_status)))
+                except Exception:
+                    log.exception("Background sales sync failed")
+                finally:
+                    sales_requests.discard(month)
+            sales_wakeup.clear()
+            try:
+                await asyncio.wait_for(sales_wakeup.wait(), timeout=300)
+            except TimeoutError:
+                sales_requests.add(_date.fromisoformat(today()).replace(day=1))
 
     @asynccontextmanager
     async def lifespan(app):
@@ -314,8 +348,12 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         # брифинг
         standards_today = [t for t in now_ones if t["kind"] == "standard" and t["status"] in OPEN_STATUSES]
         points_open = sum(t["points"] for t in now_ones if t["status"] in OPEN_STATUSES)
-        pts = await db.get_points_stats(year_month(), u["id"])
-        disc = await db.get_standards_stats(year_month(), u["id"])
+        ym = year_month()
+        pts, disc, on_shift, approvals, reports = await asyncio.gather(
+            db.get_points_stats(ym, u["id"]), db.get_standards_stats(ym, u["id"]),
+            db.get_scheduled_florists(date), approvals_for_day(date, u),
+            db.get_shift_summaries(date, fid),
+        )
         briefing = {
             "standards": [t["title"] for t in standards_today],
             "open_count": len([t for t in now_ones if t["status"] in OPEN_STATUSES]),
@@ -323,12 +361,11 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             "discipline": disc,
             "rating": pts["total"],
         }
-        on_shift = await db.get_scheduled_florists(date)
         response = {"date": date, "shift_ids": [f["id"] for f in on_shift],
                     "day_tasks": day_tasks, "open_custom": open_custom,
                     "quadrants": quadrants, "briefing": briefing}
-        response["order_approvals"] = await approvals_for_day(date, u)
-        response["shift_reports"] = await db.get_shift_summaries(date, fid)
+        response["order_approvals"] = approvals
+        response["shift_reports"] = reports
         if await is_manager(u):
             pilot = notification_pilot.get_pilot(bot_app, user.id)
             if pilot and (snapshot := pilot.snapshot())["date"] == date:
@@ -898,7 +935,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         if month and not date:
             return {"month": month, **await db.get_month_sales(month, florist_id)}
         date = date or _date.fromisoformat(today())
-        sync = "test" if test_mode else await refresh_sales(date)
+        sync = request_sales_refresh(date)
         if sync not in ("unconfigured", "test"):
             rows = await db.get_moysklad_sales_for_day(date, florist_id)
             sales = [{
@@ -930,11 +967,11 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             start = _date.fromisoformat(ym + "-01")
         except ValueError:
             raise HTTPException(400, "Формат месяца: ГГГГ-ММ")
-        sync = "test" if test_mode else await refresh_sales(start)
-        pts = await db.get_points_stats(ym, florist_id)
-        base = await db.get_standards_stats(ym, florist_id)
-        shift_points = await db.get_shift_points(florist_id, ym)
-        fl = await db.get_user_by_id(florist_id)
+        sync = request_sales_refresh(start)
+        pts, base, shift_points, fl = await asyncio.gather(
+            db.get_points_stats(ym, florist_id), db.get_standards_stats(ym, florist_id),
+            db.get_shift_points(florist_id, ym), db.get_user_by_id(florist_id),
+        )
         return {"florist": staff_name(fl["name"]) if fl else "?", "month": ym,
                 "points": pts, "base": base, "shifts": shift_points, "sales_sync": sync}
 
@@ -1040,25 +1077,41 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     async def standards(month: str | None = None, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         ym = month or year_month()
+        manager = await is_manager(u)
+        async def template_rows():
+            async with db.pool().acquire() as conn:
+                return await conn.fetch("""
+                    SELECT t.*, u.name AS assignee_name, coalesce(p.total,0) AS progress_total,
+                           coalesce(p.done,0) AS progress_done
+                    FROM task_templates t LEFT JOIN users u ON u.id=t.assigned_to
+                    LEFT JOIN (
+                        SELECT template_id, count(*) AS total,
+                               count(*) FILTER (WHERE status IN ('done','rated','submitted')) AS done
+                        FROM tasks WHERE template_id IS NOT NULL AND date LIKE $1 AND status != 'cancelled'
+                            AND date <= to_char(now() AT TIME ZONE 'Europe/Moscow','YYYY-MM-DD')
+                        GROUP BY template_id
+                    ) p ON p.template_id=t.id
+                    WHERE t.active=1 ORDER BY t.id
+                """, f"{ym}%")
+        rows, disc, ideas = await asyncio.gather(
+            template_rows(), db.get_standards_stats(ym, None if manager else u["id"]), db.get_ideas(),
+        )
         templates = []
-        for t in await db.get_templates(active_only=True):
-            prog = await db.get_template_progress(t["id"], ym)
-            assignee = None
-            if t.get("assigned_to"):
-                fl = await db.get_user_by_id(t["assigned_to"])
-                assignee = staff_name(fl["name"]) if fl else None
+        for record in rows:
+            t = dict(record)
+            total, done = t["progress_total"], t["progress_done"]
+            prog = {"total": total, "done": done, "pct": round(done / total * 100) if total else 0}
+            assignee = staff_name(t["assignee_name"]) if t["assignee_name"] else None
             templates.append({
                 "id": t["id"], "title": t["title"], "category": t.get("category") or "общее",
                 "schedule": describe_template(t), "points": t.get("points") or 1,
                 "assign_mode": t.get("assign_mode") or "shift", "assignee": assignee,
                 "progress": prog,
             })
-        disc = await db.get_standards_stats(ym, None if await is_manager(u) else u["id"])
-        ideas = await db.get_ideas()
         return {"month": ym, "discipline": disc, "templates": templates,
                 "ideas": [{"id": i["id"], "text": i["text"], "author": i.get("author", ""),
                            "status": i["status"], "points": i.get("points", 2)} for i in ideas],
-                "is_director": await is_manager(u)}
+                "is_director": manager}
 
     @routes.post("/api/kaizen")
     async def kaizen(payload: dict, user: WebAppUser = Depends(current_user)):
@@ -1077,9 +1130,11 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         ym = month or year_month()
         if await is_manager(u):
             result = []
-            for f in await db.get_florists():
-                k = await calc_kpi(f["id"], ym)
-                result.append({"florist": f["name"], **k})
+            staff = await db.get_florists()
+            for offset in range(0, len(staff), 4):
+                group = staff[offset:offset + 4]
+                values = await asyncio.gather(*(calc_kpi(f["id"], ym) for f in group))
+                result.extend({"florist": f["name"], **value} for f, value in zip(group, values))
             return {"month": ym, "florists": result}
         k = await calc_kpi(u["id"], ym)
         return {"month": ym, "florists": [{"florist": u["name"], **k}]}

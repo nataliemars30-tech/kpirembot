@@ -22,6 +22,7 @@ def build_bot_app() -> Application:
     app = Application.builder().token(BOT_TOKEN).build()
 
     app.add_handler(CommandHandler("start", h.start))
+    app.add_handler(CommandHandler("menu", h.cmd_menu))
     app.add_handler(CommandHandler("florist", h.cmd_florist_profile))
     app.add_handler(CommandHandler("test_florist", h.cmd_test_florist))
     app.add_handler(CallbackQueryHandler(notification_pilot.callback, pattern=r"^renpilot:[0-9a-f]{8}:(15|30|work|done)$"))
@@ -69,17 +70,12 @@ def build_bot_app() -> Application:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, h.text_handler))
 
     async def post_init(application: Application):
-        from app.bot.handlers import set_user_commands
         from app.standards import generate_for_date
         from app.utils import today as _today
         n = await generate_for_date(_today())
         if n:
             log.info(f"[standards] при старте создано {n} задач")
-        for f in await db.get_florists():
-            await set_user_commands(application.bot, f["telegram_id"], "florist")
-        director = await db.get_director()
-        if director:
-            await set_user_commands(application.bot, director["telegram_id"], "director")
+        await h.sync_user_commands(application.bot)
 
     app.post_init = post_init
     return app
@@ -105,6 +101,9 @@ async def main():
     from app.bot.scheduler import setup_scheduler
     scheduler_setup = setup_scheduler(bot_app)
     await bot_app.initialize()
+    # The manual polling lifecycle does not call Application.post_init.
+    from app.bot.handlers import sync_user_commands
+    await sync_user_commands(bot_app.bot)
     await bot_app.start()
     await bot_app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
     await scheduler_setup.start()

@@ -78,44 +78,34 @@ async def safe_edit(q, text, parse_mode=None):
 
 
 async def set_user_commands(bot, telegram_id: int, role: str):
-    florist_commands = [
-        BotCommand("otkryt", "Открыть смену"),
-        BotCommand("zakryt", "Закрыть смену"),
-        BotCommand("zadacha", "Поставить себе задачу"),
-        BotCommand("zadachi", "Открытые задачи на сегодня"),
-        BotCommand("zakazy", "Заказы на сегодня"),
-        BotCommand("buket", "Добавить букет"),
-        BotCommand("vitrina", "Активные букеты"),
-        BotCommand("kompoziciya", "Добавить композицию"),
-        BotCommand("florist", "Проверить привязку"),
-        BotCommand("kompozicii", "Активные композиции"),
-        BotCommand("moy_kpi", "Мой KPI"),
-        BotCommand("pravila", "Правила"),
-        BotCommand("ideya", "Предложить улучшение (+баллы)"),
-    ]
-    director_commands = [
-        BotCommand("zadacha", "Поставить задачу"),
-        BotCommand("test_florist", "Тест профиля флориста"),
-        BotCommand("zadachi", "Все открытые задачи на сегодня"),
-        BotCommand("zakazy", "Заказы на сегодня"),
-        BotCommand("buket", "Добавить букет"),
-        BotCommand("kompoziciya", "Добавить композицию"),
-        BotCommand("chasy", "Часы и переработки"),
-        BotCommand("kpi", "KPI флористов"),
-        BotCommand("otchet", "Отчёт"),
-        BotCommand("prodazhi", "Продажи"),
-        BotCommand("vitrina", "Активные букеты"),
-        BotCommand("kompozicii", "Активные композиции"),
-        BotCommand("nastroyki", "Настройки"),
-        BotCommand("ideya", "Кайдзен-идеи флористов"),
-    ]
     try:
-        cmds = director_commands if await is_manager(await db.get_user(telegram_id)) else florist_commands
-        if role != "director":
-            cmds = [command for command in cmds if command.command not in {"test_florist", "chasy", "kpi", "otchet", "nastroyki"}]
-        await bot.set_my_commands(cmds, scope=BotCommandScopeChat(chat_id=telegram_id))
-    except Exception as e:
-        log.error(f"set_my_commands: {e}")
+        user = await db.get_user(telegram_id)
+        manager = await is_manager(user)
+        commands = []
+        staff_name = NAMES.get(name_key(user["name"])) if user and user.get("active") else None
+        if not manager and staff_name in ("Аня", "Кристина"):
+            commands.extend([
+                BotCommand("otkryt", "Открыть смену"),
+                BotCommand("zakryt", "Закрыть смену"),
+            ])
+        commands.extend([
+            BotCommand("zadachi", "Все задачи на сегодня" if manager else "Задачи на сегодня"),
+            BotCommand("zakazy", "Заказы на сегодня"),
+            BotCommand("buket", "Добавить букет"),
+            BotCommand("kompoziciya", "Добавить композицию"),
+            BotCommand("menu", "Показать кнопки чата"),
+        ])
+        await bot.set_my_commands(commands, scope=BotCommandScopeChat(chat_id=telegram_id))
+    except Exception:
+        log.exception("Failed to update Telegram commands")
+
+
+async def sync_user_commands(bot):
+    director = await db.get_director()
+    if director:
+        await set_user_commands(bot, director["telegram_id"], "director")
+    for worker in await db.get_florists():
+        await set_user_commands(bot, worker["telegram_id"], "florist")
 
 
 def _director_help():
@@ -192,6 +182,31 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     label = NAMES.get(name_key(user["name"]), user["name"]) if not director else user["name"]
     await update.message.reply_text(notification("👋 Добро пожаловать", label, detail),
                                     parse_mode="HTML", reply_markup=shifts.keyboard(director=await is_manager(user), helper=helper))
+
+
+async def cmd_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not private_chat(update):
+        return
+    user = await db.get_user(update.effective_user.id)
+    if not user or not user.get("active"):
+        await start(update, ctx)
+        return
+    test = user["role"] == "director" and ctx.user_data.get("test_florist_enabled")
+    if test and not ctx.user_data.get("test_florist_name"):
+        await choose_staff(update, test=True)
+        return
+    await set_user_commands(ctx.bot, update.effective_user.id, user["role"])
+    manager = not test and await is_manager(user)
+    helper = name_key(user["name"]) == "арсен"
+    report = await shifts.pending_report(user["id"]) if not (test or manager or helper) else None
+    await update.message.reply_text(
+        notification("📋 Меню", "REN flowers", "Выберите действие на клавиатуре под сообщением."),
+        parse_mode="HTML",
+        reply_markup=shifts.keyboard(
+            report=bool(report and report["report_step"] in ("fridge", "display")),
+            director=manager, helper=helper,
+        ),
+    )
 
 
 async def cmd_florist_profile(update, ctx):

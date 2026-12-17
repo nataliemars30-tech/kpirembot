@@ -232,7 +232,7 @@ async def shipment_day(day: date, include_summary: bool, limit: int, offset: int
         "composition": {"композиция витрина", "композиция витирина"},
     }
     missing = [kind for kind, value in categories.items() if not value]
-    if missing:
+        if missing:
         metadata = await _read_json("entity/demand/metadata", {})
         states = metadata.get("states") or []
         for kind in missing:
@@ -242,33 +242,6 @@ async def shipment_day(day: date, include_summary: bool, limit: int, offset: int
             ]
             matches = [m for m in matches if m]
             if len(matches) != 1:
-                labels = " / ".join(sorted(names[kind]))
-                raise HTTPException(503, f"Нужен один статус отгрузки МойСклад: {labels}")
-            categories[kind] = matches[0]
-        page["has_more"] = offset + len(rows) < len(all_rows)
-        page["total_kopecks"] = sum(shipment_amount(item.get("sum") or 0) for item in all_rows if item.get("applicable"))
-    return page
-
-
-async def showcase_shipments():
-    categories = {
-        "bouquet": os.environ.get("MOYSKLAD_SHOWCASE_BOUQUET_STATE", "").strip(),
-        "composition": os.environ.get("MOYSKLAD_SHOWCASE_COMPOSITION_STATE", "").strip(),
-    }
-    names = {
-        "bouquet": {"букет витирина", "букет витрина"},
-        "composition": {"композиция витрина"},
-    }
-    missing = [kind for kind, value in categories.items() if not value]
-    if missing:
-        metadata = await _read_json("entity/demand/metadata", {})
-        states = metadata.get("states") or []
-        for kind in missing:
-            matches = [
-                _reference_id(state) for state in states if isinstance(state, dict)
-                and " ".join(str(state.get("name", "")).casefold().split()) in names[kind]
-            ]
-            if len(matches) != 1 or not matches[0]:
                 labels = " / ".join(sorted(names[kind]))
                 raise HTTPException(503, f"Нужен один статус отгрузки МойСклад: {labels}")
             categories[kind] = matches[0]

@@ -25,6 +25,26 @@ async def is_director(tid: int) -> bool:
     return bool(u and u["role"] == "director")
 
 
+async def cmd_bind_arsen(update, ctx):
+    director = await db.get_user(update.effective_user.id)
+    if not director or director["role"] != "director" or update.effective_chat.type != "private":
+        return
+    if len(ctx.args) != 1 or not ctx.args[0].isascii() or not ctx.args[0].isdigit():
+        await update.message.reply_text("<i>Формат: /arsen Telegram_ID. Арсен может узнать свой ID командой /myid.</i>", parse_mode="HTML")
+        return
+    target = await db.get_user(int(ctx.args[0]))
+    if not target or not target.get("active") or name_key(target["name"]) != "арсен":
+        await update.message.reply_text("<b>Активный аккаунт Арсена с таким ID не найден.</b>", parse_mode="HTML")
+        return
+    await db.set_setting("arsen_manager_telegram_id", str(target["telegram_id"]))
+    await update.message.reply_text("<b>Доступ Арсена подтверждён.</b>", parse_mode="HTML")
+
+
+async def cmd_myid(update, ctx):
+    if update.effective_chat.type == "private":
+        await update.message.reply_text(f"<b>Ваш Telegram ID:</b> <code>{update.effective_user.id}</code>", parse_mode="HTML")
+
+
 async def send_to_director(bot, text, reply_markup=None, photo=None, parse_mode=None):
     d = await db.get_director()
     if not d:
@@ -1883,7 +1903,8 @@ async def cmd_new_task(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = await db.get_user(update.effective_user.id)
     if not user:
         return
-    if user["role"] == "director":
+    from app.access import is_manager
+    if await is_manager(user):
         florists = await db.get_florists()
         if not florists:
             await update.message.reply_text("Нет активных флористов.")
@@ -1921,7 +1942,9 @@ async def cmd_view_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = await db.get_user(update.effective_user.id)
     if not user:
         return
-    tasks = await db.get_open_tasks() if user["role"] == "director" else await db.get_open_tasks(user["id"])
+    from app.access import is_manager
+    manager = await is_manager(user)
+    tasks = await db.get_open_tasks() if manager else await db.get_open_tasks(user["id"])
     if not tasks:
         await update.message.reply_text("Открытых задач нет 🌸")
         return
@@ -1930,7 +1953,7 @@ async def cmd_view_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         diff = TASK_DIFFICULTY_LABELS.get(t.get("difficulty") or "normal", "")
         mand = " 🔴 день в день" if t.get("mandatory") else ""
         photo = " 📷 с фото" if t.get("require_photo") else ""
-        who = f"\nФлорист: {t['florist_name']}" if user["role"] == "director" else ""
+        who = f"\nФлорист: {t['florist_name']}" if manager else ""
         text = (f"«{t.get('title') or '—'}»{who}\n"
                 f"{t['date']} {t['scheduled_time']} · {diff}{mand}{photo}")
         if user["role"] == "florist":

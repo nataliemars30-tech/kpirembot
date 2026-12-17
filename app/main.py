@@ -33,6 +33,8 @@ def build_bot_app() -> Application:
     app.add_handler(CommandHandler("test_notifications", notification_pilot.start))
     app.add_handler(CommandHandler("stop_test_notifications", notification_pilot.stop))
     app.add_handler(CallbackQueryHandler(h.callback_handler))
+    app.add_handler(CommandHandler("arsen", h.cmd_bind_arsen))
+    app.add_handler(CommandHandler("myid", h.cmd_myid))
     app.add_handler(CommandHandler("otkryt", h.cmd_otkryt))
     app.add_handler(CommandHandler("zakryt", h.cmd_zakryt))
     app.add_handler(CommandHandler("zadacha", h.cmd_new_task))

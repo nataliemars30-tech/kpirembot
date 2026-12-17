@@ -257,14 +257,13 @@ async function renderDay(version = state.viewVersion) {
       <div class="section-title">Задачи</div>
     </div>
     ${tasksHtml}
-    ${!testMode && ME.role === "director" &&
-      (state.role === "all" || (fid && data.shift_ids?.length === 1 && data.shift_ids[0] === fid)) ? `
+    ${!testMode ? `
       <section class="card" id="shipmentPanel" aria-label="Отгрузки МойСклад">
         <strong>Отгрузки МойСклад</strong>
         <div class="summary-stat-label">Загрузка…</div>
       </section>` : ""}`;
 
-  if (container.querySelector("#shipmentPanel")) loadShipments(ds, fid, sales);
+  if (container.querySelector("#shipmentPanel")) loadShipments(ds, null, sales);
   const testButton = container.querySelector("[data-complete-notification-test]");
   if (testButton) testButton.onclick = () => completeNotificationTest(notificationTest, testButton);
   container.querySelectorAll("[data-toggle]").forEach(b => b.onclick = (e) => { e.stopPropagation(); toggleTaskDone(b.dataset.toggle); });
@@ -435,7 +434,7 @@ function taskCardHtml(t) {
         <span class="card-points">${points}</span>
         <button class="check-btn ${t.done ? "checked" : ""}" data-toggle="${t.id}"
           aria-label="${t.done ? "Задача выполнена" : "Отметить выполненной"}"
-          aria-pressed="${t.done}">${t.done ? "✓" : ""}</button>
+          ${ME.role !== "director" && t.florist_id !== ME.id ? "disabled" : ""} aria-pressed="${t.done}">${t.done ? "✓" : ""}</button>
       </div>
       <div class="task-row-2">
         <span class="badge-urg ${urgency.cls}">${label}</span>
@@ -452,7 +451,7 @@ function taskCardHtml(t) {
 
 async function toggleTaskDone(id) {
   const t = state.tasks.find(x => x.id === Number(id));
-  if (!t || t.done) return;
+  if (!t || t.done || (ME.role !== "director" && t.florist_id !== ME.id)) return;
   if (t.require_photo) {
     openModal(`
       <div style="font-weight:700;font-size:15px;margin-bottom:8px;">Фотоотчёт · ${esc(t.title)}</div>
@@ -874,7 +873,7 @@ async function renderProgress(version) {
       </div>` : ""}
 
     ${(day.shift_reports || []).filter(report => report.user_id === fid).map(shiftReportCard).join("")}
-    ${ME.role === "director" && !testMode ? '<button class="btn-secondary" onclick="openShiftJournal()">Учёт смен и опозданий</button>' : ""}
+    ${!testMode ? '<button class="btn-secondary" onclick="openShiftJournal()">Учёт смен и опозданий</button>' : ""}
     ${salesSyncNotice(stats.sales_sync)}
     <div class="hero-bonus">
       <div>
@@ -1078,7 +1077,7 @@ function openTaskModal(id) {
 function taskDetailsButtons(task) {
   return `<div class="task-detail-links">
     ${task.has_attachment ? `<button class="btn-secondary" onclick="openTaskPhoto(${task.id})">Фото задачи</button>` : ""}
-    <button class="btn-secondary" onclick="openTaskHistory(${task.id})">История изменений</button>
+    ${ME.role === "director" ? `<button class="btn-secondary" onclick="openTaskHistory(${task.id})">История изменений</button>` : ""}
   </div>`;
 }
 
@@ -1723,7 +1722,7 @@ document.addEventListener("visibilitychange", () => {
   } catch (e) { return; }
   document.getElementById("testWorkspaceLabel").hidden = !testMode;
   document.getElementById("brand-title").textContent =
-    "REN flowers · " + (ME.role === "director" ? "Директор" : ME.name);
+    "REN flowers · " + (ME.role === "director" && !ME.assistant_manager ? "Директор" : ME.name);
   state.ordersDay = state.calendarDay = state.selectedDay = ME.test_sample_date || ME.today;
   if (ME.role !== "director") state.role = "florist";
   const params = new URLSearchParams(location.search);

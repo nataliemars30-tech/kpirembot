@@ -292,9 +292,7 @@ def shipment_router(current_user, registered_user) -> APIRouter:
         florist_id: int | None = None,
         user=Depends(current_user),
     ):
-        employee = await registered_user(user)
-        if employee["role"] != "director":
-            raise HTTPException(403, "Этот раздел доступен только директору")
+        await registered_user(user)
         if day == date.max:
             raise HTTPException(422, "Выберите дату в рабочем диапазоне")
         if florist_id is not None:
@@ -304,12 +302,14 @@ def shipment_router(current_user, registered_user) -> APIRouter:
                 return {"rows": [], "limit": limit, "offset": offset, "has_more": False, "total_kopecks": 0}
         return await shipment_day(day, include_summary, limit, offset)
 
-    @router.get("/shipments/{shipment_id}/positions", dependencies=[Depends(require_director)])
+    @router.get("/shipments/{shipment_id}/positions")
     async def positions(
         shipment_id: UUID,
+        user=Depends(current_user),
         limit: int = Query(50, ge=1, le=100),
         offset: int = Query(0, ge=0),
     ):
+        await registered_user(user)
         payload = await _read_collection(f"entity/demand/{shipment_id}/positions", {
             "limit": limit, "offset": offset, "expand": "assortment",
         })

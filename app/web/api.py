@@ -20,6 +20,7 @@ from app.bot.claude_ai import ai_enabled, ask_claude
 from app.kpi import calc_kpi
 from app.order_workflow import order_status, ORDER_STATUSES, approval_assignee, approvals_for_day
 from app.sales_accounting import refresh_sales
+from app.access import is_manager
 from app.roster import NAMES, name_key, studio_team
 from app.standards import describe_template, ensure_recurring_range
 from app.utils import MSK, now_iso, now_time, today, year_month
@@ -44,8 +45,10 @@ async def current_user(x_init_data: str = Header(default="", alias="X-Init-Data"
 
 async def _registered_user(tg_user: WebAppUser) -> dict:
     user = await db.get_user(tg_user.id)
-    if not user:
-        raise HTTPException(status_code=403, detail="Зарегистрируйтесь через бота: /start")
+    if not user or not user.get("active", True):
+        raise HTTPException(status_code=403, detail="Нет доступа к REN")
+    if user["role"] != "director" and await is_manager(user):
+        return {**user, "role": "director", "assistant_manager": True}
     return user
 
 
@@ -148,7 +151,7 @@ async def store_task_photo(photo) -> str | None:
 async def visible_task(task_id: int, user: WebAppUser):
     employee = await _registered_user(user)
     task = await db.get_task(task_id)
-    if not task or (employee["role"] != "director" and task["assigned_to"] != employee["id"]):
+    if not task or (employee["role"] != "director" and task["assigned_to"] != employee["id"] and task.get("visibility") != "all"):
         raise HTTPException(404, "Задача не найдена")
     return task
 
@@ -225,6 +228,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             "id": u["id"],
             "name": staff_name(u["name"]),
             "role": u["role"],
+            "assistant_manager": u.get("assistant_manager", False),
             "today": today(),
             **({"test_sample_date": await db.get_setting("test_sample_date")} if test_mode else {}),
             "florists": [{"id": f["id"], "name": f["name"],
@@ -262,17 +266,16 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     @routes.get("/api/shift-journal")
     async def shift_journal(start: _date, end: _date, user: WebAppUser = Depends(current_user)):
         employee = await _registered_user(user)
-        if employee["role"] != "director":
-            raise HTTPException(403, "Этот раздел доступен только директору")
+        employee_filter = None if employee["role"] == "director" else employee["id"]
         if not 0 <= (end - start).days <= 92:
             raise HTTPException(422, "Выберите период не длиннее 93 дней")
         async with db.pool().acquire() as conn:
             rows = await conn.fetch("""
                 SELECT s.date, u.name, s.receipt_time, s.closed_at, s.late_type, s.overtime_minutes
                 FROM shifts s JOIN users u ON u.id=s.user_id
-                WHERE s.date BETWEEN $1 AND $2
+                WHERE s.date BETWEEN $1 AND $2 AND ($3::integer IS NULL OR s.user_id=$3)
                 ORDER BY s.date DESC, u.name
-            """, start.isoformat(), end.isoformat())
+            """, start.isoformat(), end.isoformat(), employee_filter)
         return {"rows": [dict(row) for row in rows]}
 
     @routes.get("/api/tasks")
@@ -284,7 +287,9 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         except ValueError:
             raise HTTPException(status_code=400, detail="Выберите корректную дату")
         fid = None if u["role"] == "director" else u["id"]
-        rows = await db.get_day_tasks(date, fid)
+        rows = await db.get_day_tasks(date)
+        if fid is not None:
+            rows = [task for task in rows if task["assigned_to"] == fid or task.get("visibility") == "all"]
 
         day_tasks = []
         open_custom = []
@@ -468,6 +473,8 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
 
     @routes.get("/api/tasks/{task_id}/history")
     async def task_history(task_id: int, user: WebAppUser = Depends(current_user)):
+        if (await _registered_user(user))["role"] != "director":
+            raise HTTPException(403, "История изменений доступна руководителям")
         await visible_task(task_id, user)
         async with db.pool().acquire() as conn:
             rows = await conn.fetch("""
@@ -984,11 +991,12 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                 last = _date(y, m + 1, 1) - timedelta(days=1)
         except ValueError:
             raise HTTPException(status_code=400, detail="Формат месяца: YYYY-MM")
-        fid = florist_id if (u["role"] == "director" and florist_id) else \
-            (None if u["role"] == "director" else u["id"])
+        fid = florist_id if u["role"] == "director" else None
         rows = await db.get_tasks_between(first.isoformat(), last.isoformat(), fid)
         days: dict[str, list] = {}
         for t in rows:
+            if u["role"] != "director" and t["assigned_to"] != u["id"] and t.get("visibility") != "all":
+                continue
             # Hide the obsolete December calendar entries without changing KPI history.
             if "2026-12-01" <= t["date"] <= "2026-12-16":
                 continue

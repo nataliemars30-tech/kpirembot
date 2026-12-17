@@ -1,0 +1,101 @@
+"""Regression coverage for the REN role matrix at the API boundary."""
+import os
+import unittest
+from contextlib import AsyncExitStack, asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+os.environ.setdefault("BOT_TOKEN", "123456:local-check")
+os.environ.setdefault("DATABASE_URL", "postgresql://localhost/ren_test")
+
+import httpx
+
+from app.web import api
+from app.web.auth import WebAppUser
+
+EMPLOYEES = {
+    101: dict(id=1, telegram_id=101, name="Директор", role="director", active=1),
+    102: dict(id=2, telegram_id=102, name="Арсен", role="florist", active=1),
+    103: dict(id=3, telegram_id=103, name="Аня", role="florist", active=1),
+    104: dict(id=4, telegram_id=104, name="Кристина", role="florist", active=1),
+    105: dict(id=5, telegram_id=105, name="Арсен", role="florist", active=1),
+}
+DAY = "2026-12-19"
+
+
+class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        stack = await self.enterAsyncContext(AsyncExitStack())
+        self.actor = 101
+        self.task = dict(id=17, assigned_to=3, visibility="all", status="pending", title="Тест",
+                         date=DAY, type="custom", scheduled_time="12:00", points=1, mandatory=0)
+        async def journal_rows(sql, start=None, end=None, owner=None):
+            if "FROM shifts" in sql:
+                return [{"user_id": uid} for uid in (3, 4) if owner is None or uid == owner]
+            return []
+
+        @asynccontextmanager
+        async def acquire():
+            yield SimpleNamespace(fetch=journal_rows)
+
+        mocks = dict(
+            get_user=AsyncMock(side_effect=EMPLOYEES.get),
+            get_setting=AsyncMock(return_value="102"),
+            delete_task=AsyncMock(return_value=True),
+            get_order=AsyncMock(return_value={"id": 19, "type": "regular", "date": DAY, "time": "11:00", "client": "Тест", "price": 4200, "prepaid": 1000}),
+            get_task=AsyncMock(side_effect=lambda *_: dict(self.task)),
+            get_user_by_id=AsyncMock(return_value=EMPLOYEES[103]),
+            update_task=AsyncMock(return_value=17),
+            get_points_stats=AsyncMock(return_value={"total": 0}),
+            get_standards_stats=AsyncMock(return_value={}),
+            get_shift_points=AsyncMock(return_value=[]),
+            pool=lambda: SimpleNamespace(acquire=acquire),
+        )
+        stack.enter_context(patch.multiple(api.db, **mocks))
+        stack.enter_context(patch.object(api, "refresh_sales", AsyncMock(return_value="test")))
+        web = api.create_app()
+        web.dependency_overrides[api.current_user] = lambda: WebAppUser(id=self.actor)
+        self.client = await stack.enter_async_context(httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=web), base_url="http://test"
+        ))
+
+    async def test_shift_journal_scope(self):
+        for actor, expected in ((101, [3, 4]), (102, [3, 4]), (103, [3]), (104, [4]), (105, [])):
+            with self.subTest(actor=actor):
+                self.actor = actor
+                response = await self.client.get("/api/shift-journal", params={"start": DAY, "end": DAY})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual([row["user_id"] for row in response.json()["rows"]], expected)
+
+    async def test_visible_task_is_read_only_for_other_florist(self):
+        for actor in (101, 102, 103, 104):
+            with self.subTest(actor=actor):
+                self.actor = actor
+                self.assertEqual((await self.client.get("/api/task/17")).status_code, 200)
+                expected = 404 if actor == 104 else 200
+                response = await self.client.post("/api/tasks/17/status", json={"action": "done"})
+                self.assertEqual(response.status_code, expected)
+        self.task["visibility"] = "private"
+        self.actor = 104
+        self.assertEqual((await self.client.get("/api/task/17")).status_code, 404)
+        self.actor = 102
+        self.assertEqual((await self.client.get("/api/task/17")).status_code, 200)
+
+    async def test_history_and_personal_progress(self):
+        for actor, history, progress in ((101, 200, 200), (102, 200, 200), (103, 403, 200),
+                                          (104, 403, 403), (105, 403, 403)):
+            with self.subTest(actor=actor):
+                self.actor = actor
+                self.assertEqual((await self.client.get("/api/tasks/17/history")).status_code, history)
+                self.assertEqual((await self.client.get("/api/stats", params={"florist_id": 3})).status_code, progress)
+        self.actor = 104
+        self.assertEqual((await self.client.get("/api/stats", params={"florist_id": 4})).status_code, 200)
+
+    async def test_order_details_and_management(self):
+        for actor, deletion in ((101, 200), (102, 200), (103, 403), (104, 403), (105, 403)):
+            with self.subTest(actor=actor):
+                self.actor = actor
+                response = await self.client.get("/api/orders/19")
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["client"], "Тест")
+                self.assertEqual((await self.client.delete("/api/tasks/17")).status_code, deletion)

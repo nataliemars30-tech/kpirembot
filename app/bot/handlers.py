@@ -82,7 +82,8 @@ async def set_user_commands(bot, telegram_id: int, role: str):
         user = await db.get_user(telegram_id)
         manager = await is_manager(user)
         commands = []
-        if not manager and user and user.get("active") and name_key(user["name"]) in ("аня", "кристина"):
+        staff_name = NAMES.get(name_key(user["name"])) if user and user.get("active") else None
+        if not manager and staff_name in ("Аня", "Кристина"):
             commands.extend([
                 BotCommand("otkryt", "Открыть смену"),
                 BotCommand("zakryt", "Закрыть смену"),

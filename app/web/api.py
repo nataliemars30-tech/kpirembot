@@ -71,6 +71,15 @@ def _task_json(t: dict, employee: dict, manager: bool) -> dict:
                 repeat_days = days
         except (ValueError, AttributeError, TypeError):
             pass
+    completion_unavailable = None
+    if t["status"] in DONE_STATUSES:
+        completion_unavailable = "Задача уже выполнена."
+    elif not manager and t["assigned_to"] != employee["id"]:
+        completion_unavailable = "Чужая задача доступна только для просмотра."
+    elif t.get("rollover_missed"):
+        completion_unavailable = "Задача перенесена. Откройте её в новом дне."
+    elif not task_completion.can_complete(t):
+        completion_unavailable = "Задачу нельзя завершить в её текущем статусе."
     return {
         "id": t["id"],
         "type": t["type"],
@@ -101,7 +110,8 @@ def _task_json(t: dict, employee: dict, manager: bool) -> dict:
         "needs_assignee": t.get("assigned_to") is None,
         "has_attachment": bool(t.get("attachment_id")),
         "has_report": bool(t.get("report_attachment_id") or t.get("photo_file_id")),
-        "can_complete": task_completion.can_complete(t) and (manager or t["assigned_to"] == employee["id"]),
+        "can_complete": completion_unavailable is None,
+        "completion_unavailable": completion_unavailable,
         "reminder_minutes": t.get("reminder_minutes"),
         "done": t["status"] in DONE_STATUSES,
     }

@@ -18,6 +18,33 @@ async def transaction():
 
 
 class TaskCompletionTest(unittest.IsolatedAsyncioTestCase):
+    async def test_in_work_preserves_photo_and_reminder_buttons(self):
+        from app.bot import handlers, keyboards
+
+        task = dict(id=19, title="Проверка", date=handlers.today(), status="pending", assigned_to=2)
+        actor = dict(id=2, name="Арсен", active=1)
+        message = SimpleNamespace(reply_markup=keyboards.custom_task_kb(19, require_photo=True),
+                                  edit_text=AsyncMock(), photo=[])
+        query = SimpleNamespace(data="mtask_ack:19", message=message, answer=AsyncMock(),
+                                from_user=SimpleNamespace(id=102))
+        with patch.multiple(handlers.db, get_user=AsyncMock(return_value=actor),
+                            get_task=AsyncMock(return_value=task), update_task=AsyncMock(return_value=19)), \
+             patch.object(handlers, "send_to_director", AsyncMock()):
+            await handlers.callback_handler(SimpleNamespace(callback_query=query), SimpleNamespace(bot=object()))
+        query.answer.assert_awaited_once()
+        keyboard = message.edit_text.await_args.kwargs["reply_markup"]
+        actions = {button.callback_data for row in keyboard.inline_keyboard for button in row}
+        self.assertIn("mtask_done_photo:19", actions)
+        self.assertIn("mtask_snooze:15:19", actions)
+        self.assertNotIn("mtask_ack:19", actions)
+
+    def test_timeout_keeps_todays_task_actionable_until_rollover(self):
+        task = dict(status="missed", date="2026-12-19")
+        with patch.object(task_completion, "today", return_value="2026-12-19"):
+            self.assertTrue(task_completion.can_complete(task))
+            self.assertFalse(task_completion.can_complete(dict(task, rollover_missed=True)))
+            self.assertFalse(task_completion.can_complete(dict(task, date="2026-12-18")))
+
     async def test_saved_transition_queues_one_notification(self):
         task = dict(id=19, title="Проверка", date="2026-12-19", status="pending", assigned_to=2)
         actor = dict(id=2, name="Арсен")

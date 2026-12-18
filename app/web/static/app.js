@@ -347,37 +347,6 @@ function dayTaskRows(tasks, approvals, isOff) {
   return tasksHtml;
 }
 
-function patchDayTasks() {
-  const projection = state.dayProjection;
-  const list = document.getElementById("dayTaskRows");
-  if (state.tab !== "day" || !projection || projection.version !== state.viewVersion || !list) return;
-  const {approvals, isOff, isFlorist, salesMins} = projection;
-  const tasks = visibleDayTasks(projection);
-  state.tasks = tasks;
-  const done = tasks.filter(t => t.done).length + approvals.filter(o => o.done).length;
-  const count = tasks.length + approvals.length;
-  document.querySelector(".metric-tasks strong").textContent = `${done} из ${count}`;
-  document.querySelector(".metric-sales strong").textContent = (count ? Math.round((count-done)*100/count) : 0) + "%";
-  const template = document.createElement("template");
-  template.innerHTML = dayTaskRows(tasks, approvals, isOff);
-  const old = new Map([...list.children].map(element => [element.outerHTML, element]));
-  const next = [...template.content.children].map(element => old.get(element.outerHTML) || element);
-  const keep = new Set(next);
-  for (const element of [...list.children]) if (!keep.has(element)) element.remove();
-  next.forEach((element, index) => {
-    if (list.children[index] !== element) list.insertBefore(element, list.children[index] || null);
-  });
-  const shiftTasks = state.role === "all" && ME.role === "director"
-    ? tasks.filter(t => t.florist_id === ME.id) : tasks;
-  const minutes = shiftTasks.reduce((sum,t) => sum + (t.duration_min || 30), 0);
-  const shiftBlock = document.getElementById("dayShiftBlock");
-  const shiftMarkup = renderShiftTime(minutes, isFlorist ? salesMins : 0, isOff);
-  if (shiftBlock.dataset.minutes !== String(minutes)) {
-    shiftBlock.innerHTML = shiftMarkup;
-    shiftBlock.dataset.minutes = minutes;
-  }
-}
-
 function showActionError(error) {
   if (error.message === "auth") return;
   if (typeof tg?.showAlert === "function") tg.showAlert(error.message);
@@ -387,11 +356,19 @@ function showActionError(error) {
 async function saveTask(task, request) {
   if (pendingTasks.has(task.id)) return;
   pendingTasks.add(task.id);
-  patchDayTasks();
+  const control = document.querySelector(`[data-toggle="${task.id}"]`);
+  if (control) {
+    control.disabled = true;
+    control.setAttribute("aria-busy", "true");
+  }
   try {
     await request();
   } finally {
     pendingTasks.delete(task.id);
+    if (control) {
+      control.disabled = false;
+      control.removeAttribute("aria-busy");
+    }
     // Refresh even after an error: another actor may have changed the task.
     render();
   }
@@ -559,9 +536,9 @@ function taskCardHtml(t) {
         <time class="task-time">${esc(t.scheduled_time)}</time>
         <div class="task-name">${esc(t.title)}${t.mandatory ? ' <span class="card-base">БАЗА</span>' : ""}</div>
         <span class="card-points">${points}</span>
-        <button class="check-btn ${t.done ? "checked" : ""}" data-toggle="${t.id}"
-          aria-label="${t.done ? "Задача выполнена" : t.require_photo ? "Загрузить фотоотчёт" : "Отметить выполненной"}"
-          ${!t.can_complete || pendingTasks.has(t.id) ? "disabled" : ""} ${pendingTasks.has(t.id) ? 'aria-busy="true"' : ""} aria-pressed="${t.done}">${t.done ? "✓" : t.require_photo && t.can_complete ? "📷" : ""}</button>
+        <button type="button" class="check-btn ${t.done ? "checked" : ""} ${!t.can_complete ? "check-unavailable" : ""}" data-toggle="${t.id}"
+          aria-label="${t.done ? "Задача выполнена" : !t.can_complete ? "Почему задача недоступна" : t.require_photo ? "Загрузить фотоотчёт" : "Отметить выполненной"}"
+          ${pendingTasks.has(t.id) ? "disabled" : ""} ${pendingTasks.has(t.id) ? 'aria-busy="true"' : ""} aria-pressed="${t.done}">${t.done ? "✓" : t.require_photo && t.can_complete ? "📷" : ""}</button>
       </div>
       <div class="task-row-2">
         <span class="badge-urg ${urgency.cls}">${label}</span>
@@ -582,7 +559,13 @@ async function toggleTaskDone(id) {
 }
 
 async function completeTask(task) {
-  if (!task.can_complete || pendingTasks.has(task.id)) return;
+  if (pendingTasks.has(task.id)) return;
+  if (!task.can_complete) {
+    openModal(`<div class="section-title">${esc(task.title)}</div>
+      <p role="status">${esc(task.completion_unavailable || "Задача недоступна для завершения.")}</p>
+      <div class="modal-actions"><button type="button" class="btn-primary" onclick="closeModal()">Закрыть</button></div>`);
+    return;
+  }
   if (task.require_photo) {
     openModal(`
       <div class="section-title">Фотоотчёт · ${esc(task.title)}</div>
@@ -1229,6 +1212,7 @@ function openTaskModal(id) {
 function taskDetailsButtons(task) {
   return `<div class="task-detail-links">
     ${task.can_complete ? `<button class="btn-secondary" onclick="completeTask(state.openTask)">${task.require_photo ? "Загрузить фотоотчёт" : "Завершить задачу"}</button>` : ""}
+    ${!task.can_complete && task.completion_unavailable ? `<span class="summary-stat-label">${esc(task.completion_unavailable)}</span>` : ""}
     ${task.has_report ? `<button class="btn-secondary" onclick="openTaskPhoto(${task.id}, true)">Фотоотчёт</button>` : ""}
     ${task.has_attachment ? `<button class="btn-secondary" onclick="openTaskPhoto(${task.id})">Фото задачи</button>` : ""}
     ${ME.role === "director" ? `<button class="btn-secondary" onclick="openTaskHistory(${task.id})">История изменений</button>` : ""}

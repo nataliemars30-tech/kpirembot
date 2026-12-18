@@ -8,7 +8,7 @@ from telegram import InputFile
 from app import db
 from app.bot import keyboards
 from app.bot.message_style import notification, when
-from app.utils import MSK
+from app.utils import MSK, today
 
 log = logging.getLogger(__name__)
 
@@ -18,7 +18,10 @@ REPORT_EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "web
 
 
 def can_complete(task):
-    return not task.get("rollover_missed") and task["status"] in COMPLETABLE_STATUSES
+    return not task.get("rollover_missed") and (
+        task["status"] in COMPLETABLE_STATUSES
+        or (task["status"] == "missed" and task["date"] == today())
+    )
 
 
 async def change_open_status(task, status):

@@ -84,10 +84,10 @@ async def edit_callback_message(q, method, text, **kwargs):
             await q.message.reply_text(text, parse_mode=kwargs.get("parse_mode"))
 
 
-async def safe_edit(q, text, parse_mode=None):
+async def safe_edit(q, text, parse_mode=None, *, reply_markup=None):
     has_media = getattr(q.message, "photo", None) or getattr(q.message, "document", None)
     method = "edit_caption" if has_media else "edit_text"
-    await edit_callback_message(q, method, text, reply_markup=None, parse_mode=parse_mode)
+    await edit_callback_message(q, method, text, reply_markup=reply_markup, parse_mode=parse_mode)
 
 
 async def unavailable_callback(q):
@@ -952,15 +952,17 @@ async def dispatch_callback(update, ctx):
             reply_markup=None)
 
     elif data.startswith("mtask_ack:"):
-        task_id = int(data.split(":")[1])
-        task = await db.get_task(task_id)
-        if not task:
-            return await unavailable_callback(q)
-        await safe_edit(q, f"👍 Принято — «{task.get('title') or '—'}»")
-        await db.update_task(task_id, ack_at=now_iso())
-        fl = await db.get_user_by_id(task["assigned_to"])
-        await send_to_director(ctx.bot,
-            f"👍 {fl['name'] if fl else '?'} приняла задачу «{task.get('title') or '—'}»")
+        markup = getattr(q.message, "reply_markup", None)
+        if markup:
+            rows = [[button for button in row if button.callback_data != data]
+                    for row in markup.inline_keyboard]
+            markup = InlineKeyboardMarkup([row for row in rows if row])
+        first_ack = not task.get("ack_at") and await db.update_task(task["id"], ack_at=now_iso())
+        await safe_edit(q, f"👍 В работе · {task.get('title') or 'Задача'}", reply_markup=markup)
+        if first_ack:
+            await send_to_director(ctx.bot, notification(
+                "👍 Задача в работе", task.get("title") or "Задача", user["name"]
+            ), parse_mode="HTML")
 
     elif data.startswith("mtask_done:"):
         task_id = int(data.split(":")[1])

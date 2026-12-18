@@ -1,6 +1,7 @@
 """Director-only preview of shipments and their positions from MoySklad."""
 import asyncio
 import os
+import re
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from uuid import UUID
@@ -216,13 +217,14 @@ async def shipment_day(day: date, include_summary: bool, limit: int, offset: int
         page["has_more"] = offset + len(rows) < len(all_rows)
         page["total_kopecks"] = sum(shipment_amount(item.get("sum") or 0) for item in all_rows if item.get("applicable"))
     return page
-    async def showcase_shipments():
-        import re
 
-    def _norm_state_name(value: str) -> str:
-        cleaned = re.sub(r"[-_]+", " ", str(value or "").casefold())
-        return " ".join(cleaned.split())
 
+def _norm_state_name(value: str) -> str:
+    cleaned = re.sub(r"[-_]+", " ", str(value or "").casefold())
+    return " ".join(cleaned.split())
+
+
+async def showcase_shipments():
     categories = {
         "bouquet": os.environ.get("MOYSKLAD_SHOWCASE_BOUQUET_STATE", "").strip(),
         "composition": os.environ.get("MOYSKLAD_SHOWCASE_COMPOSITION_STATE", "").strip(),
@@ -232,7 +234,7 @@ async def shipment_day(day: date, include_summary: bool, limit: int, offset: int
         "composition": {"композиция витрина", "композиция витирина"},
     }
     missing = [kind for kind, value in categories.items() if not value]
-        if missing:
+    if missing:
         metadata = await _read_json("entity/demand/metadata", {})
         states = metadata.get("states") or []
         for kind in missing:

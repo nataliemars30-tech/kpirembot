@@ -36,6 +36,7 @@ class StaffOnboardingTests(unittest.IsolatedAsyncioTestCase):
     async def test_registration_rejects_reuse_of_existing_name(self):
         conn = SimpleNamespace(transaction=transaction, execute=AsyncMock(),
                                fetchval=AsyncMock(return_value="kristina:nonce"),
+                               fetchrow=AsyncMock(return_value=None),
                                fetch=AsyncMock(return_value=[{"telegram_id":202,"role":"florist","name":"Катя","active":1}]))
         @asynccontextmanager
         async def acquire():
@@ -44,6 +45,19 @@ class StaffOnboardingTests(unittest.IsolatedAsyncioTestCase):
             result = await handlers.confirm_staff_signup(101, "kristina", "nonce", True)
         self.assertIn("другим аккаунтом", result)
         self.assertEqual(conn.execute.await_count, 1)  # Only the advisory lock.
+
+    async def test_existing_profile_can_be_confirmed_without_a_duplicate(self):
+        conn = SimpleNamespace(transaction=transaction, execute=AsyncMock(),
+                               fetchval=AsyncMock(return_value="kristina:nonce"),
+                               fetchrow=AsyncMock(return_value={"name":"Катя","role":"florist","active":1}),
+                               fetch=AsyncMock(return_value=[{"name":"Аня","telegram_id":202}]))
+        @asynccontextmanager
+        async def acquire():
+            yield conn
+        with patch.object(handlers.db, "pool", return_value=SimpleNamespace(acquire=acquire)):
+            result = await handlers.confirm_staff_signup(101, "kristina", "nonce", True)
+        self.assertEqual(result, "Привязка подтверждена.")
+        self.assertIn("ON CONFLICT(telegram_id)", conn.execute.await_args_list[1].args[0])
 
     async def test_off_duty_blocks_opening_and_upload(self):
         actor = {"id": 3, "name":"Аня", "role":"florist", "active":1}

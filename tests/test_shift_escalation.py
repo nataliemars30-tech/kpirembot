@@ -41,7 +41,7 @@ class ShiftEscalationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([handler.callback for handler in callback_handlers], [handlers.callback_handler])
 
     def test_opening_lateness_boundaries(self):
-        for clock, kind in (((10, 5, 0), None), ((10, 5, 1), "light"),
+        for clock, kind in (((10, 5, 0), None), ((10, 5, 59), None), ((10, 6, 0), "light"),
                             ((10, 15, 0), "light"), ((10, 15, 1), "heavy"),
                             ((10, 19, 59), "heavy"), ((10, 20, 0), "heavy")):
             with self.subTest(clock=clock):

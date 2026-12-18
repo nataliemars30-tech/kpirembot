@@ -16,6 +16,7 @@ DIRECTOR = {"telegram_id": 101}
 
 @pytest.mark.parametrize("clock,kind,minutes", [
     ("09:58", None, 0), ("10:00", None, 0), ("10:05", None, 0),
+    ("10:05:59", None, 0), ("10:06", "light", 6),
     ("10:11", "light", 11), ("10:17", "heavy", 17), ("10:20", "heavy", 20),
     ("10:25", "heavy", 25),
 ])
@@ -48,7 +49,7 @@ async def test_opening_receipt(clock, kind, minutes, monkeypatch):
     assert bot.send_photo.await_args.args == (101,)
     assert bot.send_photo.await_args.kwargs["photo"] == "receipt"
     message = msg.reply_text.await_args.args[0]
-    assert "<i>" not in message and clock in message
+    assert "<i>" not in message and clock[:5] in message
     print(worker["name"], clock, kind, minutes, message)
 
 

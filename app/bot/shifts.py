@@ -25,7 +25,7 @@ HEAVY_PROMPT = "⚠️ Смена не открыта уже 15 минут. На
 def opening_lateness(received):
     if received.time() > time(10, 15):
         return "heavy"
-    if received.time() > time(10, 5):
+    if received.time() >= time(10, 6):
         return "light"
     return None
 

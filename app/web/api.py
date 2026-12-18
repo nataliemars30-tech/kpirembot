@@ -98,7 +98,6 @@ def _task_json(t: dict, employee: dict, manager: bool) -> dict:
         "mandatory": bool(t.get("mandatory")),
         "require_photo": bool(t.get("require_photo")),
         "duration_min": t.get("duration_min") or 30,
-        "visibility": t.get("visibility") or "all",
         "carried": t.get("carried") or 0,
         "template_id": t.get("template_id"),
         "repeat_days": repeat_days,
@@ -176,7 +175,7 @@ def validate_report_image(content: bytes, media_type: str):
 async def visible_task(task_id: int, user: WebAppUser, *, employee=None):
     employee = employee or await _registered_user(user)
     task = await db.get_task(task_id)
-    if not task or (not await is_manager(employee) and task["assigned_to"] != employee["id"] and task.get("visibility") != "all"):
+    if not task or (not await is_manager(employee) and task["assigned_to"] != employee["id"]):
         raise HTTPException(404, "Задача не найдена")
     return task
 
@@ -350,11 +349,10 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         fid = None if manager else u["id"]
         if scope not in ("all", "my"):
             raise HTTPException(status_code=400, detail="Неизвестный список задач")
-        rows = await db.get_day_tasks(date, u["id"]) if scope == "my" else await db.get_day_tasks(date)
-        if scope == "my":
+        own_only = not manager or scope == "my"
+        rows = await db.get_day_tasks(date, u["id"]) if own_only else await db.get_day_tasks(date)
+        if own_only:
             rows = [task for task in rows if task["assigned_to"] == u["id"]]
-        elif fid is not None:
-            rows = [task for task in rows if task["assigned_to"] == fid or task.get("visibility") == "all"]
 
         day_tasks = []
         open_custom = []
@@ -394,7 +392,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         response = {"date": date, "shift_ids": [f["id"] for f in on_shift],
                     "day_tasks": day_tasks, "open_custom": open_custom,
                     "quadrants": quadrants, "briefing": briefing}
-        response["order_approvals"] = [item for item in approvals if item["assignee"] == u["id"]] if scope == "my" else approvals
+        response["order_approvals"] = [item for item in approvals if item["assignee"] == u["id"]] if own_only else approvals
         response["shift_reports"] = reports
         if await is_manager(u):
             pilot = notification_pilot.get_pilot(bot_app, user.id)
@@ -452,7 +450,6 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         card_color = payload.get("card_color")
         if card_color is not None and card_color not in ("yellow", "blue", "green", "neutral"):
             raise HTTPException(400, "Выберите цвет карточки")
-        visibility = "private" if payload.get("visibility") == "private" else "all"
         reminder_minutes = task_reminders(payload) if "reminder_minutes" in payload else None
         recur = payload.get("recurrence")
         comment = str(payload.get("comment") or "").strip()[:2000]
@@ -478,7 +475,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             except (TypeError, ValueError):
                 raise HTTPException(400, "Проверьте период повтора")
             cfg["task"] = {"kind": "standard" if kind == "standard" or payload.get("mandatory") else "custom",
-                           "created_by": u["id"], "duration_min": duration, "duration_scored": True, "visibility": visibility,
+                           "created_by": u["id"], "duration_min": duration, "duration_scored": True,
                            "difficulty": difficulty, "reminder_minutes": reminder_minutes,
                            "urgency": urgency, "card_color": card_color, "comment": comment,
                            "attachment_id": await store_task_photo(payload.get("attachment"))}
@@ -507,7 +504,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                 raise HTTPException(400, f"На {date_s} смена не указана. Выберите сотрудника.")
             assigned_to = scheduled[0]["id"]
         attachment = await store_task_photo(payload.get("attachment"))
-        extra = dict(duration_min=duration, visibility=visibility, reminder_minutes=reminder_minutes,
+        extra = dict(duration_min=duration, reminder_minutes=reminder_minutes,
                      attachment_id=attachment, urgency=urgency, card_color=card_color, comment=comment)
         created = []
         for line in title.splitlines():
@@ -553,7 +550,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             everyone = await conn.fetch("SELECT id, name FROM users")
         names = {u["id"]: staff_name(u["name"]) for u in everyone}
         keys = ("title", "date", "scheduled_time", "duration_min", "assigned_to", "status",
-                "visibility", "reminder_minutes", "attachment_id", "difficulty", "mandatory", "snoozed_until")
+                "reminder_minutes", "attachment_id", "difficulty", "mandatory", "snoozed_until")
         history = []
         for row in rows:
             before = json.loads(row["before_values"]) if row["before_values"] else None
@@ -654,8 +651,6 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                 kw["reminder_minutes"] = task_reminders(payload)
             if payload.get("attachment"):
                 kw["attachment_id"] = await store_task_photo(payload["attachment"])
-            if payload.get("visibility") in ("all", "private"):
-                kw["visibility"] = payload["visibility"]
         if kw.get("date") and kw["date"] != task["date"]:
             if not await db.move_task_with_limit(task_id, task["date"], **kw):
                 raise HTTPException(409, "Перенос уже выполнен или лимит переносов исчерпан")
@@ -1094,11 +1089,11 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         except ValueError:
             raise HTTPException(status_code=400, detail="Формат месяца: YYYY-MM")
         manager = await is_manager(u)
-        fid = florist_id if manager else None
+        fid = florist_id if manager else u["id"]
         rows = await db.get_tasks_between(first.isoformat(), last.isoformat(), fid)
         days: dict[str, list] = {}
         for t in rows:
-            if not manager and t["assigned_to"] != u["id"] and t.get("visibility") != "all":
+            if not manager and t["assigned_to"] != u["id"]:
                 continue
             tj = _task_json(t, u, manager)
             tj["overdue"] = _is_overdue(t)

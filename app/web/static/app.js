@@ -188,7 +188,11 @@ function renderHeader() {
     ME.on_shift?.length ? "На смене: " + ME.on_shift.join(", ") : "Смена не открыта";
 
   const bar = document.getElementById("roleBar");
-  bar.classList.remove("hidden");
+  bar.classList.toggle("hidden", ME.role !== "director");
+  if (ME.role !== "director") {
+    bar.replaceChildren();
+    return;
+  }
   let html = `<button class="role-btn ${state.role === "all" ? "active" : ""}" data-role="all">Все</button>`;
   html += `<button class="role-btn ${state.role === "my" ? "active" : ""}" data-role="my">Мои</button>`;
   for (const f of ME.role === "director" ? ME.florists : []) {
@@ -217,7 +221,7 @@ function roleFloristId() {
 
 async function loadDayData(ds, fid) {
   const [data, salesData, orderData] = await Promise.all([
-    api(`/api/tasks?date=${ds}&scope=${state.role === "my" ? "my" : "all"}`),
+    api(`/api/tasks?date=${ds}&scope=${ME.role !== "director" || state.role === "my" ? "my" : "all"}`),
     api(`/api/sales?date=${ds}`),
     api(`/api/orders?date_from=${ds}&date_to=${ds}`),
   ]);
@@ -543,7 +547,6 @@ function taskCardHtml(t) {
       <div class="task-row-2">
         <span class="badge-urg ${urgency.cls}">${label}</span>
         <span class="card-person" title="${esc(person || "")}">${esc(person || "—")}</span>
-        <span class="card-visibility">${t.visibility === "private" ? "Только мне" : "Видно всем"}</span>
         <span class="card-tail">${[transfer, t.require_photo ? "📷 Фото" : ""].filter(Boolean).join(" · ")}</span>
       </div>
       ${t.from_yesterday || t.needs_assignee ? `<div class="day-task-notes">
@@ -1160,12 +1163,6 @@ function openTaskModal(id) {
     ${taskDuration("edT", t.duration_min)}
     <div class="shift-top-grid">
       <div class="field"><label>Исполнитель</label><select id="edTAssignee">${assigneeOptions(t.florist_id)}</select></div>
-      <div class="field"><label>Видимость</label>
-        <select id="edTVis">
-          <option value="all" ${t.visibility === "all" ? "selected" : ""}>Видно всем</option>
-          <option value="private" ${t.visibility === "private" ? "selected" : ""}>Только мне</option>
-        </select>
-      </div>
     </div>
     <div class="shift-top-grid">
       <div class="field"><label for="edTUrg">Срочность</label><select id="edTUrg">
@@ -1242,11 +1239,11 @@ async function openTaskHistory(id) {
   try {
     const {history} = await api(`/api/tasks/${id}/history`);
     const labels = {title:"Название", comment:"Комментарий", date:"Дата", scheduled_time:"Время", duration_min:"Длительность", assigned_to:"Исполнитель",
-      status:"Статус", visibility:"Видимость", reminder_minutes:"Напоминания", attachment_id:"Фото", difficulty:"Срочность",
+      status:"Статус", reminder_minutes:"Напоминания", attachment_id:"Фото", difficulty:"Срочность",
       mandatory:"Обязательная", snoozed_until:"Отложена до"};
     const values = {pending:"К выполнению", done:"Выполнено", submitted:"Фото отправлено", rated:"Оценено",
       cancelled:"Отменено", missed:"Пропущено", in_hour:"Отложено", waiting_photo:"Ждёт фото", yes:"Да", no:"Нет",
-      light:"Окно", normal:"Важно", hard:"Сегодня", all:"Видно всем", private:"Только мне"};
+      light:"Окно", normal:"Важно", hard:"Сегодня"};
     const display = (v) => esc(typeof v === "boolean" ? (v ? "Да" : "Нет") :
       Array.isArray(v) ? v.length ? v.join(", ") + " мин" : "Нет" : values[v] || v || "—");
     openModal(`<div class="section-title">История изменений</div><div class="task-history">
@@ -1300,7 +1297,6 @@ async function saveTaskEdit(id, explicitReminders) {
         ? {reminder_minutes: readReminders("edT")} : {}),
       attachment: await readTaskPhoto("edTPhoto"),
       assigned_to: document.getElementById("edTAssignee").value === "my" ? ME.id : document.getElementById("edTAssignee").value,
-      visibility: document.getElementById("edTVis").value,
     };
     const task = state.openTask;
     if (!task || task.id !== Number(id) || pendingTasks.has(task.id)) return;
@@ -1384,12 +1380,6 @@ function openNewTaskModal(ds) {
     </div>
     <div class="shift-top-grid">
       <div class="field"><label>Кому</label><select id="nwTAssignee">${assigneeOptions("my") + '<option value="shift">Флорист на смене</option>'}</select></div>
-      <div class="field"><label>Видимость</label>
-        <select id="nwTVis">
-          <option value="all">Видно всем</option>
-          <option value="private">Только мне</option>
-        </select>
-      </div>
     </div>
     <div class="task-form-card"><label class="flag task-form-flag"><input id="nwTBase" type="checkbox"> База</label>
       <div class="field" id="nwTColorField"><label for="nwTColor">Цвет карточки</label><select id="nwTColor">
@@ -1426,7 +1416,6 @@ async function createTask(button) {
     date: document.getElementById("nwTDate").value,
     scheduled_time: document.getElementById("nwTTime").value,
     duration_min: readTaskDuration("nwT"),
-    visibility: document.getElementById("nwTVis").value,
     mandatory: document.getElementById("nwTBase").checked,
     require_photo: document.getElementById("nwTRequirePhoto").checked,
     urgency: {today:"today",imp:"important",win:"window"}[urg],

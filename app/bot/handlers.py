@@ -478,23 +478,33 @@ async def dispatch_callback(update, ctx):
         if not await is_manager(user):
             return await unavailable_callback(q)
         from app.bot import long_tasks
-        action, raw_id = data.split(":")
+        action, raw_id, *requested_for = data.split(":")
         task_id = int(raw_id)
         async with db.pool().acquire() as conn:
             request = await conn.fetchrow("SELECT * FROM task_transfer_requests WHERE task_id=$1 AND decision IS NULL", task_id)
         if not request:
             await safe_edit(q, "Запрос уже обработан.")
             return
+        requested_date = request["requested_date"]
+        if requested_date and not await is_director(q.from_user.id):
+            return await unavailable_callback(q)
+        if requested_for != ([request["task_date"]] if requested_date else []):
+            await safe_edit(q, "Этот запрос уже неактуален.")
+            return
+        if requested_date and (request["task_date"] < today() or requested_date <= today()):
+            await safe_edit(q, "Срок согласования прошёл.")
+            return
         if action == "longapprove":
             accepted = await long_tasks.move(task_id, approved=True, expected_date=request["task_date"],
-                                             employee_id=request["employee_id"], request_required=True)
+                                             employee_id=request["employee_id"], request_required=True,
+                                             requested_date=requested_date)
             result = "Перенос разрешён без снижения баллов."
         else:
             async with db.pool().acquire() as conn:
                 accepted = await conn.fetchval("""
                     UPDATE task_transfer_requests SET decision='declined'
-                    WHERE task_id=$1 AND decision IS NULL RETURNING task_id
-                """, task_id)
+                    WHERE task_id=$1 AND task_date=$2 AND decision IS NULL RETURNING task_id
+                """, task_id, request["task_date"])
             result = "Перенос не согласован."
         if accepted:
             employee = await db.get_user_by_id(request["employee_id"])
@@ -530,7 +540,7 @@ async def dispatch_callback(update, ctx):
                 saved = await conn.fetchval("""
                     INSERT INTO task_transfer_requests(task_id,task_date,employee_id) VALUES($1,$2,$3)
                     ON CONFLICT(task_id) DO UPDATE SET task_date=excluded.task_date,
-                      employee_id=excluded.employee_id, decision=NULL
+                      employee_id=excluded.employee_id, decision=NULL, requested_date=NULL, reason=NULL
                     WHERE task_transfer_requests.task_date <> excluded.task_date
                     RETURNING task_id
                 """, task["id"], task["date"], task["assigned_to"])

@@ -215,7 +215,9 @@ async def shipment_day(day: date, include_summary: bool, limit: int, offset: int
     page = _page(payload, rows, limit, offset)
     if include_summary:
         page["has_more"] = offset + len(rows) < len(all_rows)
-        page["total_kopecks"] = sum(shipment_amount(item.get("sum") or 0) for item in all_rows if item.get("applicable"))
+        conducted = [item for item in all_rows if item.get("applicable")]
+        page["conducted_count"] = len(conducted)
+        page["total_kopecks"] = sum(shipment_amount(item.get("sum") or 0) for item in conducted)
     return page
 
 
@@ -307,7 +309,7 @@ def shipment_router(current_user, registered_user) -> APIRouter:
             from app import db
             staff = await db.get_scheduled_florists(day.isoformat())
             if len(staff) != 1 or staff[0]["id"] != florist_id:
-                return {"rows": [], "limit": limit, "offset": offset, "has_more": False, "total_kopecks": 0}
+                return {"rows": [], "limit": limit, "offset": offset, "has_more": False, "total_kopecks": 0, "conducted_count": 0}
         return await shipment_day(day, include_summary, limit, offset)
 
     @router.get("/shipments/{shipment_id}/positions")

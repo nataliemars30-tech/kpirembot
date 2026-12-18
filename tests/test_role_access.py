@@ -63,6 +63,43 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
             transport=httpx.ASGITransport(app=web), base_url="http://test"
         ))
 
+    async def test_transfer_requires_owner_and_delivers_to_director(self):
+        send = AsyncMock()
+        web = api.create_app(bot_app=SimpleNamespace(bot=SimpleNamespace(send_message=send)))
+        web.dependency_overrides[api.current_user] = lambda: WebAppUser(id=self.actor)
+        target = "/api/tasks/17/transfer-request"
+        payload = {"date": "2026-12-20", "reason": "Поставка <задержалась>"}
+
+        @asynccontextmanager
+        async def transaction():
+            yield
+
+        conn = SimpleNamespace(transaction=transaction, fetchrow=AsyncMock(return_value={
+            **self.task, "rollover_missed": False,
+        }), fetchval=AsyncMock(return_value=17))
+
+        @asynccontextmanager
+        async def acquire():
+            yield conn
+
+        with patch.object(api, "today", return_value=DAY), \
+             patch.object(api.db, "get_director", AsyncMock(return_value=EMPLOYEES[101])), \
+             patch.object(api.db, "pool", lambda: SimpleNamespace(acquire=acquire)):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web), base_url="http://test") as client:
+                self.actor = 104
+                self.assertEqual((await client.post(target, json=payload)).status_code, 403)
+                send.assert_not_awaited()
+                self.actor = 103
+                self.assertEqual((await client.post(target, json={**payload, "date": DAY})).status_code, 422)
+                response = await client.post(target, json=payload)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(send.await_args.args[0], 101)
+                self.assertIn("&lt;задержалась&gt;", send.await_args.args[1])
+                self.assertEqual(self.task["date"], DAY)
+                conn.fetchval.return_value = None
+                self.assertEqual((await client.post(target, json=payload)).status_code, 409)
+                send.assert_awaited_once()
+
     async def test_shift_journal_scope(self):
         for actor, expected in ((101, [3, 4]), (102, [3, 4]), (103, [3]), (104, [4]), (105, [])):
             with self.subTest(actor=actor):

@@ -403,6 +403,9 @@ async def init_db():
                 employee_id INTEGER NOT NULL,
                 decision TEXT
             );
+            ALTER TABLE task_transfer_requests ADD COLUMN IF NOT EXISTS requested_date TEXT;
+            ALTER TABLE task_transfer_requests ADD COLUMN IF NOT EXISTS reason TEXT;
+            ALTER TABLE tasks ADD COLUMN IF NOT EXISTS rollover_penalty INTEGER;
             CREATE TABLE IF NOT EXISTS shift_notifications (
                 user_id INTEGER NOT NULL, date TEXT NOT NULL, kind TEXT NOT NULL,
                 PRIMARY KEY (user_id,date,kind)
@@ -553,7 +556,7 @@ async def has_shift_closed(user_id: int, date: str) -> bool:
 async def get_shift_summaries(date_str: str, user_id: int | None):
     async with pool().acquire() as conn:
         rows = await conn.fetch("""
-            SELECT s.user_id, u.name, s.receipt_time, s.late_type, s.closed_at, s.overtime_minutes, s.report_step,
+            SELECT s.user_id, u.name, s.receipt_time, s.late_type, s.late_minutes, s.closed_at, s.overtime_minutes, s.report_step,
                 count(p.message_id) FILTER (WHERE p.stage='fridge') AS fridge_count,
                 count(p.message_id) FILTER (WHERE p.stage='display') AS display_count
             FROM shifts s JOIN users u ON u.id=s.user_id
@@ -1154,9 +1157,15 @@ async def create_task_instance(template: dict, date_str: str, assignee_id: int) 
 
 async def get_tasks_between(date_from: str, date_to: str, florist_id: int | None = None) -> list:
     """Все задачи (всех видов) в диапазоне дат — для календаря месяца."""
-    q = ("SELECT t.*, u.name AS florist_name FROM tasks t "
-         "LEFT JOIN users u ON t.assigned_to = u.id "
-         "WHERE t.date >= $1 AND t.date <= $2 AND t.type != 'flowwow_copy' AND NOT t.rollover_missed")
+    q = (
+        "SELECT t.*, u.name AS florist_name, upcoming.id AS next_occurrence_id FROM tasks t "
+        "LEFT JOIN users u ON t.assigned_to = u.id "
+        "LEFT JOIN LATERAL (SELECT next.id FROM tasks next "
+        "WHERE next.template_id=t.template_id AND NOT next.rollover_missed "
+        "AND next.status NOT IN ('done','rated','submitted','cancelled') "
+        "ORDER BY next.date, next.scheduled_time, next.id LIMIT 1) upcoming ON t.template_id IS NOT NULL "
+        "WHERE t.date >= $1 AND t.date <= $2 AND t.type != 'flowwow_copy' AND NOT t.rollover_missed"
+    )
     params: list = [date_from, date_to]
     if florist_id:
         q += " AND t.assigned_to = $3"
@@ -1200,6 +1209,7 @@ async def get_standards_stats(year_month: str, florist_id: int | None = None) ->
 
 # Use the same task credits in the monthly summary and in the shift chart.
 _TASK_CREDIT = """CASE
+    WHEN rollover_missed AND rollover_penalty IS NOT NULL THEN -rollover_penalty
     WHEN status = 'missed_mandatory' THEN -3
     WHEN rollover_missed THEN -GREATEST(COALESCE(points, 0), 0)
     WHEN status NOT IN ('done','rated','submitted') THEN 0

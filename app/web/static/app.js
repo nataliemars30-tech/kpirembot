@@ -33,6 +33,9 @@ const state = {
   ordersDay: null,
   viewVersion: 0,
   tasks: [],            // на выбранный день
+  dayFilter: null,
+  weekLayout: "list",
+  progressMonth: null,
 };
 
 // ── Утилиты ───────────────────────────────────────────────
@@ -63,6 +66,7 @@ function ensureAccount() {
 }
 
 function resetTaskView() {
+  state.dayFilter = null;
   clearDataCache();
   closeModal();
   state.openTask = null;
@@ -224,11 +228,12 @@ async function loadDayData(ds, fid) {
   const tasks = data.day_tasks.filter(t => ["standard", "custom", "project", "adhoc"].includes(t.kind));
   const sales = fid ? salesData.sales.filter(s => s.florist_id === fid)
     : state.role === "my" ? [] : salesData.sales;
-  return { ...data, tasks, sales, salesSync: salesData.sync, orders: orderData.orders.filter(order => order.date === ds) };
+  return { ...data, tasks, sales, allSales: salesData.sales, salesSync: salesData.sync, orders: orderData.orders.filter(order => order.date === ds) };
 }
 
 function loadStats(fid) {
-  return api(`/api/stats?florist_id=${fid}`);
+  const params = new URLSearchParams({florist_id: fid, month: state.progressMonth || ME.today.slice(0, 7)});
+  return api(`/api/stats?${params}`);
 }
 
 // ── ВИД: День ─────────────────────────────────────────────
@@ -259,15 +264,15 @@ async function renderDay(version = state.viewVersion) {
   const notDone = taskCount ? Math.round((taskCount - doneCount) * 100 / taskCount) : 0;
   const tiles = `
     <div class="day-metrics" aria-label="Показатели дня">
-      <div class="day-metric metric-tasks" data-flower="✳">
+      <button type="button" class="day-metric metric-tasks" data-day-filter="tasks" aria-pressed="${state.dayFilter === "tasks"}" data-flower="✳">
         <span>Задачи</span><strong>${doneCount} из ${taskCount}</strong><small>выполнено за день</small>
-      </div>
-      <div class="day-metric metric-sales" data-flower="✿">
+      </button>
+      <button type="button" class="day-metric metric-sales" data-day-filter="open" aria-pressed="${state.dayFilter === "open"}" data-flower="✿">
         <span>Не выполнено</span><strong>${notDone}%</strong><small>задач за день</small>
-      </div>
-      <div class="day-metric metric-points" data-flower="✦">
+      </button>
+      <button type="button" class="day-metric metric-points" data-day-filter="orders" aria-pressed="${state.dayFilter === "orders"}" data-flower="✦">
         <span>Заказы</span><strong>${completedOrders} из ${daysOrders.length}</strong><small>выполнено за день</small>
-      </div>
+      </button>
     </div>`;
 
   const isOffice = !isFlorist;
@@ -300,7 +305,7 @@ async function renderDay(version = state.viewVersion) {
     ${isFlorist ? salesSyncNotice(data.salesSync) : ""}
     ${notificationTest && !fid ? notificationTestCard(notificationTest) : ""}
     <div class="section-head">
-      <div class="section-title">Задачи</div>
+      <div class="section-title">${state.dayFilter === "open" ? "Не выполнено" : "Задачи"}</div>
     </div>
     <div id="dayTaskRows">${dayTaskRows(tasks, approvals, isOff)}</div>
     ${!testMode ? `
@@ -309,7 +314,21 @@ async function renderDay(version = state.viewVersion) {
         <div class="summary-stat-label">Загрузка…</div>
       </section>` : ""}`;
 
-  if (container.querySelector("#shipmentPanel")) loadShipments(ds, null, sales);
+  if (container.querySelector("#shipmentPanel")) loadShipments(ds, null, data.allSales);
+  container.querySelectorAll("[data-day-filter]").forEach(button => button.onclick = () => {
+    const filter = button.dataset.dayFilter;
+    if (filter === "orders") {
+      state.ordersDay = ds;
+      document.querySelector('[data-tab="orders"]').click();
+      return;
+    }
+    state.dayFilter = filter === "open" && state.dayFilter !== "open" ? "open" : null;
+    container.querySelector(".section-head .section-title").textContent = state.dayFilter === "open" ? "Не выполнено" : "Задачи";
+    const rows = document.getElementById("dayTaskRows");
+    rows.innerHTML = dayTaskRows(state.tasks, approvals, isOff);
+    container.querySelector('[data-day-filter="open"]').setAttribute("aria-pressed", state.dayFilter === "open");
+    rows.scrollIntoView({block:"start", behavior:"smooth"});
+  });
   const testButton = container.querySelector("[data-complete-notification-test]");
   if (testButton) testButton.onclick = () => completeNotificationTest(notificationTest, testButton);
   document.getElementById("dayTaskRows").onclick = event => {
@@ -327,7 +346,7 @@ function visibleDayTasks(projection) {
 
 function dayTaskRows(tasks, approvals, isOff) {
   const pending = tasks.filter(task => !task.done);
-  const completed = tasks.filter(task => task.done);
+  const completed = state.dayFilter === "open" ? [] : tasks.filter(task => task.done);
   let tasksHtml = "";
   if (ME.role === "director" && state.role === "all") {
     const myTasks = pending.filter(task => task.florist_id === ME.id);
@@ -338,13 +357,23 @@ function dayTaskRows(tasks, approvals, isOff) {
     tasksHtml = pending.map(taskCardHtml).join("");
   }
   tasksHtml += approvals.filter(order => !order.done).map(approvalCard).join("");
-  if (completed.length || approvals.some(order => order.done)) {
-    tasksHtml += '<div class="section-title task-group">Выполнено</div>' +
-      completed.map(taskCardHtml).join("") + approvals.filter(order => order.done).map(approvalCard).join("");
+  const completedApprovals = state.dayFilter === "open" ? [] : approvals.filter(order => order.done);
+  if (completed.length || completedApprovals.length) {
+    tasksHtml += `<div class="section-title task-group">Выполнено (${completed.length + completedApprovals.length})</div>` +
+      [...completed, ...completedApprovals.map(order => ({
+        scheduled_time: "", title: `Согласовано · ${order.client}`,
+      }))].map(completedTaskRow).join("");
   }
   if (!tasksHtml) tasksHtml = `<div class="empty-state">${isOff ? "Выходной день — задач нет" : "На этот день задач нет"}</div>`;
 
   return tasksHtml;
+}
+
+function completedTaskRow(task) {
+  const content = `<span aria-hidden="true">✓</span><time>${esc(task.scheduled_time)}</time><s>${esc(task.title)}</s>`;
+  return task.id
+    ? `<button type="button" class="completed-task-row" data-taskmodal="${task.id}">${content}</button>`
+    : `<div class="completed-task-row">${content}</div>`;
 }
 
 function showActionError(error) {
@@ -400,13 +429,20 @@ function renderShiftTime(taskMins, salesMins, isOff) {
   </div>`;
 }
 
+function shiftLateMinutes(report) {
+  if (!report.receipt_time) return null;
+  if (report.late_minutes != null) return report.late_minutes;
+  const [hours, minutes] = report.receipt_time.split(":").map(Number);
+  return report.late_type ? Math.max(0, hours * 60 + minutes - 600) : 0;
+}
+
 function shiftReportCard(report) {
-  const opening = report.receipt_time ? `Открыта в ${esc(report.receipt_time)}${report.late_type ? " · опоздание" : ""}` : "Чек открытия ожидается";
-  const closing = report.closed_at ? `Закрыта в ${esc(report.closed_at)}${report.overtime_minutes ? " · переработка " + hoursAndMinutes(report.overtime_minutes) : ""}` : "Чек закрытия ожидается";
-  const photoReport = report.report_step === "done" ? "Фотоотчёт принят" : report.closed_at && report.report_step
-    ? `Фотоотчёт: холодильник ${report.fridge_count}, витрина ${report.display_count}` : "";
+  const opening = report.receipt_time ? `Открыта в ${esc(report.receipt_time)}${report.late_type ? ` · опоздание ${fmt(shiftLateMinutes(report))} мин` : ""}` : "Чек открытия ожидается";
+  const closing = report.closed_at ? `Закрыта в ${esc(report.closed_at)}${report.overtime_minutes ? " · переработка " + hoursAndMinutes(report.overtime_minutes) : ""}` : report.report_step === "fridge" ? "" : "Чек закрытия ожидается";
+  const photoReport = report.report_step === "done" ? "Чек и фото холодильника приняты" :
+    report.report_step === "fridge" ? "Чек закрытия принят · ожидается фото холодильника" : "";
   return `<div class="card shift-receipts"><strong>${esc(report.name)}</strong>
-    <div>${opening}</div><div>${closing}</div>${photoReport ? `<div>${photoReport}</div>` : ""}</div>`;
+    <div>${opening}</div>${closing ? `<div>${closing}</div>` : ""}${photoReport ? `<div>${photoReport}</div>` : ""}</div>`;
 }
 
 function approvalCard(order) {
@@ -423,13 +459,20 @@ async function loadShipments(day, fid, accounted, offset = 0) {
   const panel = document.getElementById("shipmentPanel");
   if (!panel) return;
   const title = "<strong>Отгрузки МойСклад</strong>";
+  const expanded = offset > 0 || Boolean(panel.querySelector("details[open]"));
   const query = new URLSearchParams({day, offset, include_summary: true});
   if (fid) query.set("florist_id", fid);
   try {
     const page = await api(`/api/integrations/moysklad/shipments?${query}`);
     if (!panel.isConnected) return;
     const credits = new Map(accounted.filter(sale => sale.source === "moysklad").map(sale => [sale.id, sale]));
-    panel.innerHTML = `<div class="shipments-head">${title}<strong>${fmt(page.total_kopecks / 100)} ₽</strong></div>` + (page.rows.length ? page.rows.map((item, index) => {
+    const points = [...credits.values()].reduce((total, sale) => total + (sale.points || 0), 0);
+    panel.innerHTML = `<details ${expanded ? "open" : ""}>
+      <summary><span>${title} · <strong>${fmt(page.total_kopecks / 100)} ₽</strong></span>
+        <small>${fmt(page.conducted_count)} продаж · ${fmt(points)} б. учтено</small></summary>
+      <div class="shipment-list"></div></details>`;
+    const list = panel.querySelector(".shipment-list");
+    list.innerHTML = page.rows.length ? page.rows.map((item, index) => {
       const credit = credits.get(item.id);
       const note = !item.conducted ? " · Черновик" : !credit || credit.price !== item.sum_kopecks / 100
         ? " · Ожидает учёта" : !credit.florist_id ? " · Сотрудник не определён" : "";
@@ -438,14 +481,14 @@ async function loadShipments(day, fid, accounted, offset = 0) {
           <span><strong class="shipment-time">${esc(item.document_time?.slice(11, 16) || "—")}</strong> <span>№${esc(item.number)}</span></span>
           <small>${esc(item.channel || "Канал не указан")}${item.order_number ? " · Заказ №" + esc(item.order_number) : ""}${note}</small>
         </span>
-        <span class="shipment-amount"><strong>${fmt(item.sum_kopecks / 100)} ₽</strong><small>${fmt(item.points)} б.${item.minutes ? " · " + hoursAndMinutes(item.minutes) : ""}</small></span>
+        <span class="shipment-amount"><span>${fmt(item.sum_kopecks / 100)} ₽</span><small>${fmt(item.points)} б.${item.minutes ? " · " + hoursAndMinutes(item.minutes) : ""}</small></span>
       </button>`;
-    }).join("") : '<div class="summary-stat-label">На эту дату отгрузок нет.</div>');
+    }).join("") : '<div class="summary-stat-label">На эту дату отгрузок нет.</div>';
     panel.querySelectorAll("[data-shipment-index]").forEach(button => {
       button.onclick = () => openShipment(page.rows[Number(button.dataset.shipmentIndex)]);
     });
-    if (offset > 0) addPageButton(panel, "Назад", () => loadShipments(day, fid, accounted, Math.max(0, offset - page.limit)));
-    if (page.has_more) addPageButton(panel, "Дальше", () => loadShipments(day, fid, accounted, offset + page.limit));
+    if (offset > 0) addPageButton(list, "Назад", () => loadShipments(day, fid, accounted, Math.max(0, offset - page.limit)));
+    if (page.has_more) addPageButton(list, "Дальше", () => loadShipments(day, fid, accounted, offset + page.limit));
   } catch (e) {
     if (!panel.isConnected || e.message === "auth") return;
     panel.innerHTML = title + `<div class="summary-stat-label">${esc(e.message)}</div>`;
@@ -512,6 +555,7 @@ async function completeNotificationTest(test, button) {
 }
 
 function shiftDay(n) {
+  state.dayFilter = null;
   state.selectedDay = addDays(state.selectedDay, n);
   render();
 }
@@ -706,6 +750,10 @@ function formatReminder(o) {
 }
 
 function orderCardHtml(o) {
+  const phone = String(o.phone || "").trim();
+  const dial = phone.replace(/[^+\d]/g, "");
+  const address = o.address || (o.delivery_mode === "delivery" ? o.delivery : "");
+  const mapHref = address && `https://yandex.ru/maps/?text=${encodeURIComponent(address)}`;
   const editable = ME.role === "director" ? `<span style="font-size:11px;color:var(--muted);">Изменить</span>` : "";
   return `
     <div class="order-card order-${o.type === "wedding" ? "wedding" : "regular"}" ${ME.role === "director" ? `data-order="${o.id}"` : ""}>
@@ -716,8 +764,11 @@ function orderCardHtml(o) {
         </div>
         ${editable}
       </div>
-      <div class="order-client">${esc(o.client)}${o.phone ? " · " + esc(o.phone) : ""}</div>
-      <div class="order-delivery">${esc(o.delivery)}</div>
+      <div class="order-client">${esc(o.client)}${phone ? " · " + (/^\+?\d{5,}$/.test(dial)
+        ? `<a href="tel:${esc(dial)}" onclick="event.stopPropagation()">${esc(phone)}</a>` : esc(phone)) : ""}</div>
+      <div class="order-delivery">${mapHref
+        ? `<a href="${esc(mapHref)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">${esc(o.delivery || address)}</a>`
+        : esc(o.delivery)}</div>
       ${(o.refs || []).length ? `
         <div class="ref-strip">
           ${o.refs.map((url, i) => `
@@ -785,8 +836,12 @@ async function renderCalendar(version) {
         </span>
       </button>`;
     }).join("");
-    container.innerHTML = `${calendarNavigation(year)}<div class="calendar-year-grid">${months}</div>`;
-
+    container.innerHTML = `${calendarNavigation(year)}
+      <label class="progress-month">Перейти к месяцу <input id="calendarMonthJump" type="month" value="${esc(ds.slice(0, 7))}"></label>
+      <div class="calendar-year-grid">${months}</div>`;
+    container.querySelector("#calendarMonthJump").onchange = event => {
+      if (/^\d{4}-\d{2}$/.test(event.target.value)) selectCalendarMonth(event.target.value);
+    };
     return;
   }
   if (state.calendarMode === "week") {
@@ -799,10 +854,10 @@ async function renderCalendar(version) {
       api(`/api/orders?date_from=${start}&date_to=${last}`),
     ]);
     if (version !== state.viewVersion) return;
-    if (next) {
-      Object.assign(data.days, next.days);
-      Object.assign(data.shift_days, next.shift_days);
-    }
+    const week = {
+      days: {...data.days, ...next?.days},
+      shift_days: {...data.shift_days, ...next?.shift_days},
+    };
     const ordersByDay = {};
     odata.orders.forEach(o => (ordersByDay[o.date] = ordersByDay[o.date] || []).push(o));
 
@@ -811,28 +866,26 @@ async function renderCalendar(version) {
 
     container.innerHTML = `
       ${calendarNavigation(`${shortDay(start)} — ${shortDay(last)}`)}
-      ${days.map(d => {
-        const items = [];
-        (ordersByDay[d] || []).forEach(o => items.push({ kind: "order", id: o.id, time: o.time, title: `${o.type_label}: ${o.client} (${formatBudget(o)})`, done: false }));
-        (data.days[d] || []).filter(calendarTaskVisible).forEach(t => {
-          items.push({ kind: "task", id: t.id, time: t.scheduled_time, title: `${t.title}${t.template_id ? " ↻" : ""}`, done: t.done, tone: taskCardColor(t) });
-        });
-        items.sort((a, b) => Number(a.done) - Number(b.done) || (a.time || "").localeCompare(b.time || ""));
-        const off = shiftStaff && !(data.shift_days[d] || []).includes(calendarPerson);
-        return `
-          <div class="card calendar-week-card">
-            <div class="calendar-date">${esc(shortDay(d))}${d === ME.today ? " · сегодня" : ""}
-              ${off ? '<span class="calendar-shift-label">Выходной</span>' : ""}
-            </div>
-            ${items.length ? items.map(it => `
-              <div class="week-row ${it.kind === "order" ? "is-order" : `task-tone-${it.tone}`} ${it.done ? "is-done" : ""}"
-                   data-${it.kind}id="${it.id}">
-                <span class="week-time">${esc(it.time)}</span>
-                <span style="flex:1">${esc(it.title)}</span>
-              </div>`).join("") : `<div style="font-size:12px;color:var(--muted);">Нет событий</div>`}
-          </div>`;
+      <div class="seg-switch calendar-layout" aria-label="Вид расписания">
+        ${[["list", "Список"], ["timeline", "Шкала времени"]].map(([value, label]) =>
+          `<button class="seg-btn ${state.weekLayout === value ? "active" : ""}" type="button"
+            aria-pressed="${state.weekLayout === value}" data-week-layout="${value}">${label}</button>`).join("")}
+      </div>
+      ${days.map(day => {
+        const off = shiftStaff && !(week.shift_days[day] || []).includes(calendarPerson);
+        return `<section class="card calendar-week-card">
+          <div class="calendar-date">${esc(shortDay(day))}${day === ME.today ? " · сегодня" : ""}
+            ${off ? '<span class="calendar-shift-label">Выходной</span>' : ""}
+          </div>
+          ${renderDayEventsList(day, week, ordersByDay, state.weekLayout === "timeline")}
+        </section>`;
       }).join("")}`;
 
+    container.querySelectorAll("[data-week-layout]").forEach(button => button.onclick = () => {
+      state.weekLayout = button.dataset.weekLayout;
+      render();
+    });
+    updateCalendarNow();
     container.querySelectorAll("[data-orderid]").forEach(elm => elm.onclick = () => openEditOrderModal(elm.dataset.orderid));
     container.querySelectorAll("[data-taskid]").forEach(elm => elm.onclick = () => openTaskModal(elm.dataset.taskid));
     return;
@@ -880,7 +933,7 @@ async function renderCalendar(version) {
         const pills = [];
         dayOrders.forEach(o => pills.push(`<div class="cal-pill order-pill">${esc((o.type === "wedding" ? "Свад. " : "") + (o.last_name || o.client?.trim().split(/\s+/)[0] || "Заказ"))}</div>`));
         dayTasks.filter(t => !t.done).slice(0, 3).forEach(t => {
-          pills.push(`<div class="cal-pill task-tone-${taskCardColor(t)}" data-calendar-task="${t.id}" title="${esc(t.title)}">${esc(t.title.split(" · ", 1)[0])}</div>`);
+          pills.push(`<div class="cal-pill task-tone-${taskCardColor(t)} ${t.future_occurrence ? "future-occurrence" : ""}" data-calendar-task="${t.id}" title="${esc(t.title)}">${esc(t.title.split(" · ", 1)[0])}</div>`);
         });
         return `
           <button type="button" class="cal-cell ${off ? "off-shift" : ""} ${ds === dstr ? "selected" : ""}" data-calday="${dstr}"
@@ -905,18 +958,18 @@ async function renderCalendar(version) {
 }
 
 function calendarTaskVisible(task) {
-  return matchesTaskRole(task) && !(state.calendarMode === "week" && task.template_id && task.done);
+  return matchesTaskRole(task) && !(task.template_id && task.done);
 }
 
 function calendarNavigation(label) {
   return `<div class="calendar-controls">
-    <strong class="calendar-period">${esc(label)}</strong>
-    <div class="calendar-controls-row">
+    <div class="calendar-controls-row calendar-period-row">
       <button class="btn-secondary" onclick="shiftCalendar(-1)" aria-label="Предыдущий период">‹</button>
-      ${calendarModes()}
+      <strong class="calendar-period">${esc(label)}</strong>
       <button class="btn-secondary" onclick="shiftCalendar(1)" aria-label="Следующий период">›</button>
+      <button class="calendar-today btn-secondary" onclick="goToToday()">Сегодня</button>
     </div>
-    <button class="calendar-today btn-secondary" onclick="goToToday()">Сегодня</button>
+    ${calendarModes()}
   </div>`;
 }
 
@@ -940,20 +993,60 @@ function goToToday() {
   render();
 }
 
-function renderDayEventsList(ds, monthData, ordersByDay) {
-  const items = [];
-  (ordersByDay[ds] || []).forEach(o => items.push({ kind: "order", id: o.id, time: o.time, title: `${o.type_label} · ${o.client} (${formatBudget(o)})`, done: false }));
-  (monthData.days[ds] || []).filter(calendarTaskVisible).forEach(t => {
-    items.push({ kind: "task", id: t.id, time: t.scheduled_time, title: `${t.title}${t.template_id ? " ↻" : ""}`, done: t.done, tone: taskCardColor(t) });
-  });
-  items.sort((a, b) => Number(a.done) - Number(b.done) || (a.time || "").localeCompare(b.time || ""));
-  if (!items.length) return `<div class="empty-state">Событий нет</div>`;
-  return items.map(it => `
-    <div class="week-row ${it.kind === "order" ? "is-order" : `task-tone-${it.tone}`} ${it.done ? "is-done" : ""}" data-${it.kind}id="${it.id}">
-      <span class="week-time">${esc(it.time)}</span>
-      <span style="flex:1">${esc(it.title)}</span>
-    </div>`).join("");
+function calendarPhoto(ref) {
+  try {
+    const url = new URL(ref, location.origin);
+    return url.protocol === "https:" || url.origin === location.origin ? url.href : "";
+  } catch {
+    return "";
+  }
 }
+
+function renderDayEventsList(ds, monthData, ordersByDay, timeline = false) {
+  const items = (ordersByDay[ds] || []).map(order => ({
+    kind:"order", id:order.id, time:order.time, title:`${order.type_label} · ${order.client}`,
+    subtitle:order.delivery, photo:order.refs?.[0] ? calendarPhoto(order.refs[0]) : "", done:order.status === "done",
+  }));
+  (monthData.days[ds] || []).filter(calendarTaskVisible).forEach(task => items.push({
+    kind:"task", id:task.id, time:task.scheduled_time, title:task.title,
+    subtitle:task.mandatory && !task.done ? "БАЗА" : "", done:task.done, tone:taskCardColor(task),
+    future:task.future_occurrence,
+  }));
+  items.sort((a, b) => Number(a.done) - Number(b.done) || (a.time || "99:99").localeCompare(b.time || "99:99"));
+  if (!items.length && !(timeline && ds === ME.today)) return '<div class="empty-state">Событий нет</div>';
+  return `<div class="${timeline ? "calendar-time-axis" : "calendar-event-list"}" data-event-day="${esc(ds)}">
+    ${items.map(item => `
+      <button type="button" class="week-row ${item.kind === "order" ? "is-order" : `task-tone-${item.tone}`} ${item.done ? "is-done" : ""} ${item.future ? "future-occurrence" : ""}"
+        data-event-time="${esc(item.time || "")}" data-${item.kind}id="${item.id}">
+        <time class="week-time">${esc(item.time || "—")}</time>
+        ${item.photo ? `<img class="calendar-order-photo" src="${esc(item.photo)}" alt="" loading="lazy">` : ""}
+        <span class="calendar-event-description">${esc(item.title)}
+          ${item.subtitle ? `<small>${esc(item.subtitle)}</small>` : ""}</span>
+      </button>`).join("")}
+  </div>`;
+}
+
+function updateCalendarNow() {
+  const now = new Date();
+  const day = new Intl.DateTimeFormat("sv-SE", {timeZone:"Europe/Moscow", year:"numeric", month:"2-digit", day:"2-digit"}).format(now);
+  const axis = document.querySelector(`.calendar-time-axis[data-event-day="${day}"]`);
+  if (!axis) return;
+  const clock = now.toLocaleTimeString("ru-RU", {timeZone:"Europe/Moscow", hour:"2-digit", minute:"2-digit"});
+  let marker = axis.querySelector(".calendar-now");
+  if (!marker) {
+    marker = document.createElement("div");
+    marker.className = "calendar-now";
+  }
+  marker.textContent = clock;
+  marker.setAttribute("aria-label", `Сейчас ${clock}`);
+  const following = Array.from(axis.querySelectorAll("[data-event-time]")).find(event =>
+    event.classList.contains("is-done") || !event.dataset.eventTime || event.dataset.eventTime > clock);
+  if (marker.parentElement !== axis || marker.nextElementSibling !== (following || null)) {
+    axis.insertBefore(marker, following || null);
+  }
+}
+
+setInterval(updateCalendarNow, 15000);
 
 function calendarModes() {
   return `<div class="seg-switch">${Object.entries({month:"Месяц", week:"Неделя", year:"Год"}).map(([mode, label]) =>
@@ -988,7 +1081,7 @@ async function renderProgress(version) {
   const basePct = base.total ? (base.done / base.total) * 100 : 100;
   const cap = getBaseCap(basePct);
   const rawBonus = rawBonusByPoints(p.total);
-  const bonus = Math.min(rawBonus, cap);
+  const bonus = stats.bonus ?? Math.min(rawBonus, cap);
   const shifts = stats.shifts || [];
   const avgShift = shifts.length ? (shifts.reduce((a, s) => a + s.pts, 0) / shifts.length).toFixed(1) : "0";
   const nextStep = BONUS_STEPS.find(s => s.pts > p.total && s.rub <= cap);
@@ -1004,6 +1097,8 @@ async function renderProgress(version) {
 
     ${(day.shift_reports || []).filter(report => report.user_id === fid).map(shiftReportCard).join("")}
     ${!testMode ? '<button class="btn-secondary" onclick="openShiftJournal()">Учёт смен и опозданий</button>' : ""}
+    <label class="progress-month">Месяц <input type="month" id="progressMonth" value="${esc(stats.month || ME.today.slice(0, 7))}"></label>
+    ${attendanceCard(stats.lateness)}
     ${salesSyncNotice(stats.sales_sync)}
     <div class="hero-bonus">
       <div>
@@ -1067,6 +1162,9 @@ async function renderProgress(version) {
 
     <div class="card">
       <div style="font-size:13px;font-weight:700;margin-bottom:8px;">Лестница премии (шаг 500 ₽)</div>
+      <div class="bonus-flowers" aria-label="Достигнуто ${Math.floor(bonus / 500)} из 10 ступеней">
+        ${BONUS_STEPS.map(step => `<span aria-hidden="true" class="${step.rub <= bonus ? "reached" : ""}">✿</span>`).join("")}
+      </div>
       <div class="bonus-steps-grid">${BONUS_STEPS.map(s => {
         const unlocked = s.rub <= cap;
         const reached = p.total >= s.pts && unlocked;
@@ -1090,7 +1188,8 @@ async function renderProgress(version) {
         <tr><td>Меньше 2 000 ₽</td><td>0,25</td></tr>
         <tr><td>От 2 000 до 3 999,99 ₽</td><td>0,5</td></tr>
         <tr><td>От 4 000 до 9 999,99 ₽</td><td>1</td></tr>
-        <tr><td>От 10 000 ₽</td><td>1 за каждые полные 10 000 ₽</td></tr>
+        <tr><td>От 10 000 до 19 999,99 ₽</td><td>2</td></tr>
+        <tr><td>От 20 000 ₽</td><td>1 за каждые полные 10 000 ₽</td></tr>
       </tbody></table>
       <h3>Обязательная база</h3>
       <p>Сюда входят назначенные обязательные задачи, например ТОП‑18, витрина с фотоотчётом, смена воды, приёмка поставки и выкладка Flowwow. До получения обязательного фото задача остаётся открытой. Отменённые и неназначенные задачи исключаются.</p>
@@ -1103,10 +1202,28 @@ async function renderProgress(version) {
       <p>Лестница показывает, какую ступень дают баллы. Каждая ступень составляет 500 ₽. Выплата равна меньшей из двух сумм — достигнутой ступени и потолка базы. Например, если баллов хватает на 4 000 ₽, а база выполнена на 90%, премия составит 3 500 ₽.</p>
     </details>`;
 
+  container.querySelector("#progressMonth").onchange = event => {
+    if (!event.target.value) return;
+    state.progressMonth = event.target.value;
+    render();
+  };
   container.querySelectorAll("[data-pfid]").forEach(b => b.onclick = () => {
     state.role = parseInt(b.dataset.pfid, 10);
     render();
   });
+}
+
+function attendanceCard(summary) {
+  if (!summary) return "";
+  const fines = Object.entries(summary.events || {}).filter(([, event]) => event.fine_rub > 0).sort();
+  return `<details class="card progress-rules">
+    <summary>Опоздания и штрафы · <strong>${fmt(summary.fine_rub)} ₽</strong></summary>
+    <p>1-я категория: ${fmt(summary.light_count)} · 2-я категория: ${fmt(summary.heavy_count)}</p>
+    <p>Серия рабочих отрезков с опозданиями: ${fmt(summary.streak_count)}</p>
+    ${fines.length ? `<ul>${fines.map(([day, event]) =>
+      `<li>${esc(shortDay(day))} · ${fmt(event.fine_rub)} ₽</li>`).join("")}</ul>` : ""}
+    <p>Эти суммы учитываются отдельно от баллов и премии.</p>
+  </details>`;
 }
 
 // ── Модалки: задачи ───────────────────────────────────────
@@ -1145,7 +1262,7 @@ function openTaskModal(id) {
     if (!t || request !== cardRequest) return;
     state.openTask = t;
     if (ME.role !== "director") {
-      openModal(`<div class="form-hero form-edit"><h2>${esc(t.title)}</h2>
+      openModal(`<div class="form-hero form-edit task-form-head">${taskCloseButton}<h2>${esc(t.title)}</h2>
         <p>${esc(shortDay(t.date))} · ${esc(t.scheduled_time)}</p></div>
         ${t.comment ? `<div class="field"><label>Комментарий</label><p class="task-comment">${esc(t.comment)}</p></div>` : ""}${taskDetailsButtons(t)}`);
       return;
@@ -1211,12 +1328,47 @@ function openTaskModal(id) {
 
 function taskDetailsButtons(task) {
   return `<div class="task-detail-links">
+    ${task.can_request_transfer ? '<button class="btn-secondary" onclick="openTaskTransfer()">Попросить перенос</button>' : ""}
     ${task.can_complete ? `<button class="btn-secondary" onclick="completeTask(state.openTask)">${task.require_photo ? "Загрузить фотоотчёт" : "Завершить задачу"}</button>` : ""}
     ${!task.can_complete && task.completion_unavailable ? `<span class="summary-stat-label">${esc(task.completion_unavailable)}</span>` : ""}
     ${task.has_report ? `<button class="btn-secondary" onclick="openTaskPhoto(${task.id}, true)">Фотоотчёт</button>` : ""}
     ${task.has_attachment ? `<button class="btn-secondary" onclick="openTaskPhoto(${task.id})">Фото задачи</button>` : ""}
     ${ME.role === "director" ? `<button class="btn-secondary" onclick="openTaskHistory(${task.id})">История изменений</button>` : ""}
   </div>`;
+}
+
+function openTaskTransfer() {
+  const task = state.openTask;
+  if (!task?.can_request_transfer) return;
+  const first = addDays(task.date, 1);
+  openModal(`<div class="section-title">Попросить перенос</div><p>${esc(task.title)}</p>
+    <form id="taskTransferForm">
+      <div class="field"><label for="transferDate">Новая дата</label>
+        <input id="transferDate" type="date" min="${esc(first)}" value="${esc(first)}" required></div>
+      <div class="field"><label for="transferReason">Почему нужен перенос</label>
+        <textarea id="transferReason" maxlength="500" required></textarea></div>
+      <p role="status"></p><div class="modal-actions">
+        <button type="button" class="btn-secondary" onclick="openTaskModal(${task.id})">Назад</button>
+        <button type="submit" class="btn-primary">Отправить Директору</button>
+      </div>
+    </form>`);
+  const form = document.getElementById("taskTransferForm");
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const button = form.querySelector('[type="submit"]');
+    const status = form.querySelector('[role="status"]');
+    button.disabled = true;
+    try {
+      await api(`/api/tasks/${task.id}/transfer-request`, {method:"POST", body:JSON.stringify({
+        date: document.getElementById("transferDate").value,
+        reason: document.getElementById("transferReason").value.trim(),
+      })});
+      status.textContent = "Запрос отправлен. Дата задачи изменится после одобрения.";
+    } catch (error) {
+      status.textContent = error.message;
+      button.disabled = false;
+    }
+  };
 }
 
 async function openTaskPhoto(id, report = false) {
@@ -1520,9 +1672,12 @@ async function importReminderFile(button) {
 }
 
 async function openEditOrderModal(id, focusReminder = false) {
-  if (ME.role !== "director") return;
   try {
     const order = await api(`/api/orders/${id}`);
+    if (ME.role !== "director") {
+      openModal(orderCardHtml(order) + '<div class="modal-actions"><button class="btn-primary" onclick="closeModal()">Закрыть</button></div>');
+      return;
+    }
     showOrderForm(order);
     if(focusReminder) document.getElementById("order-reminder_minutes").focus();
   } catch (e) { tg?.showAlert?.(e.message); }
@@ -1817,10 +1972,11 @@ async function openShiftJournal() {
       const late = {light:"Тип 1", heavy:"Тип 2", medium:"Среднее", no_show:"Критическое"};
       target.innerHTML = rows.length ? `<div class="journal-table"><table>
         <thead><tr><th>Дата</th><th>Сотрудник</th><th>Начало</th><th>Окончание</th>
-        <th>Опоздание</th><th>Переработка</th></tr></thead>
+        <th>Категория</th><th>Опоздание, мин</th><th>Переработка</th></tr></thead>
         <tbody>${rows.map(row => `<tr><td>${esc(row.date)}</td><td>${esc(row.name)}</td>
           <td>${esc(row.receipt_time || "—")}</td><td>${esc(row.closed_at || "—")}</td>
-          <td>${esc(late[row.late_type] || "—")}</td><td>${fmt(row.overtime_minutes || 0)} мин</td>
+          <td>${esc(late[row.late_type] || "—")}</td><td>${esc(shiftLateMinutes(row) ?? "—")}</td>
+          <td>${row.closed_at ? fmt(row.overtime_minutes || 0) + " мин" : "—"}</td>
           </tr>`).join("")}</tbody></table></div>` : "За этот период смен нет.";
     } catch (error) {
       if (current === request) target.textContent = error.message;

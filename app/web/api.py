@@ -6,6 +6,7 @@ import json
 import re
 import logging
 from io import BytesIO
+from html import escape
 
 from PIL import Image
 from contextlib import asynccontextmanager, suppress
@@ -82,6 +83,9 @@ def _task_json(t: dict, employee: dict, manager: bool) -> dict:
     elif not task_completion.can_complete(t):
         completion_unavailable = "Задачу нельзя завершить в её текущем статусе."
     return {
+        "can_request_transfer": (t.get("assigned_to") == employee["id"] and employee.get("role") != "director"
+                                 and t["status"] in OPEN_STATUSES and not t.get("rollover_missed")
+                                 and t["date"] >= today()),
         "id": t["id"],
         "type": t["type"],
         "kind": k,
@@ -1011,6 +1015,67 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                 "shifts": shift_points, "sales_sync": sync,
                 "lateness": await monthly_lateness(fl, ym)}
 
+    @routes.post("/api/tasks/{task_id}/transfer-request")
+    async def request_task_transfer(task_id: int, payload: dict, user: WebAppUser = Depends(current_user)):
+        employee = await _registered_user(user)
+        task = await visible_task(task_id, user, employee=employee)
+        if task["assigned_to"] != employee["id"]:
+            raise HTTPException(403, "Запросить перенос может только исполнитель")
+        if task["status"] not in OPEN_STATUSES or task.get("rollover_missed") or task["date"] < today():
+            raise HTTPException(409, "Задача уже изменилась")
+        reason = payload.get("reason")
+        try:
+            requested = _date.fromisoformat(payload.get("date"))
+            if requested.isoformat() <= max(task["date"], today()):
+                raise ValueError()
+        except (TypeError, ValueError):
+            raise HTTPException(422, "Выберите дату после текущего срока задачи")
+        if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 500:
+            raise HTTPException(422, "Укажите причину переноса, до 500 символов")
+        director = await db.get_director() if not test_mode and bot_app is not None else None
+        if not director or not director.get("telegram_id"):
+            raise HTTPException(503, "Директор сейчас недоступен для согласования")
+        if director["id"] == employee["id"]:
+            raise HTTPException(403, "Для своей задачи используйте редактирование срока")
+        async with db.pool().acquire() as conn, conn.transaction():
+            current = await conn.fetchrow("SELECT * FROM tasks WHERE id=$1 FOR UPDATE", task_id)
+            if (not current or current["assigned_to"] != employee["id"] or current["date"] != task["date"]
+                    or current["status"] not in OPEN_STATUSES or current["rollover_missed"]):
+                raise HTTPException(409, "Задача уже изменилась")
+            saved = await conn.fetchval("""
+                INSERT INTO task_transfer_requests(task_id,task_date,employee_id,requested_date,reason)
+                VALUES($1,$2,$3,$4,$5)
+                ON CONFLICT(task_id) DO UPDATE SET task_date=excluded.task_date,
+                  employee_id=excluded.employee_id, requested_date=excluded.requested_date,
+                  reason=excluded.reason, decision=NULL
+                WHERE task_transfer_requests.task_date <> excluded.task_date
+                RETURNING task_id
+            """, task_id, task["date"], employee["id"], requested.isoformat(), reason.strip())
+        if not saved:
+            raise HTTPException(409, "Запрос по этой задаче уже отправлен")
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        suffix = f"{task_id}:{task['date']}"
+        try:
+            await bot_app.bot.send_message(
+                director["telegram_id"],
+                notification("↪️ Запрос переноса", task["title"] or task["type"],
+                             f"{escape(employee['name'])} · {when(task['date'], None)} → {when(requested.isoformat(), None)}\n"
+                             f"{escape(reason.strip())}"),
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("Разрешить", callback_data=f"longapprove:{suffix}"),
+                    InlineKeyboardButton("Отклонить", callback_data=f"longdecline:{suffix}"),
+                ]]),
+            )
+        except Exception:
+            async with db.pool().acquire() as conn:
+                await conn.execute("""
+                    DELETE FROM task_transfer_requests WHERE task_id=$1 AND task_date=$2
+                      AND employee_id=$3 AND decision IS NULL
+                """, task_id, task["date"], employee["id"])
+            raise HTTPException(503, "Не удалось отправить запрос Директору")
+        return {"ok": True}
+
     @routes.post("/api/tasks/{task_id}/status")
     async def task_status(task_id: int, payload: dict, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
@@ -1107,6 +1172,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                 continue
             tj = _task_json(t, u, manager)
             tj["overdue"] = _is_overdue(t)
+            tj["future_occurrence"] = t.get("next_occurrence_id") not in (None, t["id"])
             days.setdefault(t["date"], []).append(tj)
         done = sum(1 for ts in days.values() for t in ts if t["done"])
         total = sum(len(ts) for ts in days.values())

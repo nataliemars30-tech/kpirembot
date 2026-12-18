@@ -10,7 +10,8 @@ async def roll_unfinished_tasks(current: date) -> int:
     # First activation processes the preceding day, not the historical archive.
     await db.set_setting_if_missing("rollover_start", yesterday.isoformat())
     start = await db.get_setting("rollover_start")
-    schedules = await db.roster_for_range(date.fromisoformat(start), current)
+    schedules = await db.roster_for_range(date.fromisoformat(start), current + timedelta(days=31))
+    work_days = [day for day, employees in sorted(schedules.items()) if employees]
 
     async with db.pool().acquire() as conn, conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock(1598794302)")
@@ -35,6 +36,8 @@ async def roll_unfinished_tasks(current: date) -> int:
                 next_day = (date.fromisoformat(task["date"]) + timedelta(days=1)).isoformat()
                 original = task["assigned_to"]
                 stays_with_owner = task["role"] == "director" or name_key(task["name"] or "") == "арсен"
+                if not stays_with_owner:
+                    next_day = next((day for day in work_days if day >= next_day), next_day)
                 recipients = [worker["id"] for worker in schedules.get(next_day, [])]
                 assignee = original if stays_with_owner or original in recipients else (
                     recipients[0] if len(recipients) == 1 else None
@@ -47,12 +50,12 @@ async def roll_unfinished_tasks(current: date) -> int:
                         attachment_id,urgency,card_color,duration_scored,comment,rollover_from,status
                     )
                     SELECT type,$2,$3,scheduled_time,title,created_by,difficulty,mandatory,require_photo,
-                        kind,category,points,assign_mode,duration_min,visibility,carried,reminder_minutes,
+                        kind,category,points,assign_mode,duration_min,visibility,COALESCE(carried,0)+1,reminder_minutes,
                         attachment_id,urgency,card_color,duration_scored,comment,id,'pending'
                     FROM tasks WHERE id=$1 ON CONFLICT (rollover_from) DO NOTHING
                 """, task["id"], assignee, next_day)
                 await conn.execute("""
-                    UPDATE tasks SET rollover_missed=true,
+                    UPDATE tasks SET rollover_missed=true, rollover_penalty=1,
                         status=CASE WHEN mandatory=1 THEN 'missed_mandatory' ELSE 'missed' END
                     WHERE id=$1
                 """, task["id"])

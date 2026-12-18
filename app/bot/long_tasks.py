@@ -5,24 +5,25 @@ from app import db
 from app.roster import name_key
 
 
-async def move(task_id, *, approved, expected_date, employee_id, request_required=False):
-    target = date.fromisoformat(expected_date) + timedelta(days=1)
+async def move(task_id, *, approved, expected_date, employee_id, request_required=False, requested_date=None):
+    target = date.fromisoformat(requested_date) if requested_date else date.fromisoformat(expected_date) + timedelta(days=1)
     staff = await db.get_scheduled_florists(target.isoformat())
     async with db.pool().acquire() as conn, conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock(1598794302)")
         task = await conn.fetchrow("""
             SELECT t.*,u.name,u.role FROM tasks t JOIN users u ON u.id=t.assigned_to
             WHERE t.id=$1 AND t.date=$2 AND assigned_to=$3 AND NOT rollover_missed
-                AND status IN ('pending','in_hour') AND duration_min >= 120 FOR UPDATE OF t
-        """, task_id, expected_date, employee_id)
+                AND status IN ('pending','in_hour') AND ($4 OR duration_min >= 120) FOR UPDATE OF t
+        """, task_id, expected_date, employee_id, requested_date is not None)
         if not task:
             return False
         if request_required:
             decided = await conn.fetchval("""
                 UPDATE task_transfer_requests SET decision='approved'
                 WHERE task_id=$1 AND task_date=$2 AND employee_id=$3 AND decision IS NULL
+                  AND requested_date IS NOT DISTINCT FROM $4
                 RETURNING task_id
-            """, task_id, expected_date, employee_id)
+            """, task_id, expected_date, employee_id, requested_date)
             if not decided:
                 return False
         ids = [worker["id"] for worker in staff]

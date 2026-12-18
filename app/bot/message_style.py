@@ -20,4 +20,4 @@ def when(day, clock):
 
 
 def notification(heading, subject, detail):
-    return f"<b>{escape(heading)}</b>\n\n<b>{escape(str(subject))}</b>\n<i>{detail}</i>"
+    return f"<b>{escape(heading)}</b>\n\n<b>{escape(str(subject))}</b>\n{detail}"

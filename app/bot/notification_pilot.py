@@ -146,9 +146,9 @@ async def start(update, context):
     if prior := sessions.pop(chat_id, None):
         prior.cancel_timer()
     await update.effective_message.reply_text(
-        "🧪 <b>Проверка уведомлений</b>\n<i>Тест только в этом чате. 1 секунда = 1 минута по сценарию. "
+        "🧪 <b>Проверка уведомлений</b>\nТест только в этом чате. 1 секунда = 1 минута по сценарию. "
         "Карточка теста появится во вкладке «День» в Mini App. "
-        "Чтобы остановить тест, отправь /stop_test_notifications.</i>", parse_mode="HTML")
+        "Чтобы остановить тест, отправь /stop_test_notifications.", parse_mode="HTML")
     pilot = Pilot(asyncio.get_running_loop().time(), secrets.token_hex(4))
     sessions[chat_id] = pilot
     await _deliver(context.application, chat_id, pilot)
@@ -167,13 +167,13 @@ async def callback(update, context, *, acknowledged=False):
     if not acknowledged:
         await query.answer()
     if not await _director_chat(update):
-        await update.effective_message.reply_text("<i>Действие недоступно.</i>", parse_mode="HTML")
+        await update.effective_message.reply_text("Действие недоступно.", parse_mode="HTML")
         return
     _, token, action = query.data.split(":")
     chat_id = update.effective_chat.id
     pilot = get_pilot(context.application, chat_id)
     if not pilot or pilot.token != token or pilot.completed:
-        await update.effective_message.reply_text("<i>Эта проверка завершилась.</i>", parse_mode="HTML")
+        await update.effective_message.reply_text("Эта проверка завершилась.", parse_mode="HTML")
         return
     if action == "done":
         await complete(context.application, chat_id, pilot)
@@ -183,7 +183,7 @@ async def callback(update, context, *, acknowledged=False):
     state = answer_reminder(pilot.task, "work" if action == "work" else "snooze",
                             now, int(action) if action.isdecimal() else None)
     if not state:
-        await update.effective_message.reply_text("<i>Это действие сейчас недоступно.</i>", parse_mode="HTML")
+        await update.effective_message.reply_text("Это действие сейчас недоступно.", parse_mode="HTML")
         return
     pilot.task["reminder_state"] = json.dumps(state)
     _schedule(context.application, chat_id, pilot, state)

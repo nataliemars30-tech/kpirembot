@@ -548,7 +548,6 @@ async def job_custom_tasks(app):
                         app.bot, worker["id"], task["date"], event + ":mirror", worker["telegram_id"],
                         notification("⚠️ Директор уведомлён", task.get("title") or "Задача", f"Контроль в {now:%H:%M}"),
                         parse_mode="HTML",
-                        reply_markup=kb.custom_task_kb(task["id"], bool(task.get("require_photo")), long_task=minutes >= 120),
                     )
         except Exception:
             log.exception("Task reminder or escalation failed for %s", task["id"])
@@ -606,8 +605,8 @@ async def job_weekly_report(app):
         lates = await db.get_month_lates(f["id"], ym)
         total_l = sum(lates.values())
         status = "✅ В порядке" if kpi["kpi_passed"] else "⚠️ Есть риски"
-        lines.append(f"<b>{escape(f['name'])}</b> · <i>{len(month_shifts)} смен · "
-                     f"{sold_sum:,} ₽ · {total_l} опозданий · {status}</i>".replace(",", " "))
+        lines.append(f"<b>{escape(f['name'])}</b> · {len(month_shifts)} смен · "
+                     f"{sold_sum:,} ₽ · {total_l} опозданий · {status}".replace(",", " "))
     try:
         await app.bot.send_message(director["telegram_id"], "\n".join(lines), parse_mode="HTML")
     except Exception as e:

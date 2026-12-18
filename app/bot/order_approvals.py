@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
 from app import db
+from app.access import is_manager
 from app.bot.shifts import _send_once
 from app.bot.message_style import notification, when
 from app.config import PUBLIC_URL
@@ -68,12 +69,12 @@ async def notify(bot, now, can_notify):
 
 
 async def accessible_order(order_id, actor, day):
-    if not actor:
+    if not actor or not actor.get("active", True):
         return None
     order = await db.get_order(order_id)
     if not order or order["status"] != "new" or approval_day(order) != day:
         return None
-    if actor["role"] == "director" or await approval_assignee(order) == actor["id"]:
+    if await is_manager(actor) or await approval_assignee(order) == actor["id"]:
         return order
     return None
 

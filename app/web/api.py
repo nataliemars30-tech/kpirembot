@@ -20,7 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from app import db
 from app.bot import notification_pilot
 from app.bot.claude_ai import ai_enabled, ask_claude
-from app.kpi import calc_kpi
+from app.kpi import calc_kpi, premium_from_stats
 from app.order_workflow import order_status, ORDER_STATUSES, approval_assignee, approvals_for_day
 from app.sales_accounting import refresh_sales
 from app.bot import task_completion
@@ -1006,7 +1006,8 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             db.get_shift_points(florist_id, ym), db.get_user_by_id(florist_id),
         )
         return {"florist": staff_name(fl["name"]) if fl else "?", "month": ym,
-                "points": pts, "base": base, "shifts": shift_points, "sales_sync": sync}
+                "points": pts, "base": base, "bonus": premium_from_stats(pts, base),
+                "shifts": shift_points, "sales_sync": sync}
 
     @routes.post("/api/tasks/{task_id}/status")
     async def task_status(task_id: int, payload: dict, user: WebAppUser = Depends(current_user)):

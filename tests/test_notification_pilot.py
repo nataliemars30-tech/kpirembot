@@ -78,8 +78,10 @@ class NotificationPilotTest(unittest.IsolatedAsyncioTestCase):
             chat_id, message = self.app.bot.send_message.await_args.args
             self.assertEqual(chat_id, 70)
             self.assertIn("<b>Тест · ТОП-18</b>", message)
-            self.assertIn("<i>Задача выполнена</i>", message)
-            self.assertIn("<i>Задача выполнена</i>", self.query.edit_message_text.await_args.args[0])
+            self.assertIn("Задача выполнена", message)
+            self.assertNotIn("<i>", message)
+            self.assertIn("Задача выполнена", self.query.edit_message_text.await_args.args[0])
+            self.assertNotIn("<i>", self.query.edit_message_text.await_args.args[0])
             self.assertEqual(self.query.edit_message_text.await_args.kwargs["parse_mode"], "HTML")
 
     async def test_miniapp_shares_state_only_with_the_director_who_started_the_test(self):

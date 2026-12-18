@@ -172,3 +172,34 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
             response = await self.client.get("/api/month", params={"month": "2026-12"})
             self.assertEqual(response.status_code, 200)
             self.assertIn("2026-12-10", response.json()["days"])
+
+
+class BotRoleAccessTest(unittest.IsolatedAsyncioTestCase):
+    async def test_old_admin_task_buttons_check_current_role(self):
+        from app.bot import handlers
+
+        for actor, allowed in ((101, True), (102, True), (103, False), (104, False), (105, False)):
+            with self.subTest(actor=actor):
+                query = SimpleNamespace(data="tkind:standard", from_user=SimpleNamespace(id=actor))
+                ctx = SimpleNamespace(user_data={})
+                with patch.multiple(handlers.db, get_user=AsyncMock(return_value=EMPLOYEES[actor]),
+                                    get_setting=AsyncMock(return_value="102")), \
+                     patch.object(handlers, "edit_callback_message", AsyncMock()) as edit, \
+                     patch.object(handlers, "unavailable_callback", AsyncMock()) as denied:
+                    await handlers.dispatch_callback(SimpleNamespace(callback_query=query), ctx)
+                self.assertEqual(edit.await_count, int(allowed))
+                self.assertEqual(denied.await_count, int(not allowed))
+                self.assertEqual("new_std_step" in ctx.user_data, allowed)
+
+    async def test_order_approval_scope(self):
+        from app.bot import order_approvals
+
+        order = {"id": 19, "date": DAY, "status": "new"}
+        with patch.object(order_approvals.db, "get_order", AsyncMock(return_value=order)), \
+             patch.object(order_approvals.db, "get_setting", AsyncMock(return_value="102")), \
+             patch.object(order_approvals, "approval_day", return_value=DAY), \
+             patch.object(order_approvals, "approval_assignee", AsyncMock(return_value=3)):
+            for actor, allowed in ((101, True), (102, True), (103, True), (104, False), (105, False)):
+                with self.subTest(actor=actor):
+                    result = await order_approvals.accessible_order(19, EMPLOYEES[actor], DAY)
+                    self.assertEqual(result is order, allowed)

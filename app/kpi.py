@@ -45,6 +45,13 @@ def lateness_summary(lates):
                 no_show=lates.get("no_show", 0))
 
 
+def premium_from_stats(points, base):
+    """Match the progress screen: use the exact ratio and no cap without a Base plan."""
+    total = base.get("total", 0)
+    pct = base.get("done", 0) * 100 / total if total else 100
+    return monthly_bonus(points["total"], pct)
+
+
 async def calc_kpi(florist_id: int, year_month: str) -> dict:
     tasks = await db.get_month_tasks(year_month, florist_id)
     shifts = await db.get_month_shifts(florist_id, year_month)
@@ -121,7 +128,8 @@ async def calc_kpi(florist_id: int, year_month: str) -> dict:
     norm = int(await db.get_setting("monthly_points_norm", "40") or 40)
     return dict(criteria=results, kpi_passed=kpi_passed,
                 num_shifts=len(shifts), year_month=year_month,
-                points=stats, discipline=discipline, points_norm=norm)
+                points=stats, discipline=discipline, points_norm=norm,
+                bonus=premium_from_stats(stats, discipline))
 
 
 def _quality_emoji(q: str) -> str:
@@ -205,7 +213,7 @@ def format_kpi(florist_name: str, kpi_data: dict, custom_stats: str = "") -> str
             f"  Разовые и проекты: {p['custom']} б.",
             f"  Внеплановые: +{p['adhoc']} б. · Кайдзен: +{p['kaizen']} б.",
             f"  Штрафы: {(-abs(float(p['penalty'])) if p['penalty'] else 0.0):.1f} б.",
-            f"  Премия по баллам и Базе: {monthly_bonus(p['total'], d.get('pct', 0))} ₽",
+            f"  Премия по баллам и Базе: {premium_from_stats(p, d)} ₽",
             f"  Рейтинг: {p['total']} б. (норма {kpi_data.get('points_norm', 40)})",
         ]
     if custom_stats:

@@ -98,3 +98,11 @@ def test_lateness_categories_do_not_charge_money():
     assert lateness_summary({"light": 6, "medium": 2, "heavy": 4, "no_show": 1}) == {
         "light": 6, "heavy": 6, "no_show": 1,
     }
+
+
+@pytest.mark.parametrize("done,total,expected", [(189, 200, 3500), (190, 200, 5000),
+                                                 (169, 200, 2000), (0, 0, 5000)])
+def test_premium_uses_exact_base_ratio(done, total, expected):
+    from app.kpi import premium_from_stats
+
+    assert premium_from_stats({"total": 150}, {"done": done, "total": total}) == expected

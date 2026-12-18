@@ -53,18 +53,31 @@ async def test_create_from_keyboard(monkeypatch, choices, title, target, clock, 
 async def test_list_visibility_and_empty_states(monkeypatch):
     update, ctx = interaction()
     monkeypatch.setattr(handlers.db, "get_user", AsyncMock(return_value=FLORIST))
-    own = dict(assigned_to=3, title="Перебрать нобилис", status="pending", type="custom",
-               rollover_from=1, mandatory=True, scheduled_time="10:30")
-    hidden = dict(own, assigned_to=4, title="Секрет", visibility="private")
-    visible = dict(own, assigned_to=4, title="Общая", visibility="all")
-    tasks = AsyncMock(return_value=[own, hidden, visible])
+    from datetime import date
+
+    monkeypatch.setattr(handlers, "today", lambda: DAY)
+    own = dict(id=10, date=DAY, assigned_to=3, title="Перебрать <нобилис>", status="pending", type="custom",
+               rollover_from=1, carried=1, mandatory=True, scheduled_time="14:00", duration_min=120, urgency="window")
+    hidden = dict(own, id=11, assigned_to=4, title="Секрет", visibility="private")
+    visible = dict(own, id=12, assigned_to=4, title="Общая", visibility="all", scheduled_time="11:00",
+                   urgency="today", rollover_from=None, carried=0)
+    assembly = dict(own, id=13, type="order_assembly", title="Сборка заказа")
+    tasks = AsyncMock(return_value=[own, hidden, assembly, visible])
     orders = AsyncMock(return_value=[])
     monkeypatch.setattr(handlers.db, "get_day_tasks", tasks)
+    monkeypatch.setattr(handlers.db, "get_task_origins", AsyncMock(return_value={
+        10: {"original_day": "2026-12-18", "created_day": date(2026, 12, 17)},
+    }))
     monkeypatch.setattr(handlers.db, "get_orders", orders)
     await handlers.cmd_view_tasks(update, ctx)
-    reply = update.message.reply_text.await_args.args[0]
-    assert "Вчерашняя задача · База · <b>Перебрать нобилис</b> (с 10:30)" in reply
-    assert "Общая" in reply and "Секрет" not in reply and "<i>" not in reply
+    header, shared, personal = update.message.reply_text.await_args_list
+    assert header.args == ("<b>Задачи на сегодня (2)</b>",)
+    assert shared.args == ("<b>1. 11:00 · Общая</b>\n<i>❗ Сегодня</i>",)
+    assert shared.kwargs["reply_markup"] is None
+    assert personal.args == ("<b>2. 14:00–16:00 · Перебрать &lt;нобилис&gt;</b>\n"
+                             "<i>🌿 Окно · Вчерашняя (создана 17.12, перенесена 1 раз)</i>",)
+    buttons = personal.kwargs["reply_markup"].inline_keyboard[0]
+    assert [button.text for button in buttons] == ["2. Готово", "2. Перенести"]
     tasks.return_value = [hidden]
     await handlers.cmd_view_tasks(update, ctx)
     assert update.message.reply_text.await_args.args[0] == "📋 На сегодня задач нет."
@@ -74,7 +87,7 @@ async def test_list_visibility_and_empty_states(monkeypatch):
                                 time="17:00", comment="Без <ленты>")]
     await handlers.cmd_view_orders(update, ctx)
     reply = update.message.reply_text.await_args.args[0]
-    assert "№12" in reply and "17:00" in reply and "Без &lt;ленты&gt;" in reply
+    assert "💐 Букеты" in reply and "17:00 · Тест" in reply and "Без &lt;ленты&gt;" in reply
 
 
 @pytest.mark.parametrize("points,pct,expected", [(14, 95, 0), (15, 95, 500), (160, 95, 5000),
@@ -106,3 +119,62 @@ def test_premium_uses_exact_base_ratio(done, total, expected):
     from app.kpi import premium_from_stats
 
     assert premium_from_stats({"total": 150}, {"done": done, "total": total}) == expected
+
+
+@pytest.mark.asyncio
+async def test_list_buttons_photo_and_transfer_use_same_task(monkeypatch):
+    update, ctx = interaction()
+    task = dict(id=10, date=DAY, assigned_to=3, status="pending", type="custom", require_photo=True)
+    monkeypatch.setattr(handlers, "today", lambda: DAY)
+    monkeypatch.setattr(handlers.db, "get_user", AsyncMock(return_value=FLORIST))
+    monkeypatch.setattr(handlers.db, "get_task", AsyncMock(return_value=task))
+    change = AsyncMock(return_value=True)
+    monkeypatch.setattr(handlers.task_completion, "change_open_status", change)
+    send_request = AsyncMock()
+    monkeypatch.setattr(handlers.long_tasks, "request_transfer", send_request)
+    ctx.bot = object()
+    update.callback_query = SimpleNamespace(message=update.message, from_user=update.effective_user, answer=AsyncMock(),
+                                            data=f"tasklist:done:10:{DAY}")
+    await handlers.callback_handler(update, ctx)
+    update.callback_query.answer.assert_awaited_once()
+    change.assert_awaited_once_with(task, "waiting_photo")
+    assert ctx.user_data.pop("pending_custom_task_id") == 10
+
+    update.callback_query.data = f"tasklist:move:10:{DAY}"
+    await handlers.callback_handler(update, ctx)
+    for text in ("2026-12-20", "Поставка задержалась"):
+        update.message.text = text
+        await handlers.text_handler(update, ctx)
+    send_request.assert_awaited_once_with(ctx.bot, task, FLORIST, "2026-12-20", "Поставка задержалась")
+    assert handlers.task_list.TRANSFER_DRAFT not in ctx.user_data
+
+
+@pytest.mark.asyncio
+async def test_transfer_approval_applies_once_and_retains_counter(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    task = dict(id=10, date=DAY, name="Аня", role="florist", assigned_to=3,
+                status="pending", title="Тест", carried=2)
+    conn = SimpleNamespace(execute=AsyncMock(), fetchrow=AsyncMock(return_value=task),
+                           fetchval=AsyncMock(side_effect=[10, None]))
+
+    @asynccontextmanager
+    async def transaction():
+        yield
+
+    @asynccontextmanager
+    async def acquire():
+        yield conn
+
+    conn.transaction = transaction
+    monkeypatch.setattr(handlers.db, "pool", lambda: SimpleNamespace(acquire=acquire))
+    monkeypatch.setattr(handlers.db, "get_scheduled_florists", AsyncMock(return_value=[{"id": 4}]))
+    kwargs = dict(approved=True, expected_date=DAY, employee_id=3, request_required=True,
+                  requested_date="2026-12-20", decided_by=1)
+    assert await handlers.long_tasks.move(10, **kwargs)
+    assert not await handlers.long_tasks.move(10, **kwargs)
+    changes = [call for call in conn.execute.await_args_list if "UPDATE tasks" in call.args[0]]
+    assert len(changes) == 1
+    assert changes[0].args[1:] == (10, "2026-12-20", 4)
+    assert "carried=" not in changes[0].args[0]
+    assert conn.fetchval.await_args_list[0].args[5:8] == (1, 4, 2)

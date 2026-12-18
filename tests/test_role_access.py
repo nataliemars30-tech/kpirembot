@@ -82,7 +82,7 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
         async def acquire():
             yield conn
 
-        with patch.object(api, "today", return_value=DAY), \
+        with patch("app.bot.long_tasks.today", return_value=DAY), \
              patch.object(api.db, "get_director", AsyncMock(return_value=EMPLOYEES[101])), \
              patch.object(api.db, "pool", lambda: SimpleNamespace(acquire=acquire)):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web), base_url="http://test") as client:

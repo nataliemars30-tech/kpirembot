@@ -406,6 +406,12 @@ async def init_db():
             ALTER TABLE task_transfer_requests ADD COLUMN IF NOT EXISTS requested_date TEXT;
             ALTER TABLE task_transfer_requests ADD COLUMN IF NOT EXISTS reason TEXT;
             ALTER TABLE tasks ADD COLUMN IF NOT EXISTS rollover_penalty INTEGER;
+            ALTER TABLE tasks ADD COLUMN IF NOT EXISTS first_transfer_from TEXT;
+            ALTER TABLE task_transfer_requests ADD COLUMN IF NOT EXISTS task_snapshot JSONB;
+            ALTER TABLE task_transfer_requests ADD COLUMN IF NOT EXISTS decided_by INTEGER;
+            ALTER TABLE task_transfer_requests ADD COLUMN IF NOT EXISTS decided_at TIMESTAMPTZ;
+            ALTER TABLE task_transfer_requests ADD COLUMN IF NOT EXISTS new_employee_id INTEGER;
+            ALTER TABLE task_transfer_requests ADD COLUMN IF NOT EXISTS carried_at_decision INTEGER;
             CREATE TABLE IF NOT EXISTS shift_notifications (
                 user_id INTEGER NOT NULL, date TEXT NOT NULL, kind TEXT NOT NULL,
                 PRIMARY KEY (user_id,date,kind)
@@ -758,6 +764,31 @@ async def get_day_tasks(date: str, florist_id: int | None = None) -> list:
     q += " ORDER BY t.scheduled_time"
     async with pool().acquire() as conn:
         return [dict(r) for r in await conn.fetch(q, *params)]
+
+
+async def get_task_origins(task_ids: list[int]) -> dict:
+    if not task_ids:
+        return {}
+    async with pool().acquire() as conn:
+        rows = await conn.fetch("""
+            WITH RECURSIVE lineage AS (
+                SELECT id AS leaf, id, rollover_from, date, first_transfer_from, 0 AS depth
+                FROM tasks WHERE id=ANY($1::integer[])
+                UNION ALL
+                SELECT l.leaf, t.id, t.rollover_from, t.date, t.first_transfer_from, l.depth+1
+                FROM lineage l JOIN tasks t ON t.id=l.rollover_from
+                WHERE l.depth < 100
+            )
+            SELECT DISTINCT ON (l.leaf) l.leaf, COALESCE(l.first_transfer_from, h.original_day, l.date) AS original_day,
+                h.created_day
+            FROM lineage l LEFT JOIN LATERAL (
+                SELECT after_values->>'date' AS original_day,
+                       (changed_at AT TIME ZONE 'Europe/Moscow')::date AS created_day
+                FROM task_history WHERE task_id=l.id AND before_values IS NULL ORDER BY id LIMIT 1
+            ) h ON true
+            ORDER BY l.leaf, l.depth DESC
+        """, task_ids)
+    return {row["leaf"]: dict(row) for row in rows}
 
 
 async def get_day_custom_tasks(date: str, florist_id: int | None = None) -> list:

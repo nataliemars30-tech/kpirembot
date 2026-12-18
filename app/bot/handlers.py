@@ -12,7 +12,7 @@ from app import db
 from app.access import is_manager
 from app.order_workflow import ORDER_STATUSES, order_status
 from app.bot.message_style import notification, when
-from app.bot import task_completion
+from app.bot import task_completion, task_list, long_tasks
 from app.bot import keyboards as kb
 from app.roster import NAMES, name_key
 from app.config import ANTHROPIC_API_KEY, PUBLIC_URL
@@ -429,6 +429,37 @@ async def dispatch_callback(update, ctx):
         if not await is_manager(user):
             return await unavailable_callback(q)
 
+    if data.startswith("tasklist:"):
+        if not private_chat(update):
+            return await unavailable_callback(q)
+        match = re.fullmatch(r"tasklist:(done|move):([0-9]+):([0-9]{4}-[0-9]{2}-[0-9]{2})", data)
+        if not match:
+            return await unavailable_callback(q)
+        action, task_id, day = match.groups()
+        task = await db.get_task(int(task_id))
+        if (not task or task["date"] != day or day != today()
+                or not task_completion.can_complete(task) or task_list.is_order_assembly(task)):
+            return await unavailable_callback(q)
+        own = task["assigned_to"] == user["id"]
+        if action == "move":
+            if not own or user["role"] == "director" or task["status"] not in task_list.TRANSFER_STATUSES:
+                return await unavailable_callback(q)
+            ctx.user_data[task_list.TRANSFER_DRAFT] = {"id": task["id"], "day": day}
+            await q.message.reply_text("На какую дату перенести задачу? Напиши дату в формате ГГГГ-ММ-ДД.", parse_mode="HTML")
+        elif own or await is_manager(user):
+            if task.get("require_photo") or task["type"] in ("vitrina_bouquets", "vitrina_compositions", "flowwow"):
+                if not await task_completion.change_open_status(task, "waiting_photo"):
+                    return await unavailable_callback(q)
+                ctx.user_data["pending_custom_task_id"] = task["id"]
+                await q.message.reply_text("📷 Пришли фото выполненной задачи.", parse_mode="HTML")
+            elif await task_completion.complete(task, user, rating_buttons=True):
+                await safe_edit(q, "✅ Задача выполнена.")
+            else:
+                return await unavailable_callback(q)
+        else:
+            return await unavailable_callback(q)
+        return
+
     if data.startswith("show:"):
         from uuid import UUID
         from fastapi import HTTPException
@@ -497,19 +528,23 @@ async def dispatch_callback(update, ctx):
         if action == "longapprove":
             accepted = await long_tasks.move(task_id, approved=True, expected_date=request["task_date"],
                                              employee_id=request["employee_id"], request_required=True,
-                                             requested_date=requested_date)
+                                             requested_date=requested_date, decided_by=user["id"])
             result = "Перенос разрешён без снижения баллов."
         else:
             async with db.pool().acquire() as conn:
                 accepted = await conn.fetchval("""
-                    UPDATE task_transfer_requests SET decision='declined'
-                    WHERE task_id=$1 AND task_date=$2 AND decision IS NULL RETURNING task_id
-                """, task_id, request["task_date"])
+                    UPDATE task_transfer_requests r SET decision='declined', decided_by=$3,
+                        decided_at=now(), new_employee_id=t.assigned_to, carried_at_decision=COALESCE(t.carried,0)
+                    FROM tasks t
+                    WHERE r.task_id=$1 AND r.task_date=$2 AND r.decision IS NULL
+                      AND t.id=r.task_id AND t.date=r.task_date AND t.assigned_to=r.employee_id
+                      AND NOT t.rollover_missed AND t.status IN ('pending','in_hour') RETURNING r.task_id
+                """, task_id, request["task_date"], user["id"])
             result = "Перенос не согласован."
         if accepted:
             employee = await db.get_user_by_id(request["employee_id"])
             if employee and employee["telegram_id"] != q.from_user.id:
-                await ctx.bot.send_message(employee["telegram_id"], result)
+                await ctx.bot.send_message(employee["telegram_id"], result, parse_mode="HTML")
         await safe_edit(q, result if accepted else "Задача уже изменилась.")
         return
 
@@ -528,7 +563,7 @@ async def dispatch_callback(update, ctx):
                 moved = await long_tasks.move(task["id"], approved=False, expected_date=task["date"],
                                               employee_id=task["assigned_to"])
                 if moved:
-                    await safe_edit(q, "Невыполнение учтено. Задача перенесена на завтра.")
+                    await safe_edit(q, "Невыполнение учтено. Задача перенесена по графику.")
                 else:
                     await unavailable_callback(q)
                 return
@@ -540,7 +575,8 @@ async def dispatch_callback(update, ctx):
                 saved = await conn.fetchval("""
                     INSERT INTO task_transfer_requests(task_id,task_date,employee_id) VALUES($1,$2,$3)
                     ON CONFLICT(task_id) DO UPDATE SET task_date=excluded.task_date,
-                      employee_id=excluded.employee_id, decision=NULL, requested_date=NULL, reason=NULL
+                      employee_id=excluded.employee_id, decision=NULL, requested_date=NULL, reason=NULL, task_snapshot=NULL,
+                      decided_by=NULL, decided_at=NULL, new_employee_id=NULL, carried_at_decision=NULL
                     WHERE task_transfer_requests.task_date <> excluded.task_date
                     RETURNING task_id
                 """, task["id"], task["date"], task["assigned_to"])
@@ -1519,6 +1555,7 @@ async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if text in (kb.NEW_TASK, kb.TASKS, kb.ALL_TASKS, kb.ORDERS, kb.SHOWCASE,
                 kb.BOUQUET, kb.COMPOSITION, kb.ADD_BOUQUET, kb.ADD_COMPOSITION):
+        ctx.user_data.pop(task_list.TRANSFER_DRAFT, None)
         ctx.user_data.pop(florist_tasks.DRAFT, None)
         if text == kb.NEW_TASK:
             await cmd_new_task(update, ctx)
@@ -1532,13 +1569,43 @@ async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             category = "bouquet" if text in (kb.BOUQUET, kb.ADD_BOUQUET) else "composition"
             await begin_showcase_upload(update, ctx, category)
         return
+    draft = ctx.user_data.get(task_list.TRANSFER_DRAFT)
+    if draft and private_chat(update):
+        if text.casefold() == "отмена":
+            ctx.user_data.pop(task_list.TRANSFER_DRAFT, None)
+            await update.message.reply_text("Запрос отменён.", parse_mode="HTML")
+            return
+        if "date" not in draft:
+            try:
+                new_day = _date.fromisoformat(text).isoformat()
+                if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text) or new_day <= max(draft["day"], today()):
+                    raise ValueError()
+            except ValueError:
+                await update.message.reply_text("Укажи будущую дату в формате ГГГГ-ММ-ДД или напиши «Отмена».", parse_mode="HTML")
+                return
+            draft["date"] = new_day
+            await update.message.reply_text("Почему нужен перенос? Напиши причину или «Отмена».", parse_mode="HTML")
+            return
+        try:
+            task = await db.get_task(draft["id"])
+            if not task or task["date"] != draft["day"]:
+                raise long_tasks.TransferError(409, "Задача уже изменилась")
+            await long_tasks.request_transfer(ctx.bot, task, user, draft["date"], text)
+        except long_tasks.TransferError as error:
+            if error.status in (403, 409):
+                ctx.user_data.pop(task_list.TRANSFER_DRAFT, None)
+            await update.message.reply_text(escape(error.message), parse_mode="HTML")
+        else:
+            ctx.user_data.pop(task_list.TRANSFER_DRAFT, None)
+            await update.message.reply_text("Запрос отправлен Директору. Пока действует исходный срок.", parse_mode="HTML")
+        return
+
     if florist_tasks.DRAFT in ctx.user_data and await menu_employee(update, ctx):
         await florist_tasks.advance(update, ctx, user, text)
         return
 
     if pending := ctx.user_data.get("showcase_pending_action"):
         from uuid import UUID
-        from html import escape
         from fastapi import HTTPException
         from app.showcase import apply_action
         try:
@@ -2292,51 +2359,27 @@ async def cmd_view_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     day = today()
     manager = await is_manager(user)
     all_tasks = manager and (update.effective_message.text or "").strip() == kb.ALL_TASKS
-    if not manager:
-        rows = await db.get_day_tasks(day)
-        lines = []
-        for task in rows:
-            if task["assigned_to"] != user["id"] and task.get("visibility") != "all":
-                continue
-            tags = []
-            if task.get("rollover_from"):
-                tags.append("Вчерашняя задача")
-            if task.get("mandatory") or task["type"] == "standard":
-                tags.append("База")
-            title = f"<b>{escape((task.get('title') or TASK_LABELS.get(task['type'], 'Задача'))[:300])}</b>"
-            clock = task.get("scheduled_time")
-            if clock:
-                title += f" ({'с' if task.get('rollover_from') else 'до'} {escape(clock)})"
-            if task["status"] in task_completion.DONE_STATUSES:
-                title += " · Выполнено"
-            lines.append(f"{len(lines) + 1}. " + " · ".join([*tags, title]))
-        if not lines:
-            await update.message.reply_text("📋 На сегодня задач нет.", parse_mode="HTML")
-            return
-        await send_menu_lines(update.message, "📋 Задачи на сегодня:", lines)
+    rows = await db.get_day_tasks(day, user["id"]) if manager and not all_tasks else await db.get_day_tasks(day)
+    tasks = sorted(
+        (task for task in rows if not task_list.is_order_assembly(task) and task["status"] != "cancelled"
+         and (manager or task["assigned_to"] == user["id"] or task.get("visibility") == "all")),
+        key=lambda task: (task.get("scheduled_time") or "99:99", task["id"]),
+    )
+    if not tasks:
+        await update.message.reply_text("📋 На сегодня задач нет.", parse_mode="HTML")
         return
-    rows = await db.get_day_tasks(day, None if all_tasks else user["id"])
-    tasks = [
-        task for task in rows
-        if task["type"] in ("custom", "standard", "project", "adhoc")
-    ]
-    await update.message.reply_text(
-        f"<b>📋 {'Все задачи' if all_tasks else 'Мои задачи'}</b>\nСегодня · {len(tasks)}", parse_mode="HTML")
-    for task in tasks:
-        detail = when(day, task.get("scheduled_time"))
-        if manager and task.get("florist_name"):
-            detail += f" · {escape(task['florist_name'])}"
-        if task["status"] in task_completion.DONE_STATUSES:
-            detail += " · Выполнено"
-        require_photo = bool(task.get("require_photo"))
-        if require_photo:
-            detail += " · Фото"
-        buttons = None
-        if task_completion.can_complete(task) and (task["assigned_to"] == user["id"] or manager):
-            buttons = kb.custom_task_kb(task["id"], require_photo=require_photo)
-        await update.message.reply_text(
-            f"<b>{escape(task.get('title') or 'Задача')}</b>\n{detail}",
-            parse_mode="HTML", reply_markup=buttons)
+    origins = await db.get_task_origins([
+        task["id"] for task in tasks if task.get("rollover_from") or task.get("carried") or task.get("first_transfer_from")
+    ])
+    await update.message.reply_text(f"<b>Задачи на сегодня ({len(tasks)})</b>", parse_mode="HTML")
+    for number, task in enumerate(tasks, 1):
+        own = task["assigned_to"] == user["id"]
+        buttons = task_list.controls(
+            number, task, can_finish=(own or manager) and task_completion.can_complete(task),
+            can_transfer=own and user["role"] != "director" and task["status"] in task_list.TRANSFER_STATUSES,
+        )
+        await update.message.reply_text(task_list.format_task(number, task, day, origins.get(task["id"])),
+                                        parse_mode="HTML", reply_markup=buttons)
 
 
 async def cmd_view_orders(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2348,13 +2391,20 @@ async def cmd_view_orders(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("📦 На сегодня заказов нет.", parse_mode="HTML")
         return
     lines = []
-    for order in orders:
+    import json
+    for order in sorted(orders, key=lambda row: (row.get("time") or "99:99", row["id"])):
+        details = order.get("details") or {}
+        if isinstance(details, str):
+            details = json.loads(details)
+        client = " ".join(details.get(key) or "" for key in ("last_name", "first_name")).strip()
+        client = client or order.get("client") or "Клиент не указан"
+        clock = order.get("time") or "Время уточняется"
+        if details.get("end_time") and order.get("time"):
+            clock += "–" + details["end_time"]
         status = ORDER_STATUSES.get(order_status(order.get("status")), "Статус уточняется")
-        time_label = escape(order.get("time") or "Время уточняется")
-        client = escape((order.get("client") or "Клиент не указан")[:250])
-        comment = escape((order.get("comment") or "")[:350])
-        lines.append(f"• <b>№{order['id']}</b> — {client} · {time_label} · {status}"
-                     + (f" · {comment}" if comment else ""))
+        comment = order.get("comment") or ""
+        lines.append(f"<b>{escape(clock)} · {escape(client[:250])}</b>\n💐 Букеты · {status}"
+                     + (f" · {escape(comment[:350])}" if comment else ""))
     await send_menu_lines(update.message, "📦 Заказы на сегодня:", lines)
 
 

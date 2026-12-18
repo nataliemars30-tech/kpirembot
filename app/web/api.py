@@ -6,7 +6,6 @@ import json
 import re
 import logging
 from io import BytesIO
-from html import escape
 
 from PIL import Image
 from contextlib import asynccontextmanager, suppress
@@ -1019,61 +1018,12 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     async def request_task_transfer(task_id: int, payload: dict, user: WebAppUser = Depends(current_user)):
         employee = await _registered_user(user)
         task = await visible_task(task_id, user, employee=employee)
-        if task["assigned_to"] != employee["id"]:
-            raise HTTPException(403, "Запросить перенос может только исполнитель")
-        if task["status"] not in OPEN_STATUSES or task.get("rollover_missed") or task["date"] < today():
-            raise HTTPException(409, "Задача уже изменилась")
-        reason = payload.get("reason")
+        from app.bot.long_tasks import TransferError, request_transfer
         try:
-            requested = _date.fromisoformat(payload.get("date"))
-            if requested.isoformat() <= max(task["date"], today()):
-                raise ValueError()
-        except (TypeError, ValueError):
-            raise HTTPException(422, "Выберите дату после текущего срока задачи")
-        if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 500:
-            raise HTTPException(422, "Укажите причину переноса, до 500 символов")
-        director = await db.get_director() if not test_mode and bot_app is not None else None
-        if not director or not director.get("telegram_id"):
-            raise HTTPException(503, "Директор сейчас недоступен для согласования")
-        if director["id"] == employee["id"]:
-            raise HTTPException(403, "Для своей задачи используйте редактирование срока")
-        async with db.pool().acquire() as conn, conn.transaction():
-            current = await conn.fetchrow("SELECT * FROM tasks WHERE id=$1 FOR UPDATE", task_id)
-            if (not current or current["assigned_to"] != employee["id"] or current["date"] != task["date"]
-                    or current["status"] not in OPEN_STATUSES or current["rollover_missed"]):
-                raise HTTPException(409, "Задача уже изменилась")
-            saved = await conn.fetchval("""
-                INSERT INTO task_transfer_requests(task_id,task_date,employee_id,requested_date,reason)
-                VALUES($1,$2,$3,$4,$5)
-                ON CONFLICT(task_id) DO UPDATE SET task_date=excluded.task_date,
-                  employee_id=excluded.employee_id, requested_date=excluded.requested_date,
-                  reason=excluded.reason, decision=NULL
-                WHERE task_transfer_requests.task_date <> excluded.task_date
-                RETURNING task_id
-            """, task_id, task["date"], employee["id"], requested.isoformat(), reason.strip())
-        if not saved:
-            raise HTTPException(409, "Запрос по этой задаче уже отправлен")
-        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-        suffix = f"{task_id}:{task['date']}"
-        try:
-            await bot_app.bot.send_message(
-                director["telegram_id"],
-                notification("↪️ Запрос переноса", task["title"] or task["type"],
-                             f"{escape(employee['name'])} · {when(task['date'], None)} → {when(requested.isoformat(), None)}\n"
-                             f"{escape(reason.strip())}"),
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("Разрешить", callback_data=f"longapprove:{suffix}"),
-                    InlineKeyboardButton("Отклонить", callback_data=f"longdecline:{suffix}"),
-                ]]),
-            )
-        except Exception:
-            async with db.pool().acquire() as conn:
-                await conn.execute("""
-                    DELETE FROM task_transfer_requests WHERE task_id=$1 AND task_date=$2
-                      AND employee_id=$3 AND decision IS NULL
-                """, task_id, task["date"], employee["id"])
-            raise HTTPException(503, "Не удалось отправить запрос Директору")
+            await request_transfer(bot_app.bot if not test_mode and bot_app else None, task, employee,
+                                   payload.get("date"), payload.get("reason"))
+        except TransferError as error:
+            raise HTTPException(error.status, error.message) from error
         return {"ok": True}
 
     @routes.post("/api/tasks/{task_id}/status")

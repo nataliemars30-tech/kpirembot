@@ -88,6 +88,65 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
         self.actor = 102
         self.assertEqual((await self.client.get("/api/task/17")).status_code, 200)
 
+    async def test_task_scope_and_shared_completion(self):
+        rows = [dict(self.task, id=uid, assigned_to=uid,
+                     visibility="all" if uid == 3 else "private") for uid in range(1, 5)]
+        with patch.multiple(api.db,
+                            get_day_tasks=AsyncMock(return_value=rows),
+                            get_scheduled_florists=AsyncMock(return_value=[]),
+                            get_shift_summaries=AsyncMock(return_value=[])), \
+             patch.object(api, "approvals_for_day", AsyncMock(return_value=[])):
+            for status in ("pending", "done"):
+                rows[2]["status"] = status
+                for actor, all_ids in ((101, [1, 2, 3, 4]), (102, [1, 2, 3, 4]),
+                                       (103, [3]), (104, [3, 4])):
+                    self.actor = actor
+                    for scope, ids in (("my", [EMPLOYEES[actor]["id"]]), ("all", all_ids)):
+                        response = await self.client.get("/api/tasks", params={"date": DAY, "scope": scope})
+                        self.assertEqual(response.status_code, 200, response.text)
+                        tasks = response.json()["day_tasks"]
+                        self.assertEqual([task["id"] for task in tasks], ids)
+                        for task in tasks:
+                            if task["id"] == 3:
+                                self.assertEqual(task["done"], status == "done")
+
+    async def test_required_report_rejects_bypass_and_invalid_image(self):
+        from io import BytesIO
+        from PIL import Image
+
+        self.task["require_photo"] = 1
+        stream = BytesIO()
+        Image.new("RGB", (4, 4), "pink").save(stream, "PNG")
+        photo = stream.getvalue()
+        headers = {"Content-Type": "image/png"}
+        self.actor = 104
+        self.assertEqual((await self.client.post("/api/tasks/17/report", content=photo, headers=headers)).status_code, 404)
+        self.actor = 103
+        bypass = await self.client.post("/api/tasks/17/status", json={"action": "done"})
+        self.assertEqual(bypass.status_code, 400)
+        invalid = await self.client.post("/api/tasks/17/report", content=photo[:16], headers=headers)
+        self.assertEqual(invalid.status_code, 415)
+        self.complete.assert_not_awaited()
+
+        async def transition(task, employee, *, report, rating_buttons, notify):
+            self.assertEqual(employee["id"], 3)
+            self.assertEqual(report, ("image/png", photo))
+            self.assertTrue(notify and rating_buttons)
+            self.task.update(status="done", report_attachment_id="saved")
+            return True
+
+        self.complete.side_effect = transition
+        accepted = await self.client.post("/api/tasks/17/report", content=photo, headers=headers)
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        self.actor = 104
+        seen = (await self.client.get("/api/task/17")).json()
+        self.assertTrue(seen["done"] and seen["has_report"])
+        self.assertFalse(seen["can_complete"])
+        self.actor = 103
+        duplicate = await self.client.post("/api/tasks/17/report", content=photo, headers=headers)
+        self.assertEqual(duplicate.status_code, 409)
+        self.complete.assert_awaited_once()
+
     async def test_history_and_personal_progress(self):
         for actor, history, progress in ((101, 200, 200), (102, 200, 200), (103, 403, 200),
                                           (104, 403, 403), (105, 403, 403)):

@@ -5,6 +5,9 @@ import binascii
 import json
 import re
 import logging
+from io import BytesIO
+
+from PIL import Image
 from contextlib import asynccontextmanager, suppress
 from datetime import date as _date, datetime, timedelta
 from pathlib import Path
@@ -21,6 +24,7 @@ from app.kpi import calc_kpi
 from app.order_workflow import order_status, ORDER_STATUSES, approval_assignee, approvals_for_day
 from app.sales_accounting import refresh_sales
 from app.bot import task_completion
+from app.bot.task_completion import DONE_STATUSES
 from app.bot.message_style import notification, when
 from app.access import is_manager
 from app.roster import NAMES, name_key, studio_team
@@ -34,7 +38,6 @@ log = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).parent / "static"
 
-DONE_STATUSES = ("done", "rated", "submitted", "ack")
 OPEN_STATUSES = ("pending", "in_hour")
 
 
@@ -58,7 +61,7 @@ def _kind_label(t: dict) -> str:
             "project": "проект", "kaizen": "кайдзен"}.get(k, k)
 
 
-def _task_json(t: dict) -> dict:
+def _task_json(t: dict, employee: dict, manager: bool) -> dict:
     k = t.get("kind") or ("standard" if t.get("type") == "standard" else "custom")
     repeat_days = None
     if t.get("recurrence_kind") == "interval":
@@ -97,6 +100,8 @@ def _task_json(t: dict) -> dict:
         "from_yesterday": bool(t.get("rollover_from")),
         "needs_assignee": t.get("assigned_to") is None,
         "has_attachment": bool(t.get("attachment_id")),
+        "has_report": bool(t.get("report_attachment_id") or t.get("photo_file_id")),
+        "can_complete": task_completion.can_complete(t) and (manager or t["assigned_to"] == employee["id"]),
         "reminder_minutes": t.get("reminder_minutes"),
         "done": t["status"] in DONE_STATUSES,
     }
@@ -148,8 +153,18 @@ async def store_task_photo(photo) -> str | None:
     return str(attachment_id)
 
 
-async def visible_task(task_id: int, user: WebAppUser):
-    employee = await _registered_user(user)
+def validate_report_image(content: bytes, media_type: str):
+    try:
+        with Image.open(BytesIO(content), formats=("JPEG", "PNG", "WEBP")) as image:
+            if Image.MIME[image.format] != media_type or image.width * image.height > 25_000_000:
+                raise ValueError
+            image.load()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        raise HTTPException(415, "Не удалось открыть фото JPG, PNG или WebP") from None
+
+
+async def visible_task(task_id: int, user: WebAppUser, *, employee=None):
+    employee = employee or await _registered_user(user)
     task = await db.get_task(task_id)
     if not task or (not await is_manager(employee) and task["assigned_to"] != employee["id"] and task.get("visibility") != "all"):
         raise HTTPException(404, "Задача не найдена")
@@ -314,22 +329,27 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         return {"rows": [dict(row) for row in rows]}
 
     @routes.get("/api/tasks")
-    async def tasks(date: str | None = None, user: WebAppUser = Depends(current_user)):
+    async def tasks(date: str | None = None, scope: str = "all", user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         date = date or today()
         try:
             date = _date.fromisoformat(date).isoformat()
         except ValueError:
             raise HTTPException(status_code=400, detail="Выберите корректную дату")
-        fid = None if await is_manager(u) else u["id"]
-        rows = await db.get_day_tasks(date)
-        if fid is not None:
+        manager = await is_manager(u)
+        fid = None if manager else u["id"]
+        if scope not in ("all", "my"):
+            raise HTTPException(status_code=400, detail="Неизвестный список задач")
+        rows = await db.get_day_tasks(date, u["id"]) if scope == "my" else await db.get_day_tasks(date)
+        if scope == "my":
+            rows = [task for task in rows if task["assigned_to"] == u["id"]]
+        elif fid is not None:
             rows = [task for task in rows if task["assigned_to"] == fid or task.get("visibility") == "all"]
 
         day_tasks = []
         open_custom = []
         for t in rows:
-            tj = _task_json(t)
+            tj = _task_json(t, u, manager)
             tj["overdue"] = _is_overdue(t)
             (open_custom if (tj["kind"] in ("custom", "standard") and tj["status"] in OPEN_STATUSES and t["date"] != date)
              else day_tasks).append(tj)
@@ -364,7 +384,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         response = {"date": date, "shift_ids": [f["id"] for f in on_shift],
                     "day_tasks": day_tasks, "open_custom": open_custom,
                     "quadrants": quadrants, "briefing": briefing}
-        response["order_approvals"] = approvals
+        response["order_approvals"] = [item for item in approvals if item["assignee"] == u["id"]] if scope == "my" else approvals
         response["shift_reports"] = reports
         if await is_manager(u):
             pilot = notification_pilot.get_pilot(bot_app, user.id)
@@ -497,7 +517,8 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
 
     @routes.get("/api/task/{task_id}")
     async def task_by_id(task_id: int, user: WebAppUser = Depends(current_user)):
-        return _task_json(await visible_task(task_id, user))
+        employee = await _registered_user(user)
+        return _task_json(await visible_task(task_id, user, employee=employee), employee, await is_manager(employee))
 
     @routes.get("/api/tasks/{task_id}/attachment")
     async def task_attachment(task_id: int, user: WebAppUser = Depends(current_user)):
@@ -985,7 +1006,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             raise HTTPException(409, "Задача перенесена. Откройте её в новом дне.")
         action = payload.get("action")
         if action == "done":
-            if task["status"] in ("done", "rated"):
+            if task["status"] in DONE_STATUSES:
                 raise HTTPException(status_code=400, detail="Уже выполнена")
             if task.get("require_photo"):
                 raise HTTPException(status_code=400, detail="Для этой задачи нужен фотоотчёт")
@@ -998,43 +1019,53 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         elif action == "cancel":
             if not await is_manager(u):
                 raise HTTPException(status_code=403, detail="Только директор")
-            await db.update_task(task_id, status="cancelled")
+            if not await task_completion.change_open_status(task, "cancelled"):
+                raise HTTPException(409, "Задача уже изменилась. Откройте её заново.")
         else:
             raise HTTPException(status_code=400, detail="Неизвестное действие")
         pts = await db.get_points_stats(year_month(), task["assigned_to"] or 0)
         return {"ok": True, "rating_total": pts["total"]}
 
+    @routes.post("/api/tasks/{task_id}/report")
+    async def submit_task_report(task_id: int, request: Request, user: WebAppUser = Depends(current_user)):
+        employee = await _registered_user(user)
+        task = await db.get_task(task_id)
+        if not task or (task["assigned_to"] != employee["id"] and not await is_manager(employee)):
+            raise HTTPException(404, "Задача не найдена")
+        if not task.get("require_photo") or not task_completion.can_complete(task):
+            raise HTTPException(409, "Фотоотчёт для этой задачи сейчас недоступен")
+        media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if media_type not in task_completion.REPORT_EXTENSIONS:
+            raise HTTPException(415, "Выберите фото JPG, PNG или WebP")
+        content = bytearray()
+        async for chunk in request.stream():
+            if len(content) + len(chunk) > 10 * 1024 * 1024:
+                raise HTTPException(413, "Фото должно быть до 10 МБ")
+            content.extend(chunk)
+        photo = bytes(content)
+        await asyncio.to_thread(validate_report_image, photo, media_type)
+        if not await task_completion.complete(task, employee, report=(media_type, photo),
+                                              rating_buttons=True, notify=not test_mode):
+            raise HTTPException(409, "Задача уже изменилась. Откройте её заново.")
+        return {"ok": True}
+
     if test_mode:
-        @routes.post("/api/tasks/{task_id}/test-photo")
-        async def submit_test_photo(task_id: int, request: Request):
-            task = await db.get_task(task_id)
-            if not task or not task.get("require_photo"):
-                raise HTTPException(status_code=404, detail="Задача с фотоотчётом не найдена")
-            formats = {
-                "image/jpeg": (0, b"\xff\xd8\xff"),
-                "image/png": (0, b"\x89PNG\r\n\x1a\n"),
-                "image/webp": (8, b"WEBP"),
-                "image/heic": (4, b"ftyp"),
-                "image/heif": (4, b"ftyp"),
-            }
-            signature = formats.get(request.headers.get("content-type"))
-            if not signature:
-                raise HTTPException(status_code=415, detail="Выберите фото JPG, PNG, WebP или HEIC")
-            total, header = 0, bytearray()
-            async for chunk in request.stream():
-                total += len(chunk)
-                if total > 10 * 1024 * 1024:
-                    raise HTTPException(status_code=413, detail="Фото должно быть до 10 МБ")
-                header.extend(chunk[:max(0, 16 - len(header))])
-            offset, marker = signature
-            if not header[offset:].startswith(marker):
-                raise HTTPException(status_code=415, detail="Не удалось распознать формат фото")
+        routes.add_api_route("/api/tasks/{task_id}/test-photo", submit_task_report, methods=["POST"])
+
+    @routes.get("/api/tasks/{task_id}/report")
+    async def task_report(task_id: int, user: WebAppUser = Depends(current_user)):
+        task = await visible_task(task_id, user)
+        headers = {"Cache-Control": "private, no-store"}
+        if task.get("report_attachment_id"):
             async with db.pool().acquire() as conn:
-                await conn.execute("""
-                    UPDATE tasks SET status = 'submitted', submitted_at = $1
-                    WHERE id = $2 AND status IN ('pending','in_hour','waiting_photo')
-                """, now_iso(), task_id)
-            return {"ok": True}
+                report = await conn.fetchrow("SELECT media_type,content FROM task_attachments WHERE id=$1",
+                                             task["report_attachment_id"])
+            if report:
+                return Response(report["content"], media_type=report["media_type"], headers=headers)
+        if task.get("photo_file_id") and bot_app:
+            photo = await bot_app.bot.get_file(task["photo_file_id"])
+            return Response(bytes(await photo.download_as_bytearray()), media_type="image/jpeg", headers=headers)
+        raise HTTPException(404, "Фотоотчёт не найден")
 
     # ── Месяц (календарь v4) ──────────────────────────────
 
@@ -1059,7 +1090,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         for t in rows:
             if not manager and t["assigned_to"] != u["id"] and t.get("visibility") != "all":
                 continue
-            tj = _task_json(t)
+            tj = _task_json(t, u, manager)
             tj["overdue"] = _is_overdue(t)
             days.setdefault(t["date"], []).append(tj)
         done = sum(1 for ts in days.values() for t in ts if t["done"])

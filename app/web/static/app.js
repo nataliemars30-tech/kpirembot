@@ -39,7 +39,7 @@ const state = {
 
 const readCache = new Map();
 const readsInFlight = new Map();
-const pendingTasks = new Map();
+const pendingTasks = new Set();
 const CACHE_TTL = 25000;
 const CACHE_LIMIT = 48;
 let cacheEpoch = 0;
@@ -51,10 +51,30 @@ function clearDataCache() {
   readsInFlight.clear();
 }
 
+function ensureAccount() {
+  if ((tg?.initData || "") === initData) return;
+  clearDataCache();
+  state.tasks = [];
+  state.dayProjection = null;
+  document.getElementById("viewContainer").replaceChildren();
+  closeModal();
+  location.reload();
+  throw new Error("auth");
+}
+
+function resetTaskView() {
+  clearDataCache();
+  closeModal();
+  state.openTask = null;
+  state.tasks = [];
+  state.dayProjection = null;
+}
+
 function api(path, options = {}) {
+  ensureAccount();
   const method = options.method || "GET";
   const cacheable = method === "GET" && !testMode &&
-    /^\/api\/(?:tasks\?|task\/\d+$|orders(?:\?|$)|month\?|stats\?|sales\?|standards(?:\?|$)|kpi(?:\?|$)|integrations\/moysklad\/(?:shipments\?|showcase(?:\?|$)))/.test(path);
+    /^\/api\/(?:orders(?:\?|$)|month\?|stats\?|sales\?|standards(?:\?|$)|kpi(?:\?|$)|integrations\/moysklad\/(?:shipments\?|showcase(?:\?|$)))/.test(path);
   if (!cacheable) {
     return requestApi(path, options).then(result => {
       if (method !== "GET") clearDataCache();
@@ -82,6 +102,7 @@ function api(path, options = {}) {
 async function requestApi(path, options = {}) {
   const res = await fetch((testMode ? "/test" : "") + path, {
     ...options,
+    cache: "no-store",
     headers: { ...H, ...options.headers },
   });
   if (res.status === 401 || (res.status === 403 && path === "/api/me")) {
@@ -147,8 +168,8 @@ function urgencyOf(t) {
 }
 
 function matchesTaskRole(task) {
-  if (state.role === "all" || ME.role !== "director") return true;
-  if (state.role === "my") return task.florist_id === ME.id || task.visibility === "private";
+  if (state.role === "my") return task.florist_id === ME.id;
+  if (state.role === "all") return true;
   return task.florist_id === roleFloristId();
 }
 
@@ -167,22 +188,22 @@ function renderHeader() {
     ME.on_shift?.length ? "На смене: " + ME.on_shift.join(", ") : "Смена не открыта";
 
   const bar = document.getElementById("roleBar");
-  if (ME.role !== "director") {
-    bar.classList.add("hidden");
-    if (state.role === "all" || state.role === "my") state.role = "florist";
-    return;
-  }
-  const names = { all: "Все", my: "Мои" };
+  bar.classList.remove("hidden");
   let html = `<button class="role-btn ${state.role === "all" ? "active" : ""}" data-role="all">Все</button>`;
   html += `<button class="role-btn ${state.role === "my" ? "active" : ""}" data-role="my">Мои</button>`;
-  for (const f of ME.florists) {
+  for (const f of ME.role === "director" ? ME.florists : []) {
     const active = String(state.role) === String(f.id);
     const on = ME.on_shift?.includes(f.name) ? `<span class="on-dot"></span>` : "";
     html += `<button class="role-btn ${active ? "active" : ""}" data-role="${f.id}">${esc(f.name)} ${on}</button>`;
   }
   bar.innerHTML = html;
   bar.querySelectorAll(".role-btn").forEach(b => {
-    b.onclick = () => { state.role = b.dataset.role === "my" ? "my" : b.dataset.role; render(); };
+    b.onclick = () => {
+      if (state.role === b.dataset.role) return;
+      resetTaskView();
+      state.role = b.dataset.role;
+      render();
+    };
   });
 }
 
@@ -196,7 +217,7 @@ function roleFloristId() {
 
 async function loadDayData(ds, fid) {
   const [data, salesData, orderData] = await Promise.all([
-    api(`/api/tasks?date=${ds}`),
+    api(`/api/tasks?date=${ds}&scope=${state.role === "my" ? "my" : "all"}`),
     api(`/api/sales?date=${ds}`),
     api(`/api/orders?date_from=${ds}&date_to=${ds}`),
   ]);
@@ -224,7 +245,7 @@ async function renderDay(version = state.viewVersion) {
   const isOff = isFlorist && !data.shift_ids?.includes(fid || ME.id);
   const sales = data.sales;
   const approvals = (data.order_approvals || []).filter(order =>
-    state.role === "all" || ME.role !== "director" ||
+    state.role === "all" ||
     order.assignee === (state.role === "my" ? ME.id : fid));
   state.dayProjection = { ds, version, original: data.tasks, approvals, isFlorist, isOff,
                           salesMins: sales.reduce((total, sale) => total + (sale.minutes || 0), 0) };
@@ -300,12 +321,7 @@ async function renderDay(version = state.viewVersion) {
 }
 
 function visibleDayTasks(projection) {
-  const byId = new Map(projection.original.map(task => [task.id, task]));
-  for (const {before, after} of pendingTasks.values()) {
-    if (before.date === projection.ds) byId.delete(before.id);
-    if (after.date === projection.ds) byId.set(after.id, after);
-  }
-  return [...byId.values()].filter(matchesTaskRole)
+  return projection.original.filter(matchesTaskRole)
     .sort((a,b) => Number(a.done) - Number(b.done) || a.scheduled_time.localeCompare(b.scheduled_time));
 }
 
@@ -314,8 +330,8 @@ function dayTaskRows(tasks, approvals, isOff) {
   const completed = tasks.filter(task => task.done);
   let tasksHtml = "";
   if (ME.role === "director" && state.role === "all") {
-    const myTasks = pending.filter(task => task.visibility === "private");
-    const teamTasks = pending.filter(task => task.visibility !== "private");
+    const myTasks = pending.filter(task => task.florist_id === ME.id);
+    const teamTasks = pending.filter(task => task.florist_id !== ME.id);
     if (myTasks.length) tasksHtml += '<div class="section-title task-group">Мои задачи</div>' + myTasks.map(taskCardHtml).join("");
     if (teamTasks.length) tasksHtml += '<div class="section-title task-group">Задачи команды</div>' + teamTasks.map(taskCardHtml).join("");
   } else {
@@ -368,28 +384,16 @@ function showActionError(error) {
   else window.alert(error.message);
 }
 
-async function optimisticTask(before, changes, request) {
-  if (pendingTasks.has(before.id)) return;
-  const after = {...before, ...changes};
-  pendingTasks.set(before.id, {before, after});
-  const movedNodes = state.tab === "calendar" && before.date !== after.date ? [
-    ...document.querySelectorAll(`[data-taskid="${before.id}"],[data-calendar-task="${before.id}"]`)
-  ] : [];
-  for (const node of movedNodes) node.hidden = true;
+async function saveTask(task, request) {
+  if (pendingTasks.has(task.id)) return;
+  pendingTasks.add(task.id);
   patchDayTasks();
-  let saved = false;
   try {
     await request();
-    saved = true;
-    const projection = state.dayProjection;
-    if (projection) {
-      projection.original = projection.original.filter(task => task.id !== before.id);
-      if (after.date === projection.ds) projection.original.push(after);
-    }
   } finally {
-    pendingTasks.delete(before.id);
-    if (!saved) for (const node of movedNodes) node.hidden = false;
-    patchDayTasks();
+    pendingTasks.delete(task.id);
+    // Refresh even after an error: another actor may have changed the task.
+    render();
   }
 }
 
@@ -556,8 +560,8 @@ function taskCardHtml(t) {
         <div class="task-name">${esc(t.title)}${t.mandatory ? ' <span class="card-base">БАЗА</span>' : ""}</div>
         <span class="card-points">${points}</span>
         <button class="check-btn ${t.done ? "checked" : ""}" data-toggle="${t.id}"
-          aria-label="${t.done ? "Задача выполнена" : "Отметить выполненной"}"
-          ${ME.role !== "director" && t.florist_id !== ME.id ? "disabled" : ""} ${pendingTasks.has(t.id) ? 'disabled aria-busy="true"' : ""} aria-pressed="${t.done}">${t.done ? "✓" : ""}</button>
+          aria-label="${t.done ? "Задача выполнена" : t.require_photo ? "Загрузить фотоотчёт" : "Отметить выполненной"}"
+          ${!t.can_complete || pendingTasks.has(t.id) ? "disabled" : ""} ${pendingTasks.has(t.id) ? 'aria-busy="true"' : ""} aria-pressed="${t.done}">${t.done ? "✓" : t.require_photo && t.can_complete ? "📷" : ""}</button>
       </div>
       <div class="task-row-2">
         <span class="badge-urg ${urgency.cls}">${label}</span>
@@ -573,44 +577,64 @@ function taskCardHtml(t) {
 }
 
 async function toggleTaskDone(id) {
-  const t = state.tasks.find(x => x.id === Number(id));
-  if (!t || t.done || (ME.role !== "director" && t.florist_id !== ME.id)) return;
-  if (t.require_photo) {
+  const task = state.tasks.find(item => item.id === Number(id));
+  if (task) await completeTask(task);
+}
+
+async function completeTask(task) {
+  if (!task.can_complete || pendingTasks.has(task.id)) return;
+  if (task.require_photo) {
     openModal(`
-      <div style="font-weight:700;font-size:15px;margin-bottom:8px;">Фотоотчёт · ${esc(t.title)}</div>
-      <div class="field"><label>Эта задача закрывается только с фото.</label>
-      ${testMode ? `<div class="field"><label for="testPhoto">Выберите пробное фото</label>
-        <input id="testPhoto" type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif" /></div>
-        <div class="modal-actions"><button class="btn-secondary" onclick="closeModal()">Отмена</button>
-        <button class="btn-primary" onclick="submitTestPhoto(${t.id}, this)">Подтвердить</button></div>` :
-        `<div class="summary-stat-label">Пришлите фото в чат с ботом для проверки директором.</div>
-        <div class="modal-actions"><button class="btn-primary" onclick="closeModal()">Понятно</button></div>`}`);
+      <div class="section-title">Фотоотчёт · ${esc(task.title)}</div>
+      <form id="taskReportForm">
+        <div class="field"><label for="taskReportFile">Загрузите фото работы</label>
+          <input id="taskReportFile" type="file" accept="image/jpeg,image/png,image/webp" required>
+          <small>JPG, PNG или WebP, до 10 МБ</small>
+        </div>
+        <p id="taskReportMessage" role="status"></p>
+        <div class="modal-actions">
+          <button type="button" class="btn-secondary" onclick="closeModal()">Отмена</button>
+          <button type="submit" class="btn-primary">Отправить и завершить</button>
+        </div>
+      </form>`);
+    const form = document.getElementById("taskReportForm");
+    form.onsubmit = async event => {
+      event.preventDefault();
+      const input = form.querySelector("input");
+      const file = input.files[0];
+      const message = form.querySelector("[role=status]");
+      if (!file || file.size > 10 * 1024 * 1024) {
+        message.textContent = "Выберите фото размером до 10 МБ.";
+        return;
+      }
+      const button = form.querySelector("button[type=submit]");
+      button.disabled = true;
+      input.disabled = true;
+      message.textContent = "Отправляю фото…";
+      try {
+        await saveTask(task, async () => {
+          await api(`/api/tasks/${task.id}/report`, {
+            method: "POST", body: file,
+            headers: { "Content-Type": file.type || "application/octet-stream" },
+          });
+          if (form.isConnected) closeModal();
+        });
+      } catch (error) {
+        message.textContent = error.message;
+      } finally {
+        button.disabled = false;
+        input.disabled = false;
+      }
+    };
     return;
   }
   try {
-    await optimisticTask(t, {done:true,status:"done"}, () =>
-      api(`/api/tasks/${id}/status`, { method: "POST", body: JSON.stringify({ action: "done" }) }));
-    tg?.HapticFeedback?.notificationOccurred("success");
-  } catch (e) { showActionError(e); }
-}
-
-async function submitTestPhoto(id, button) {
-  const file = document.getElementById("testPhoto").files[0];
-  if (!file) return tg?.showAlert?.("Выберите пробное фото");
-  button.disabled = true;
-  try {
-    await api(`/api/tasks/${id}/test-photo`, {
-      method: "POST",
-      body: file,
-      headers: { "Content-Type": file.type || "application/octet-stream" },
+    await saveTask(task, async () => {
+      await api(`/api/tasks/${task.id}/status`, { method: "POST", body: JSON.stringify({ action: "done" }) });
+      if (state.openTask === task) closeModal();
     });
-    closeModal();
-    render();
-  } catch (e) {
-    tg?.showAlert?.(e.message);
-  } finally {
-    button.disabled = false;
-  }
+    tg?.HapticFeedback?.notificationOccurred("success");
+  } catch (error) { showActionError(error); }
 }
 
 // ── ВИД: Заказы ───────────────────────────────────────────
@@ -898,7 +922,7 @@ async function renderCalendar(version) {
 }
 
 function calendarTaskVisible(task) {
-  return matchesTaskRole(task) && !(task.template_id && task.done);
+  return matchesTaskRole(task) && !(state.calendarMode === "week" && task.template_id && task.done);
 }
 
 function calendarNavigation(label) {
@@ -1204,18 +1228,25 @@ function openTaskModal(id) {
 
 function taskDetailsButtons(task) {
   return `<div class="task-detail-links">
+    ${task.can_complete ? `<button class="btn-secondary" onclick="completeTask(state.openTask)">${task.require_photo ? "Загрузить фотоотчёт" : "Завершить задачу"}</button>` : ""}
+    ${task.has_report ? `<button class="btn-secondary" onclick="openTaskPhoto(${task.id}, true)">Фотоотчёт</button>` : ""}
     ${task.has_attachment ? `<button class="btn-secondary" onclick="openTaskPhoto(${task.id})">Фото задачи</button>` : ""}
     ${ME.role === "director" ? `<button class="btn-secondary" onclick="openTaskHistory(${task.id})">История изменений</button>` : ""}
   </div>`;
 }
 
-async function openTaskPhoto(id) {
+async function openTaskPhoto(id, report = false) {
+  const request = ++cardRequest;
   try {
     const prefix = testMode ? "/test" : "";
-    const response = await fetch(`${prefix}/api/tasks/${id}/attachment`, {headers: H});
+    ensureAccount();
+    const label = report ? "Фотоотчёт" : "Фото задачи";
+    const response = await fetch(`${prefix}/api/tasks/${id}/${report ? "report" : "attachment"}`, {headers: H, cache: "no-store"});
     if (!response.ok) throw new Error("Фото недоступно");
-    const url = URL.createObjectURL(await response.blob());
-    openModal(`<div class="section-title">Фото задачи</div><img id="taskAttachment" alt="Фото задачи" style="width:100%;max-height:60vh;object-fit:contain">
+    const blob = await response.blob();
+    if (request !== cardRequest) return;
+    const url = URL.createObjectURL(blob);
+    openModal(`<div class="section-title">${label}</div><img id="taskAttachment" alt="${label}" style="width:100%;max-height:60vh;object-fit:contain">
       <div class="modal-actions"><button class="btn-primary" onclick="closeModal()">Закрыть</button></div>`);
     const img = document.getElementById("taskAttachment");
     img.onload = img.onerror = () => URL.revokeObjectURL(url);
@@ -1287,41 +1318,24 @@ async function saveTaskEdit(id, explicitReminders) {
       assigned_to: document.getElementById("edTAssignee").value === "my" ? ME.id : document.getElementById("edTAssignee").value,
       visibility: document.getElementById("edTVis").value,
     };
-    const t = state.openTask;
-    const save = () => api(`/api/tasks/${id}`, { method:"PUT", body:JSON.stringify(payload) });
-    if (t && t.id === Number(id) && t.date !== payload.date) {
-      if (pendingTasks.has(t.id)) return;
-      const version = state.viewVersion;
-      closeModal();
-      try {
-        await optimisticTask(t, {date:payload.date, scheduled_time:payload.scheduled_time}, save);
-        if (state.tab !== "day" && state.viewVersion === version) render();
-      } catch (error) {
-        if (state.viewVersion === version && !document.getElementById("modalBackdrop")?.classList.contains("open")) openTaskModal(id);
-        throw error;
-      }
-    } else {
-      await save();
-      closeModal();
-      render();
-    }
+    const task = state.openTask;
+    if (!task || task.id !== Number(id) || pendingTasks.has(task.id)) return;
+    await saveTask(task, async () => {
+      await api(`/api/tasks/${id}`, { method: "PUT", body: JSON.stringify(payload) });
+      if (state.openTask === task) closeModal();
+    });
   } catch (e) { showActionError(e); }
 }
 
 async function moveTaskTomorrow(id) {
-  const t = state.openTask;
-  if (!t || t.id !== Number(id) || pendingTasks.has(t.id)) return;
-  const version = state.viewVersion;
-  closeModal();
+  const task = state.openTask;
+  if (!task || task.id !== Number(id) || pendingTasks.has(task.id)) return;
   try {
-    await optimisticTask(t, {date:addDays(t.date,1), status:"pending", done:false,
-                             carried:(t.carried || 0) + 1}, () =>
-      api(`/api/tasks/${id}`, { method: "PUT", body: JSON.stringify({ action:"move_tomorrow" }) }));
-    if (state.tab !== "day" && state.viewVersion === version) render();
-  } catch (e) {
-    if (state.viewVersion === version && !document.getElementById("modalBackdrop")?.classList.contains("open")) openTaskModal(id);
-    showActionError(e);
-  }
+    await saveTask(task, async () => {
+      await api(`/api/tasks/${id}`, { method: "PUT", body: JSON.stringify({ action: "move_tomorrow" }) });
+      if (state.openTask === task) closeModal();
+    });
+  } catch (e) { showActionError(e); }
 }
 
 function reminderFields(prefix, offsets = []) {
@@ -1872,7 +1886,10 @@ document.getElementById("bottomNav").addEventListener("click", e => {
   const btn = e.target.closest(".nav-btn");
   if (!btn) return;
   const nextTab = btn.dataset.tab;
-  if (nextTab === "day" && state.tab === "day") state.selectedDay = ME.today;
+  if (nextTab !== state.tab) {
+    resetTaskView();
+    state.role = "all";
+  } else if (nextTab === "day") state.selectedDay = ME.today;
   state.tab = nextTab;
   render();
 });
@@ -1881,7 +1898,7 @@ document.getElementById("modalBackdrop").addEventListener("click", e => {
 });
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && ME && ["day", "progress"].includes(state.tab)) {
+  if (!document.hidden && ME) {
     clearDataCache();
     render();
   }
@@ -1895,7 +1912,6 @@ document.addEventListener("visibilitychange", () => {
   document.getElementById("brand-title").textContent =
     "REN flowers · " + (ME.role === "director" && !ME.assistant_manager ? "Директор" : ME.name);
   state.ordersDay = state.calendarDay = state.selectedDay = ME.test_sample_date || ME.today;
-  if (ME.role !== "director") state.role = "florist";
   const params = new URLSearchParams(location.search);
   if (/^[0-9a-f-]{36}$/i.test(params.get("showcase") || "")) {
     state.tab = "showcase";

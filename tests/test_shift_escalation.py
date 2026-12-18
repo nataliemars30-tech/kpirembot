@@ -8,7 +8,9 @@ from unittest.mock import AsyncMock, patch
 os.environ.setdefault("BOT_TOKEN", "123456:local-check")
 os.environ.setdefault("DATABASE_URL", "postgresql://localhost/ren_test")
 
-from app.bot import shifts
+from app.bot import handlers, shifts
+from app.main import build_bot_app
+from telegram.ext import CallbackQueryHandler
 from app.utils import MSK
 
 WORKER = {"id": 3, "telegram_id": 103, "name": "Аня"}
@@ -17,6 +19,27 @@ DAY = "2026-12-19"
 
 
 class ShiftEscalationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_opening_button_acknowledges_before_loading_employee(self):
+        message = SimpleNamespace(reply_text=AsyncMock())
+        button = shifts.opening_button(WORKER["id"]).inline_keyboard[0][0]
+        query = SimpleNamespace(data=button.callback_data, message=message, answer=AsyncMock(),
+                                from_user=SimpleNamespace(id=WORKER["telegram_id"]))
+        update = SimpleNamespace(callback_query=query)
+
+        async def employee(_telegram_id):
+            query.answer.assert_awaited_once()
+            return WORKER
+
+        with patch.object(shifts.db, "get_user", side_effect=employee), \
+             patch.object(shifts, "start_open", AsyncMock()) as start_open:
+            await handlers.callback_handler(update, None)
+            start_open.assert_awaited_once_with(update, None)
+
+        app = build_bot_app()
+        callback_handlers = [handler for group in app.handlers.values() for handler in group
+                             if isinstance(handler, CallbackQueryHandler)]
+        self.assertEqual([handler.callback for handler in callback_handlers], [handlers.callback_handler])
+
     def test_opening_lateness_boundaries(self):
         for clock, kind in (((10, 5, 0), None), ((10, 5, 1), "light"),
                             ((10, 15, 0), "light"), ((10, 15, 1), "heavy"),

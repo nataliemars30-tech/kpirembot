@@ -163,7 +163,7 @@ CHECK_ALERT_INTERVAL = timedelta(minutes=5)
 
 def next_check_event(now, assembly_at, remind_at, deliveries):
     """Choose one check message, with the daily cap including morning and timed notices."""
-    if len(deliveries) >= MAX_CHECK_ALERTS:
+    if now.hour >= 19 or len(deliveries) >= MAX_CHECK_ALERTS:
         return None
     if not deliveries:
         return "morning"
@@ -204,7 +204,7 @@ async def notify_check_worker(bot, worker, director, row, now, subject, details,
         delivered = await _send_once(
             bot, worker["id"], day, prefix + event, worker["telegram_id"],
             notification("🌷 Проверьте позицию до 19:00", subject, details),
-            reply_markup=showcase_keyboard(item_id, "check"), parse_mode="HTML", photo=photo,
+            reply_markup=showcase_keyboard(item_id, "check"), parse_mode="HTML", photo=photo, fallback_without_photo=True,
         )
         count += int(delivered)
     if count < MAX_CHECK_ALERTS or not director or not director.get("telegram_id"):
@@ -213,7 +213,7 @@ async def notify_check_worker(bot, worker, director, row, now, subject, details,
         bot, worker["id"], day, prefix + "no-response-director", director["telegram_id"],
         notification("🚨 Витрина: 10 уведомлений без ответа",
                      f"{subject} · {worker['name']}", details),
-        parse_mode="HTML", photo=photo,
+        parse_mode="HTML", photo=photo, fallback_without_photo=True,
     )
     if delivered and director["telegram_id"] != worker["telegram_id"]:
         await _send_once(
@@ -258,14 +258,14 @@ async def notify(bot, now):
                 event_day = created.date().isoformat()
                 await _send_once(bot, worker["id"], event_day, f"showcase:{item_id}:{state}",
                                  worker["telegram_id"], notification(f"🌷 {label}", subject, details),
-                                 reply_markup=showcase_keyboard(item_id, state), parse_mode="HTML", photo=photo)
+                                 reply_markup=showcase_keyboard(item_id, state), parse_mode="HTML", photo=photo, fallback_without_photo=True)
         if director and director.get("telegram_id"):
             check_day = created.date() + timedelta(days=4)
             if now.date() == check_day:
                 await _send_once(bot, director["id"], day, f"showcase:{item_id}:director-check",
                                  director["telegram_id"],
-                                 notification("🌷 Не продано 5 дней", subject, details), parse_mode="HTML", photo=photo)
+                                 notification("🌷 Не продано 5 дней", subject, details), parse_mode="HTML", photo=photo, fallback_without_photo=True)
             if state == "dismantle":
                 await _send_once(bot, director["id"], created.date().isoformat(), f"showcase:{item_id}:director-final",
                                  director["telegram_id"],
-                                 notification("🚨 Обязательно разобрать", subject, details), parse_mode="HTML", photo=photo)
+                                 notification("🚨 Обязательно разобрать", subject, details), parse_mode="HTML", photo=photo, fallback_without_photo=True)

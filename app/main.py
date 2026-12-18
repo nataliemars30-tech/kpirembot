@@ -13,8 +13,7 @@ log = logging.getLogger(__name__)
 
 def build_bot_app() -> Application:
     from app import db
-    from app.bot import handlers as h
-    from app.bot import notification_pilot
+    from app.bot import handlers as h, notification_pilot
     from app.bot.test_workspace import open_test_app
     from app.bot import shifts
     from app.config import BOT_TOKEN
@@ -25,7 +24,6 @@ def build_bot_app() -> Application:
     app.add_handler(CommandHandler("menu", h.cmd_menu))
     app.add_handler(CommandHandler("florist", h.cmd_florist_profile))
     app.add_handler(CommandHandler("test_florist", h.cmd_test_florist))
-    app.add_handler(CallbackQueryHandler(notification_pilot.callback, pattern=r"^renpilot:[0-9a-f]{8}:(15|30|work|done)$"))
     app.add_handler(CommandHandler("test_app", open_test_app))
     app.add_handler(CommandHandler("test_notifications", notification_pilot.start))
     app.add_handler(CommandHandler("stop_test_notifications", notification_pilot.stop))

@@ -1,6 +1,9 @@
 """Atomically complete tasks and queue their director notification."""
 import logging
 from datetime import datetime
+from uuid import uuid4
+
+from telegram import InputFile
 
 from app import db
 from app.bot import keyboards
@@ -9,28 +12,57 @@ from app.utils import MSK
 
 log = logging.getLogger(__name__)
 
+DONE_STATUSES = ("done", "rated", "submitted", "ack")
+COMPLETABLE_STATUSES = ("pending", "in_hour", "waiting_photo")
+REPORT_EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
 
-async def complete(task, actor, *, photo=None, submitted=False, rating_buttons=False, notify=True):
+
+def can_complete(task):
+    return not task.get("rollover_missed") and task["status"] in COMPLETABLE_STATUSES
+
+
+async def change_open_status(task, status):
+    if not can_complete(task):
+        return False
+    async with db.pool().acquire() as conn:
+        return bool(await conn.fetchval("""
+            UPDATE tasks SET status=$5
+            WHERE id=$1 AND NOT rollover_missed AND status=$2 AND date=$3
+              AND assigned_to IS NOT DISTINCT FROM $4::integer
+            RETURNING id
+        """, task["id"], task["status"], task["date"], task["assigned_to"], status))
+
+
+async def complete(task, actor, *, photo=None, report=None, submitted=False, rating_buttons=False, notify=True):
+    if not can_complete(task):
+        return False
     now = datetime.now(MSK)
+    report_id = uuid4() if report else None
     async with db.pool().acquire() as conn, conn.transaction():
+        if report:
+            await conn.execute("INSERT INTO task_attachments (id,media_type,content) VALUES ($1,$2,$3)",
+                               report_id, *report)
         updated = await conn.fetchrow("""
-            UPDATE tasks SET status=$2,submitted_at=$3,photo_file_id=COALESCE($4, photo_file_id)
+            UPDATE tasks SET status=$2,submitted_at=$3,photo_file_id=COALESCE($4, photo_file_id),
+                             report_attachment_id=COALESCE($8,report_attachment_id)
             WHERE id=$1 AND NOT rollover_missed AND status=$5 AND date=$6
-                AND status NOT IN ('done', 'submitted', 'rated', 'cancelled')
                 AND assigned_to IS NOT DISTINCT FROM $7::integer
-                AND ($4::text IS NOT NULL OR coalesce(require_photo,0)=0)
+                AND ($4::text IS NOT NULL OR $8::uuid IS NOT NULL OR coalesce(require_photo,0)=0)
+                AND ($8::uuid IS NULL OR coalesce(require_photo,0)<>0)
             RETURNING id,title,type
         """, task["id"], "submitted" if submitted else "done", now.isoformat(), photo,
-            task["status"], task["date"], task["assigned_to"])
+            task["status"], task["date"], task["assigned_to"], report_id)
         if not updated:
+            if report_id:
+                await conn.execute("DELETE FROM task_attachments WHERE id=$1", report_id)
             return False
         if notify:
             from app.kpi import TASK_LABELS
             await conn.execute("""
-                INSERT INTO task_completion_delivery(task_id,title,actor_name,completed_at,photo_id,rating_buttons)
-                VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(task_id) DO NOTHING
+                INSERT INTO task_completion_delivery(task_id,title,actor_name,completed_at,photo_id,rating_buttons,report_attachment_id)
+                VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(task_id) DO NOTHING
             """, updated["id"], updated["title"] or TASK_LABELS.get(updated["type"], "Задача"),
-                actor["name"], now, photo, rating_buttons)
+                actor["name"], now, photo, rating_buttons, report_id)
     return True
 
 
@@ -53,6 +85,13 @@ async def deliver(bot):
                 if row["photo_id"]:
                     message = await bot.send_photo(director["telegram_id"], photo=row["photo_id"],
                                                    caption=text, parse_mode="HTML", reply_markup=markup)
+                elif row.get("report_attachment_id"):
+                    attachment = await conn.fetchrow(
+                        "SELECT media_type,content FROM task_attachments WHERE id=$1", row["report_attachment_id"])
+                    extension = REPORT_EXTENSIONS[attachment["media_type"]]
+                    document = InputFile(attachment["content"], filename=f"photo.{extension}")
+                    message = await bot.send_document(director["telegram_id"], document=document,
+                                                      caption=text, parse_mode="HTML", reply_markup=markup)
                 else:
                     message = await bot.send_message(director["telegram_id"], text, parse_mode="HTML", reply_markup=markup)
             except Exception:

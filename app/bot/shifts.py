@@ -3,6 +3,7 @@ import logging
 from datetime import datetime, time
 from html import escape
 
+from telegram.error import BadRequest
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, WebAppInfo
 
 from app import db
@@ -112,6 +113,7 @@ async def start_open(update, context):
         return
     worker = await employee(update)
     if not worker:
+        await reply(update.effective_message, "🔒 Действие недоступно", "Проверьте привязку профиля через /start.")
         return
     if not await on_duty(worker, today()):
         await reply(update.effective_message, "🌿 Сегодня выходной", "В графике нет вашей смены.")
@@ -131,6 +133,7 @@ async def start_close(update, context):
         return
     worker = await employee(update)
     if not worker:
+        await reply(update.effective_message, "🔒 Действие недоступно", "Проверьте привязку профиля через /start.")
         return
     existing = await pending_report(worker["id"])
     if existing is None and not await on_duty(worker, today()):
@@ -310,7 +313,7 @@ async def notify(bot, kind, day):
                                    worker_id, day, kind)
 
 
-async def _send_once(bot, worker_id, day, kind, telegram_id, message, **kwargs):
+async def _send_once(bot, worker_id, day, kind, telegram_id, message, *, fallback_without_photo=False, **kwargs):
     async with db.pool().acquire() as conn:
         claimed = await conn.fetchval(
             """INSERT INTO shift_notifications(user_id,date,kind) VALUES($1,$2,$3)
@@ -322,7 +325,13 @@ async def _send_once(bot, worker_id, day, kind, telegram_id, message, **kwargs):
             message = escape(message)
             kwargs["parse_mode"] = "HTML"
         if photo := kwargs.pop("photo", None):
-            await bot.send_photo(telegram_id, photo=photo, caption=message, **kwargs)
+            try:
+                await bot.send_photo(telegram_id, photo=photo, caption=message, **kwargs)
+            except BadRequest:
+                if not fallback_without_photo:
+                    raise
+                log.warning("Photo rejected for alert %s, sending text", kind)
+                await bot.send_message(telegram_id, message, **kwargs)
         else:
             await bot.send_message(telegram_id, message, **kwargs)
         return True

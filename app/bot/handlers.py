@@ -5,6 +5,7 @@ import re
 from datetime import date as _date, datetime, timedelta
 
 from telegram import BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
 from app import db
@@ -63,18 +64,34 @@ async def send_to_director(bot, text, reply_markup=None, photo=None, parse_mode=
                                   parse_mode=parse_mode)
 
 
-async def safe_edit(q, text, parse_mode=None):
+async def edit_callback_message(q, method, text, **kwargs):
+    if kwargs.get("parse_mode") is None:
+        text = escape(text)
+        kwargs["parse_mode"] = "HTML"
     try:
-        if q.message.photo:
-            await q.message.edit_caption(caption=text, reply_markup=None, parse_mode=parse_mode)
+        if method == "edit_caption":
+            await q.message.edit_caption(caption=text, **kwargs)
         else:
-            await q.message.edit_text(text, reply_markup=None, parse_mode=parse_mode)
-    except Exception as e:
-        log.error(e)
-        try:
-            await q.message.reply_text(text, parse_mode=parse_mode)
-        except Exception as e2:
-            log.error(e2)
+            await q.message.edit_text(text, **kwargs)
+    except TelegramError as error:
+        if isinstance(error, BadRequest) and "message is not modified" in str(error).lower():
+            return
+        log.warning("Callback message edit rejected: %s", error)
+        markup = kwargs.get("reply_markup")
+        if isinstance(markup, InlineKeyboardMarkup):
+            await q.message.reply_text(text, **kwargs)
+        else:
+            await q.message.reply_text(text, parse_mode=kwargs.get("parse_mode"))
+
+
+async def safe_edit(q, text, parse_mode=None):
+    has_media = getattr(q.message, "photo", None) or getattr(q.message, "document", None)
+    method = "edit_caption" if has_media else "edit_text"
+    await edit_callback_message(q, method, text, reply_markup=None, parse_mode=parse_mode)
+
+
+async def unavailable_callback(q):
+    await q.message.reply_text("<i>Действие недоступно или кнопка устарела.</i>", parse_mode="HTML")
 
 
 async def set_user_commands(bot, telegram_id: int, role: str):
@@ -233,10 +250,10 @@ async def cmd_test_florist(update, ctx):
 async def staff_callback(update, ctx, user):
     q = update.callback_query
     if not private_chat(update):
-        return
+        return await unavailable_callback(q)
     _, action, key, *extra = q.data.split(":")
     if key not in STAFF_NAMES:
-        return
+        return await unavailable_callback(q)
     name = STAFF_NAMES[key]
     tid = update.effective_user.id
     if action == "test":
@@ -272,7 +289,7 @@ async def staff_callback(update, ctx, user):
                         parse_mode="HTML")
         return
     if action not in ("approve", "decline") or not user or user["role"] != "director" or len(extra) != 2:
-        return
+        return await unavailable_callback(q)
     target, nonce = int(extra[0]), extra[1]
     result = await confirm_staff_signup(target, key, nonce, action == "approve")
     if result != "Привязка подтверждена.":
@@ -363,8 +380,41 @@ async def send_missed_tasks(bot, user, now_time_str):
 
 async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    try:
+        await q.answer()
+    except TelegramError:
+        log.warning("Could not acknowledge callback", exc_info=True)
+    if not q.message:
+        return
+    try:
+        await dispatch_callback(update, ctx)
+    except BadRequest as error:
+        if "message is not modified" not in str(error).lower():
+            log.warning("Callback rejected by Telegram: %s", error)
+            await report_callback_failure(q)
+    except Exception:
+        log.exception("Callback processing failed")
+        await report_callback_failure(q)
+
+
+async def report_callback_failure(q):
+    try:
+        await q.message.reply_text(
+            "<i>Действие не удалось завершить. Откройте актуальный список и проверьте состояние.</i>",
+            parse_mode="HTML",
+        )
+    except TelegramError:
+        log.warning("Could not display callback error", exc_info=True)
+
+
+async def dispatch_callback(update, ctx):
+    q = update.callback_query
     data = q.data
+    if not isinstance(data, str):
+        return await unavailable_callback(q)
+    if re.fullmatch(r"renpilot:[0-9a-f]{8}:(15|30|work|done)", data):
+        from app.bot import notification_pilot
+        return await notification_pilot.callback(update, ctx, acknowledged=True)
     user = await db.get_user(q.from_user.id)
 
     if data.startswith("staff:"):
@@ -379,7 +429,7 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         _, action, raw_id = data.split(":", 2)
         shipment_id = UUID(raw_id)
         if not user or not user.get("active"):
-            return
+            return await unavailable_callback(q)
         if action == "remind":
             await q.message.reply_text("⏱ <b>Когда напомнить?</b>", parse_mode="HTML",
                                        reply_markup=showcase_reminder_keyboard(shipment_id))
@@ -396,7 +446,6 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             ctx.user_data["showcase_pending_action"] = (raw_id, action)
             await q.message.reply_text("<b>Причина непродажи</b>\n<i>Ответьте текстом.</i>", parse_mode="HTML")
         else:
-            from html import escape
             try:
                 minutes = {"remind15": 15, "remind30": 30, "remind60": 60}.get(action)
                 await apply_action(shipment_id, {"action": "remind", "minutes": minutes} if minutes else {"action": action}, user["id"])
@@ -413,11 +462,13 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if user and task and task["assigned_to"] == user["id"] and task["status"] == "pending" and not task.get("rollover_missed"):
             await db.update_task(task_id, ack_at=now_iso())
             await safe_edit(q, f"Принято · {task['title']}")
+        else:
+            await unavailable_callback(q)
         return
 
     if data.startswith(("longapprove:", "longdecline:")):
         if not user or user["role"] != "director":
-            return
+            return await unavailable_callback(q)
         from app.bot import long_tasks
         action, raw_id = data.split(":")
         task_id = int(raw_id)
@@ -446,20 +497,22 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("mtask_"):
         task = await db.get_task(int(data.rsplit(":", 1)[-1]))
-        if not user or not task or (user["role"] != "director" and task["assigned_to"] != user["id"]):
-            return
-        if task["status"] not in ("pending", "in_hour") or task["date"] != today():
+        if not user or not user.get("active", True) or not task or (task["assigned_to"] != user["id"] and not await is_manager(user)):
+            return await unavailable_callback(q)
+        if not task_completion.can_complete(task) or task["date"] != today():
             await q.message.reply_text("Это уведомление больше не актуально.")
             return
         if data.startswith(("mtask_ask_move:", "mtask_cannot_finish:")):
             if (task.get("duration_min") or 0) < 120:
-                return
+                return await unavailable_callback(q)
             from app.bot import long_tasks
             if data.startswith("mtask_cannot_finish:"):
                 moved = await long_tasks.move(task["id"], approved=False, expected_date=task["date"],
                                               employee_id=task["assigned_to"])
                 if moved:
                     await safe_edit(q, "Невыполнение учтено. Задача перенесена на завтра.")
+                else:
+                    await unavailable_callback(q)
                 return
             director = await db.get_director()
             if not director or not director.get("telegram_id"):
@@ -507,6 +560,8 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         elif action == "confirm":
             if await db.confirm_new_order(order["id"]):
                 await safe_edit(q, "Заказ согласован.")
+            else:
+                await unavailable_callback(q)
         elif action == "manual":
             ctx.user_data["order_approval_time"] = order["id"]
             await q.message.reply_text("Во сколько напомнить? Напишите время в формате ЧЧ:ММ.")
@@ -524,32 +579,36 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if data.startswith("shift:"):
         if user and user["id"] == int(data.split(":")[1]):
             await shifts.start_open(update, ctx)
+        else:
+            await unavailable_callback(q)
 
     elif data.startswith("task_done:"):
         _, task_id, task_type = data.split(":")
         task_id = int(task_id)
         task = await db.get_task(task_id)
         if not task or task["status"] in ("done", "rated", "submitted"):
-            return
+            return await unavailable_callback(q)
         if not user or task["assigned_to"] != user["id"]:
-            return
+            return await unavailable_callback(q)
         if task_type == "flowwow_copy":
             if await task_completion.complete(task, user, submitted=True):
-                await q.message.edit_text("✅ Букеты скопированы на Flowwow.", reply_markup=None)
+                await edit_callback_message(q, "edit_text", "✅ Букеты скопированы на Flowwow.", reply_markup=None)
         else:
-            await db.update_task(task_id, status="waiting_photo")
-            await q.message.edit_text("Отлично! Пришли фото.", reply_markup=None)
+            if not await task_completion.change_open_status(task, "waiting_photo"):
+                return await unavailable_callback(q)
             ctx.user_data["pending_task_id"] = task_id
             ctx.user_data["pending_task_type"] = task_type
+            await edit_callback_message(q, "edit_text", "Отлично! Пришли фото.", reply_markup=None)
 
     elif data.startswith("task_hour:"):
         _, task_id, task_type = data.split(":")
         task_id = int(task_id)
         task = await db.get_task(task_id)
-        if not task:
-            return
+        if (not user or not task or task["assigned_to"] != user["id"]
+                or task["status"] not in ("pending", "in_hour") or task.get("rollover_missed")):
+            return await unavailable_callback(q)
         await db.update_task(task_id, status="in_hour", in_hour_at=now_iso())
-        await q.message.edit_text("Хорошо! Напомню через час.")
+        await edit_callback_message(q, "edit_text", "Хорошо! Напомню через час.")
         u = await db.get_user_by_id(task["assigned_to"])
         label = TASK_LABELS.get(task_type, task_type)
         await send_to_director(ctx.bot,
@@ -568,24 +627,23 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("task_no:"):
         _, task_id, task_type = data.split(":")
-        await db.update_task(int(task_id), status="no")
-        await q.message.edit_text("Понятно. Напиши причину:")
+        task = await db.get_task(int(task_id))
+        if (not user or not task or task["assigned_to"] != user["id"]
+                or task["status"] not in ("pending", "in_hour") or task.get("rollover_missed")):
+            return await unavailable_callback(q)
+        if not await task_completion.change_open_status(task, "no"):
+            return await unavailable_callback(q)
+        await edit_callback_message(q, "edit_text", "Понятно. Напиши причину:")
         ctx.user_data["reason_task_id"] = int(task_id)
 
     elif data.startswith("rate:"):
         _, rating, task_id = data.split(":")
         rating, task_id = int(rating), int(task_id)
         if not await is_director(q.from_user.id):
-            return
+            return await unavailable_callback(q)
         await db.update_task(task_id, rating=rating, status="rated", rated_at=now_iso())
         txt = f"\n\nОценка: {RATING_LABELS[rating]}"
-        try:
-            await q.message.edit_caption(caption=(q.message.caption or "") + txt, reply_markup=None)
-        except Exception:
-            try:
-                await q.message.edit_text((q.message.text or "") + txt, reply_markup=None)
-            except Exception:
-                pass
+        await safe_edit(q, (q.message.caption or q.message.text or "") + txt)
         task = await db.get_task(task_id)
         if task:
             fl = await db.get_user_by_id(task["assigned_to"])
@@ -597,16 +655,10 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         _, rating, bouquet_id = data.split(":")
         rating, bouquet_id = int(rating), int(bouquet_id)
         if not await is_director(q.from_user.id):
-            return
+            return await unavailable_callback(q)
         await db.update_bouquet(bouquet_id, director_rating=rating)
         txt = f"\n\nОценка: {RATING_LABELS[rating]}"
-        try:
-            await q.message.edit_caption(caption=(q.message.caption or "") + txt, reply_markup=None)
-        except Exception:
-            try:
-                await q.message.edit_text((q.message.text or "") + txt, reply_markup=None)
-            except Exception:
-                pass
+        await safe_edit(q, (q.message.caption or q.message.text or "") + txt)
         bouquet = await db.get_bouquet(bouquet_id)
         if bouquet:
             fl = await db.get_user_by_id(bouquet["florist_id"])
@@ -646,7 +698,7 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         bouquet_id = int(data.split(":")[1])
         bouquet = await db.get_bouquet(bouquet_id)
         if not bouquet:
-            return
+            return await unavailable_callback(q)
         await db.update_bouquet(bouquet_id, status="disassembled", disassembled_at=now_iso())
         await safe_edit(q, f"🗑 Букет #{bouquet_id} разобран — цветы пойдут в новый букет.")
         fl = await db.get_user_by_id(bouquet["florist_id"])
@@ -657,7 +709,7 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         bouquet_id = int(data.split(":")[1])
         bouquet = await db.get_bouquet(bouquet_id)
         if not bouquet:
-            return
+            return await unavailable_callback(q)
         ctx.user_data["reassemble_bouquet_id"] = bouquet_id
         await safe_edit(q,
             f"🔄 Букет #{bouquet_id} пересобран!\n"
@@ -683,16 +735,10 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         _, rating, composition_id = data.split(":")
         rating, composition_id = int(rating), int(composition_id)
         if not await is_director(q.from_user.id):
-            return
+            return await unavailable_callback(q)
         await db.update_composition(composition_id, director_rating=rating)
         txt = f"\n\nОценка: {RATING_LABELS[rating]}"
-        try:
-            await q.message.edit_caption(caption=(q.message.caption or "") + txt, reply_markup=None)
-        except Exception:
-            try:
-                await q.message.edit_text((q.message.text or "") + txt, reply_markup=None)
-            except Exception:
-                pass
+        await safe_edit(q, (q.message.caption or q.message.text or "") + txt)
         composition = await db.get_composition(composition_id)
         if composition:
             fl = await db.get_user_by_id(composition["florist_id"])
@@ -732,7 +778,7 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         composition_id = int(data.split(":")[1])
         composition = await db.get_composition(composition_id)
         if not composition:
-            return
+            return await unavailable_callback(q)
         await db.update_composition(composition_id, status="disassembled", disassembled_at=now_iso())
         await safe_edit(q, f"🗑 Композиция #{composition_id} разобрана — материалы пойдут в новую работу.")
         fl = await db.get_user_by_id(composition["florist_id"])
@@ -743,7 +789,7 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         composition_id = int(data.split(":")[1])
         composition = await db.get_composition(composition_id)
         if not composition:
-            return
+            return await unavailable_callback(q)
         ctx.user_data["reassemble_composition_id"] = composition_id
         await safe_edit(q,
             f"🔄 Композиция #{composition_id} пересобрана!\n"
@@ -758,7 +804,7 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("ttarget:"):
         if not await is_director(q.from_user.id):
-            return
+            return await unavailable_callback(q)
         target = data.split(":")[1]
         ctx.user_data["new_task_target"] = "shift" if target == "shift" else int(target)
         if target != "shift":
@@ -773,10 +819,10 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                         days.append(d[8:] + "." + d[5:7])
                 hint = f"График {fl['name']}: " + (", ".join(days[:6]) if days else "смен не запланировано") \
                     + ("" if await shifts.on_duty(fl, today()) else " ⚠️ сегодня выходной")
-                await q.message.edit_text(f"Кому: {fl['name']}\n{hint}\n\nКакой вид задачи?",
+                await edit_callback_message(q, "edit_text", f"Кому: {fl['name']}\n{hint}\n\nКакой вид задачи?",
                                           reply_markup=kb.task_kind_kb(is_director=True))
                 return
-        await q.message.edit_text("Кому: 👥 кто в смене по «Графику REN»\n\nКакой вид задачи?",
+        await edit_callback_message(q, "edit_text", "Кому: 👥 кто в смене по «Графику REN»\n\nКакой вид задачи?",
                                   reply_markup=kb.task_kind_kb(is_director=True))
 
     elif data.startswith("tkind:"):
@@ -789,53 +835,53 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 if u:
                     ctx.user_data["new_task_target"] = u["id"]
             ctx.user_data["new_task_step"] = "text"
-            await q.message.edit_text("Опиши задачу (можно списком через перенос строки):", reply_markup=None)
+            await edit_callback_message(q, "edit_text", "Опиши задачу (можно списком через перенос строки):", reply_markup=None)
         elif kind == "standard":
             ctx.user_data["new_std_step"] = "title"
-            await q.message.edit_text("🔄 Стандарт — постоянная задача по расписанию.\n\nНазови её (например: «Замена воды»):",
+            await edit_callback_message(q, "edit_text", "🔄 Стандарт — постоянная задача по расписанию.\n\nНазови её (например: «Замена воды»):",
                                       reply_markup=None)
         elif kind == "adhoc":
             ctx.user_data["new_adhoc"] = True
-            await q.message.edit_text("⚡ Опиши, что уже сделано (начислются баллы за внеплановую):", reply_markup=None)
+            await edit_callback_message(q, "edit_text", "⚡ Опиши, что уже сделано (начислются баллы за внеплановую):", reply_markup=None)
 
     elif data.startswith("tstdcat:"):
         ctx.user_data["new_std_category"] = data.split(":")[1]
         ctx.user_data["new_std_step"] = "recurrence"
-        await q.message.edit_text("Как повторяется стандарт?", reply_markup=kb.std_recurrence_kb())
+        await edit_callback_message(q, "edit_text", "Как повторяется стандарт?", reply_markup=kb.std_recurrence_kb())
 
     elif data.startswith("trec:"):
         rec = data.split(":")[1]
         ctx.user_data["new_std_recurrence"] = rec
         if rec == "daily":
             ctx.user_data["new_std_step"] = "time"
-            await q.message.edit_text("🔄 Каждая смена\n\nВо сколько напоминать? Формат ЧЧ:ММ (например 12:00)",
+            await edit_callback_message(q, "edit_text", "🔄 Каждая смена\n\nВо сколько напоминать? Формат ЧЧ:ММ (например 12:00)",
                                       reply_markup=None)
         elif rec == "interval":
             ctx.user_data["new_std_step"] = "interval_days"
-            await q.message.edit_text("🔁 Каждые N дней\n\nВведи интервал, например: 3\n(или диапазон «3-5» — система возьмёт середину)",
+            await edit_callback_message(q, "edit_text", "🔁 Каждые N дней\n\nВведи интервал, например: 3\n(или диапазон «3-5» — система возьмёт середину)",
                                       reply_markup=None)
         elif rec == "monthdays":
             ctx.user_data["new_std_step"] = "monthdays"
-            await q.message.edit_text("📅 Числа месяца\n\nВведи через запятую, например: 1, 15", reply_markup=None)
+            await edit_callback_message(q, "edit_text", "📅 Числа месяца\n\nВведи через запятую, например: 1, 15", reply_markup=None)
         elif rec == "weekdays":
             ctx.user_data["new_std_step"] = "weekdays"
-            await q.message.edit_text("📆 Дни недели\n\nВведи через запятую, например: пн, чт\n(пн вт ср чт пт сб вс)",
+            await edit_callback_message(q, "edit_text", "📆 Дни недели\n\nВведи через запятую, например: пн, чт\n(пн вт ср чт пт сб вс)",
                                       reply_markup=None)
 
     elif data.startswith("tstdpts:"):
         ctx.user_data["new_std_points"] = int(data.split(":")[1])
         ctx.user_data["new_std_step"] = "photo"
-        await q.message.edit_text("Нужно ли фото-подтверждение при выполнении?", reply_markup=kb.task_photo_confirm_kb())
+        await edit_callback_message(q, "edit_text", "Нужно ли фото-подтверждение при выполнении?", reply_markup=kb.task_photo_confirm_kb())
 
     elif data.startswith("idea:"):
         if not await is_director(q.from_user.id):
-            return
+            return await unavailable_callback(q)
         _, action, idea_id = data.split(":")
         idea = None
         async with db.pool().acquire() as conn:
             idea = db.row_to_dict(await conn.fetchrow("SELECT * FROM kaizen_ideas WHERE id = $1", int(idea_id)))
         if not idea:
-            return
+            return await unavailable_callback(q)
         if action == "accept":
             await db.update_idea(idea["id"], status="accepted")
             await safe_edit(q, f"✅ Принято · +{idea.get('points', 2)} б.")
@@ -855,20 +901,20 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("tflorist:"):
         if not await is_director(q.from_user.id):
-            return
+            return await unavailable_callback(q)
         florist_id = int(data.split(":")[1])
         director = await db.get_user(q.from_user.id)
         fl = await db.get_user_by_id(florist_id)
         ctx.user_data["new_task_assigned_to"] = florist_id
         ctx.user_data["new_task_created_by"] = director["id"] if director else None
         ctx.user_data["new_task_step"] = "text"
-        await q.message.edit_text(f"Опиши задачу для {fl['name'] if fl else 'флориста'}:", reply_markup=None)
+        await edit_callback_message(q, "edit_text", f"Опиши задачу для {fl['name'] if fl else 'флориста'}:", reply_markup=None)
 
     elif data.startswith("tdiff:"):
         level = data.split(":")[1]
         ctx.user_data["new_task_difficulty"] = level
         ctx.user_data["new_task_step"] = "mandatory"
-        await q.message.edit_text(
+        await edit_callback_message(q, "edit_text",
             f"{TASK_DIFFICULTY_LABELS.get(level, level)}\n\n"
             "Обязательно выполнить день в день?\n"
             "Если да — и задача не будет сделана, это минус в KPI, и она автоматически перенесётся на следующий день.",
@@ -878,7 +924,7 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         mandatory = data.split(":")[1] == "yes"
         ctx.user_data["new_task_mandatory"] = mandatory
         ctx.user_data["new_task_step"] = "photo_confirm"
-        await q.message.edit_text("Нужно ли фото-подтверждение когда задача выполнена?",
+        await edit_callback_message(q, "edit_text", "Нужно ли фото-подтверждение когда задача выполнена?",
                                   reply_markup=kb.task_photo_confirm_kb())
 
     elif data.startswith("tphoto:"):
@@ -890,7 +936,7 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         ctx.user_data["new_task_require_photo"] = require_photo
         ctx.user_data["new_task_step"] = "date"
-        await q.message.edit_text(
+        await edit_callback_message(q, "edit_text",
             "На какую дату?\nВыбери кнопку или напиши дату сама (например 05.07 или 05.07.2026):",
             reply_markup=kb.task_date_kb())
 
@@ -899,7 +945,7 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         task_date = today() if choice == "today" else (_date.today() + timedelta(days=1)).isoformat()
         ctx.user_data["new_task_date"] = task_date
         ctx.user_data["new_task_step"] = "time"
-        await q.message.edit_text(
+        await edit_callback_message(q, "edit_text",
             f"Дата: {task_date}\n\n"
             "Во сколько напомнить? Формат ЧЧ:ММ (например 16:30)\n"
             "Или напиши «сейчас» для немедленной отправки.",
@@ -909,7 +955,7 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         task_id = int(data.split(":")[1])
         task = await db.get_task(task_id)
         if not task:
-            return
+            return await unavailable_callback(q)
         await safe_edit(q, f"👍 Принято — «{task.get('title') or '—'}»")
         await db.update_task(task_id, ack_at=now_iso())
         fl = await db.get_user_by_id(task["assigned_to"])
@@ -920,6 +966,9 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         task_id = int(data.split(":")[1])
         task = await db.get_task(task_id)
         if not task or task["status"] in ("done", "rated"):
+            return await unavailable_callback(q)
+        if task.get("require_photo"):
+            await q.message.reply_text("<i>Для этой задачи нужен фотоотчёт. Выберите «Готово с фото».</i>", parse_mode="HTML")
             return
         if not await task_completion.complete(task, user, rating_buttons=True):
             await safe_edit(q, "Задача уже изменилась. Открой её заново.")
@@ -930,17 +979,19 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         task_id = int(data.split(":")[1])
         task = await db.get_task(task_id)
         if not task or task["status"] in ("done", "rated"):
-            return
-        await db.update_task(task_id, status="waiting_photo")
-        await safe_edit(q, f"📷 Пришли фото выполненной задачи «{task.get('title') or '—'}»:")
+            return await unavailable_callback(q)
+        if not task.get("require_photo") or not await task_completion.change_open_status(task, "waiting_photo"):
+            return await unavailable_callback(q)
         ctx.user_data["pending_custom_task_id"] = task_id
+        await safe_edit(q, f"📷 Пришли фото выполненной задачи «{task.get('title') or '—'}»:")
 
     elif data.startswith("mtask_no:"):
         task_id = int(data.split(":")[1])
         task = await db.get_task(task_id)
         if not task:
-            return
-        await db.update_task(task_id, status="no")
+            return await unavailable_callback(q)
+        if not await task_completion.change_open_status(task, "no"):
+            return await unavailable_callback(q)
         await safe_edit(q, "Понятно. Напиши причину — почему не получилось:")
         ctx.user_data["reason_task_id"] = task_id
         fl = await db.get_user_by_id(task["assigned_to"])
@@ -953,7 +1004,7 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         minutes, task_id = int(minutes), int(task_id)
         task = await db.get_task(task_id)
         if not task:
-            return
+            return await unavailable_callback(q)
         remind_at = datetime.now(MSK) + timedelta(minutes=minutes)
         if minutes not in (15, 30, 60) or remind_at.date().isoformat() != task["date"]:
             await q.message.reply_text("Выберите время напоминания в пределах дня задачи.")
@@ -970,14 +1021,14 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         task_id = int(data.split(":")[1])
         task = await db.get_task(task_id)
         if not task:
-            return
+            return await unavailable_callback(q)
         actor = await db.get_user(q.from_user.id)
         if not actor or (actor["role"] != "director" and task["assigned_to"] != actor["id"]):
-            return
+            return await unavailable_callback(q)
         await db.update_task(task_id, ack_at=now_iso())
         limit = db.task_move_limit(task)
         if limit is not None and (task.get("carried") or 0) >= limit:
-            await q.answer("Лимит переносов исчерпан", show_alert=True)
+            await q.message.reply_text("<i>Лимит переносов исчерпан.</i>", parse_mode="HTML")
             return
         new_date = (_date.fromisoformat(task["date"]) + timedelta(days=1)).isoformat()
         ctx.user_data["move_task_id"] = task_id
@@ -991,10 +1042,10 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         _, rating, task_id = data.split(":")
         task_id = int(task_id)
         if not await is_director(q.from_user.id):
-            return
+            return await unavailable_callback(q)
         task = await db.get_task(task_id)
         if not task:
-            return
+            return await unavailable_callback(q)
         await db.update_task(task_id, reason_rating=rating)
         fl = await db.get_user_by_id(task["assigned_to"])
         if rating == "bad":
@@ -1026,7 +1077,7 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         task_id = int(data.split(":")[1])
         task = await db.get_task(task_id)
         if not task:
-            return
+            return await unavailable_callback(q)
         fl = await db.get_user_by_id(task["assigned_to"])
         if fl:
             label = task.get("title") or TASK_LABELS.get(task["type"], task["type"])
@@ -1043,7 +1094,7 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         _, rating, florist_id, date_str = data.split(":")
         florist_id = int(florist_id)
         if not await is_director(q.from_user.id):
-            return
+            return await unavailable_callback(q)
         fl = await db.get_user_by_id(florist_id)
         messages = {
             "fire": "🔥 Директор оценила твою смену — Огонь! Так держать!",
@@ -1063,22 +1114,27 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         parts = data.split(":")
         action = parts[1]
         task_id = int(parts[2])
-        director = await db.get_director()
+        task = await db.get_task(task_id)
+        if (not user or not task or task["assigned_to"] != user["id"]
+                or task["status"] not in ("pending", "in_hour") or task.get("rollover_missed")):
+            return await unavailable_callback(q)
         if action == "done":
-            task = await db.get_task(task_id)
-            if task and user and task["assigned_to"] == user["id"] and task["status"] in ("pending", "in_hour"):
-                if await task_completion.complete(task, user, submitted=True):
-                    await q.message.edit_text("✅ Букеты скопированы на Flowwow.", reply_markup=None)
+            if await task_completion.complete(task, user, submitted=True):
+                await safe_edit(q, "✅ Букеты скопированы на Flowwow.")
+            else:
+                await unavailable_callback(q)
         elif action == "later":
             snooze_until = (datetime.now(MSK) + timedelta(minutes=15)).strftime("%H:%M")
             await db.update_task(task_id, snoozed_until=snooze_until, sent_at=None)
-            await q.message.edit_text(f"⏰ Напомню в {snooze_until}.", reply_markup=None)
+            await edit_callback_message(q, "edit_text", f"⏰ Напомню в {snooze_until}.", reply_markup=None)
         elif action == "no":
-            await db.update_task(task_id, status="missed", no_reason="Не скопировала")
-            await q.message.edit_text("Понятно. Директор получит уведомление.", reply_markup=None)
-            if director:
-                await ctx.bot.send_message(director["telegram_id"],
-                    f"❌ {user['name'] if user else '—'} не скопировала букеты на Flowwow (11:00)")
+            if not await task_completion.change_open_status(task, "missed"):
+                return await unavailable_callback(q)
+            await db.update_task(task_id, no_reason="Не скопировала")
+            await edit_callback_message(q, "edit_text", "Понятно. Директор получит уведомление.", reply_markup=None)
+            await send_to_director(ctx.bot, f"❌ {user['name']} не скопировала букеты на Flowwow (11:00)")
+        else:
+            await unavailable_callback(q)
 
     elif data.startswith("shortage:"):
         parts = data.split(":")
@@ -1088,17 +1144,17 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         director = await db.get_director()
         active_count = await db.count_active_bouquets()
         if action == "done":
-            await q.message.edit_text(f"Отлично! Букеты собраны. На витрине: {active_count}", reply_markup=None)
+            await edit_callback_message(q, "edit_text", f"Отлично! Букеты собраны. На витрине: {active_count}", reply_markup=None)
             if director:
                 await ctx.bot.send_message(director["telegram_id"],
                     f"✅ {fl['name']} собрала букеты — на витрине {active_count}")
         elif action == "hour":
-            await q.message.edit_text("Хорошо! Напомню через час.", reply_markup=None)
+            await edit_callback_message(q, "edit_text", "Хорошо! Напомню через час.", reply_markup=None)
             if director:
                 await ctx.bot.send_message(director["telegram_id"],
                     f"⏰ {fl['name']}: соберёт букеты через час (на витрине {active_count})")
         elif action == "nostock":
-            await q.message.edit_text("Напиши причину — почему не из чего собрать?", reply_markup=None)
+            await edit_callback_message(q, "edit_text", "Напиши причину — почему не из чего собрать?", reply_markup=None)
             ctx.user_data["shortage_reason_florist"] = florist_id
 
     elif data.startswith("shortage_dir:"):
@@ -1107,9 +1163,9 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         florist_id = int(parts[2])
         fl = await db.get_user_by_id(florist_id)
         if action == "ok":
-            await q.message.edit_text((q.message.text or "") + "\n\n👍 Принято", reply_markup=None)
+            await edit_callback_message(q, "edit_text", (q.message.text or "") + "\n\n👍 Принято", reply_markup=None)
         elif action == "warn":
-            await q.message.edit_text((q.message.text or "") + "\n\n⚠️ Замечание зафиксировано", reply_markup=None)
+            await edit_callback_message(q, "edit_text", (q.message.text or "") + "\n\n⚠️ Замечание зафиксировано", reply_markup=None)
             if fl:
                 try:
                     await ctx.bot.send_message(fl["telegram_id"],
@@ -1120,6 +1176,8 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("close_shift:"):
         if user and user["id"] == int(data.split(":")[1]):
             await shifts.start_close(update, ctx)
+        else:
+            await unavailable_callback(q)
 
     elif data.startswith("late_ack:"):
         parts = data.split(":")
@@ -1127,12 +1185,8 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         late_min = parts[2] if len(parts) > 2 else "?"
         fl = await db.get_user_by_id(florist_id)
         if not fl:
-            return
-        try:
-            await q.message.edit_caption(caption=(q.message.caption or "") + "\n\n👀 Ознакомлена",
-                                         reply_markup=None)
-        except Exception:
-            pass
+            return await unavailable_callback(q)
+        await safe_edit(q, (q.message.caption or q.message.text or "") + "\n\n👀 Ознакомлена")
         try:
             await ctx.bot.send_message(fl["telegram_id"],
                 f"😤 Директор ознакомлена с опозданием на {late_min} мин.\n"
@@ -1142,25 +1196,25 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("florist_toggle:"):
         if not await is_director(q.from_user.id):
-            return
+            return await unavailable_callback(q)
         florist_id = int(data.split(":")[1])
         fl = await db.get_user_by_id(florist_id)
         if not fl:
-            return
+            return await unavailable_callback(q)
         await db.update_user(florist_id, active=0 if fl["active"] else 1)
         status = "активирован" if not fl["active"] else "деактивирован"
-        await q.message.edit_text(
+        await edit_callback_message(q, "edit_text",
             f"{fl['name']} {status}.",
             reply_markup=kb.settings_florists_kb(await db.get_florists(active_only=False)))
 
     elif data.startswith("florist_schedule:"):
         if not await is_director(q.from_user.id):
-            return
+            return await unavailable_callback(q)
         florist_id = int(data.split(":")[1])
         fl = await db.get_user_by_id(florist_id)
         if not fl:
-            return
-        await q.message.edit_text(
+            return await unavailable_callback(q)
+        await edit_callback_message(q, "edit_text",
             f"Введи дату первой рабочей смены {fl['name']} в формате ГГГГ-ММ-ДД\n"
             f"Например: 2026-07-01", reply_markup=None)
         ctx.user_data["setting_schedule_florist"] = florist_id
@@ -1168,35 +1222,37 @@ async def callback_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("settings:"):
         section = data.split(":")[1]
         if section == "main":
-            await q.message.edit_text("Настройки:", reply_markup=kb.settings_main_kb())
+            await edit_callback_message(q, "edit_text", "Настройки:", reply_markup=kb.settings_main_kb())
         elif section == "times":
-            await q.message.edit_text("Время напоминаний:", reply_markup=kb.settings_times_kb())
+            await edit_callback_message(q, "edit_text", "Время напоминаний:", reply_markup=kb.settings_times_kb())
         elif section == "kpi":
-            await q.message.edit_text("Пороги KPI:", reply_markup=kb.settings_kpi_kb())
+            await edit_callback_message(q, "edit_text", "Пороги KPI:", reply_markup=kb.settings_kpi_kb())
         elif section == "bouquet":
-            await q.message.edit_text("Срок годности:", reply_markup=kb.settings_bouquet_kb())
+            await edit_callback_message(q, "edit_text", "Срок годности:", reply_markup=kb.settings_bouquet_kb())
         elif section == "florists":
             florists = await db.get_florists(active_only=False)
             if not florists:
-                await q.message.edit_text("Флористов нет.", reply_markup=None)
+                await edit_callback_message(q, "edit_text", "Флористов нет.", reply_markup=None)
                 return
             ym = year_month()
             lines = [f"Флористов: {len(florists)}\n"]
             for f in florists:
-                shifts = await db.get_month_shifts(f["id"], ym)
+                month_shifts = await db.get_month_shifts(f["id"], ym)
                 status = "Активна" if f["active"] else "Неактивна"
-                lines.append(f"{f['name']} — {status} — смен в {ym}: {len(shifts)}")
-            await q.message.edit_text("\n".join(lines),
+                lines.append(f"{f['name']} — {status} — смен в {ym}: {len(month_shifts)}")
+            await edit_callback_message(q, "edit_text", "\n".join(lines),
                 reply_markup=kb.settings_florists_kb(florists))
 
     elif data.startswith("setval:"):
         if not await is_director(q.from_user.id):
-            return
+            return await unavailable_callback(q)
         setting_key = data.split(":")[1]
         current = await db.get_setting(setting_key, "—")
         ctx.user_data["setting_key"] = setting_key
         label = kb.SETTING_LABELS.get(setting_key, setting_key)
-        await q.message.edit_text(f"Текущее: {current}\nВведи новое {label}:")
+        await edit_callback_message(q, "edit_text", f"Текущее: {current}\nВведи новое {label}:")
+    else:
+        await unavailable_callback(q)
 
 
 # ── Фото ──────────────────────────────────────────────────
@@ -1347,7 +1403,7 @@ async def photo_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if "pending_custom_task_id" in ctx.user_data:
         task_id = ctx.user_data.pop("pending_custom_task_id")
         task = await db.get_task(task_id)
-        if not task or task["assigned_to"] != user["id"] or task["status"] != "waiting_photo" or not await task_completion.complete(
+        if not task or (task["assigned_to"] != user["id"] and not await is_manager(user)) or task["status"] != "waiting_photo" or not await task_completion.complete(
             task, user, photo=file_id, rating_buttons=True
         ):
             await update.message.reply_text("Задача уже изменилась. Открой её заново.")
@@ -2210,22 +2266,25 @@ async def cmd_view_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     day = today()
     manager = await is_manager(user)
-    rows = await db.get_tasks_between(day, day, None if manager else user["id"])
+    all_tasks = manager and (update.effective_message.text or "").strip() == kb.ALL_TASKS
+    rows = await db.get_day_tasks(day, None if all_tasks else user["id"])
     tasks = [
         task for task in rows
-        if task["type"] in ("custom", "standard") and task["status"] in ("pending", "in_hour")
+        if task["type"] in ("custom", "standard", "project", "adhoc")
     ]
     await update.message.reply_text(
-        f"<b>📋 Открытые задачи</b>\n<i>Сегодня · {len(tasks)}</i>", parse_mode="HTML")
+        f"<b>📋 {'Все задачи' if all_tasks else 'Мои задачи'}</b>\n<i>Сегодня · {len(tasks)}</i>", parse_mode="HTML")
     for task in tasks:
         detail = when(day, task.get("scheduled_time"))
         if manager and task.get("florist_name"):
             detail += f" · {escape(task['florist_name'])}"
+        if task["status"] in task_completion.DONE_STATUSES:
+            detail += " · Выполнено"
         require_photo = bool(task.get("require_photo"))
         if require_photo:
             detail += " · Фото"
         buttons = None
-        if user["role"] == "florist" and task["assigned_to"] == user["id"]:
+        if task_completion.can_complete(task) and (task["assigned_to"] == user["id"] or manager):
             buttons = kb.custom_task_kb(task["id"], require_photo=require_photo)
         await update.message.reply_text(
             f"<b>{escape(task.get('title') or 'Задача')}</b>\n<i>{detail}</i>",

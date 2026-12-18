@@ -268,6 +268,7 @@ async def init_db():
             CREATE TABLE IF NOT EXISTS task_attachments (
                 id UUID PRIMARY KEY, media_type TEXT NOT NULL, content BYTEA NOT NULL
             );
+            ALTER TABLE tasks ADD COLUMN IF NOT EXISTS report_attachment_id UUID REFERENCES task_attachments(id);
             CREATE TABLE IF NOT EXISTS task_completion_delivery (
                 task_id INTEGER PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -278,6 +279,7 @@ async def init_db():
                 delivered_at TIMESTAMPTZ,
                 retry_after TIMESTAMPTZ NOT NULL DEFAULT now()
             );
+            ALTER TABLE task_completion_delivery ADD COLUMN IF NOT EXISTS report_attachment_id UUID REFERENCES task_attachments(id);
             CREATE TABLE IF NOT EXISTS task_assignment_delivery (
                 task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
                 employee_id INTEGER NOT NULL,

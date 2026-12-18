@@ -83,3 +83,25 @@ class ShowcaseNotificationTest(unittest.IsolatedAsyncioTestCase):
             send.reset_mock()
             await showcase.notify_check_worker(None, worker, director, row, now, "№1", "Цена", None)
             self.assertEqual([call.args[4] for call in send.await_args_list], [101, 103])
+
+
+    async def test_rejected_photo_keeps_showcase_text_and_buttons(self):
+        from telegram.error import BadRequest
+        from app.bot.shifts import _send_once
+
+        conn = SimpleNamespace(fetchval=AsyncMock(return_value=3), execute=AsyncMock())
+
+        @asynccontextmanager
+        async def acquire():
+            yield conn
+
+        bot = SimpleNamespace(send_photo=AsyncMock(side_effect=BadRequest("Wrong file identifier")),
+                              send_message=AsyncMock())
+        markup = showcase.showcase_keyboard(UUID(int=1), "check")
+        with patch.object(showcase.db, "pool", return_value=SimpleNamespace(acquire=acquire)):
+            delivered = await _send_once(bot, 3, "2026-12-19", "showcase:test", 103,
+                                         "Проверьте витрину", photo="stale",
+                                         fallback_without_photo=True, reply_markup=markup, parse_mode="HTML")
+        self.assertTrue(delivered)
+        conn.execute.assert_not_awaited()
+        bot.send_message.assert_awaited_once_with(103, "Проверьте витрину", reply_markup=markup, parse_mode="HTML")

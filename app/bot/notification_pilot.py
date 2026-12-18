@@ -162,31 +162,31 @@ async def stop(update, context):
     await update.effective_message.reply_text("⏹ <b>Тест остановлен.</b>", parse_mode="HTML")
 
 
-async def callback(update, context):
+async def callback(update, context, *, acknowledged=False):
     query = update.callback_query
-    if not await _director_chat(update):
+    if not acknowledged:
         await query.answer()
+    if not await _director_chat(update):
+        await update.effective_message.reply_text("<i>Действие недоступно.</i>", parse_mode="HTML")
         return
     _, token, action = query.data.split(":")
     chat_id = update.effective_chat.id
     pilot = get_pilot(context.application, chat_id)
     if not pilot or pilot.token != token or pilot.completed:
-        await query.answer("Эта проверка завершилась.")
+        await update.effective_message.reply_text("<i>Эта проверка завершилась.</i>", parse_mode="HTML")
         return
     if action == "done":
         await complete(context.application, chat_id, pilot)
-        await query.answer()
         await query.edit_message_text(notification("✅ Тест завершён", TITLE, "Задача выполнена"), parse_mode="HTML")
         return
     now = pilot.now(asyncio.get_running_loop().time())
     state = answer_reminder(pilot.task, "work" if action == "work" else "snooze",
                             now, int(action) if action.isdecimal() else None)
     if not state:
-        await query.answer("Это действие сейчас недоступно.")
+        await update.effective_message.reply_text("<i>Это действие сейчас недоступно.</i>", parse_mode="HTML")
         return
     pilot.task["reminder_state"] = json.dumps(state)
     _schedule(context.application, chat_id, pilot, state)
-    await query.answer()
     due = datetime.fromisoformat(state["due"])
     text = "В работе" if action == "work" else "Отложено"
     await query.edit_message_text(notification(f"⏱ Тест · {text}", TITLE, f"Напомню в {due:%H:%M}"), parse_mode="HTML",

@@ -71,6 +71,9 @@ async def sync_roster():
                     log.warning("Skipped invalid Google roster month %s", month)
                     continue
                 await db.save_roster_days(days)
+    except httpx.HTTPStatusError as error:
+        log.warning("Google roster refresh rejected: HTTP %s (%s). Using the last verified roster.",
+                    error.response.status_code, error.request.url.host)
     except (ValueError, KeyError, httpx.HTTPError):
         log.warning("Google roster refresh failed. Using the last verified roster.")
 

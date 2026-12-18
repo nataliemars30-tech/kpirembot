@@ -653,14 +653,15 @@ async def create_task(task_type, assigned_to, date, scheduled_time) -> int:
 
 
 async def create_custom_task(assigned_to, created_by, date, scheduled_time, title,
-                             difficulty="normal", mandatory=False, require_photo=False) -> int:
+                             difficulty="normal", mandatory=False, require_photo=False, *,
+                             category=None, assign_mode="fixed", points=0, duration_scored=False) -> int:
     async with pool().acquire() as conn:
         row = await conn.fetchrow(
             "INSERT INTO tasks (type, assigned_to, date, scheduled_time, title, created_by, "
-            "difficulty, mandatory, require_photo, status) "
-            "VALUES ('custom', $1, $2, $3, $4, $5, $6, $7, $8, 'pending') RETURNING id",
+            "difficulty, mandatory, require_photo, category, assign_mode, points, duration_scored, status) "
+            "VALUES ('custom', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'pending') RETURNING id",
             assigned_to, date, scheduled_time, title, created_by, difficulty,
-            1 if mandatory else 0, 1 if require_photo else 0)
+            1 if mandatory else 0, 1 if require_photo else 0, category, assign_mode, points, duration_scored)
     return row["id"]
 
 
@@ -812,7 +813,7 @@ async def get_due_custom_tasks(date_str: str, time_str: str) -> list:
     async with pool().acquire() as conn:
         return [dict(r) for r in await conn.fetch(
             "SELECT * FROM tasks WHERE type IN ('custom','standard') AND date = $1 AND sent_at IS NULL "
-            "AND scheduled_time <= $2 AND status = 'pending' AND (reminder_minutes IS NULL OR snoozed_until IS NOT NULL) "
+            "AND scheduled_time <> '' AND scheduled_time <= $2 AND status = 'pending' AND (reminder_minutes IS NULL OR snoozed_until IS NOT NULL) "
             "AND (snoozed_until IS NULL OR snoozed_until <= $2)", date_str, time_str)]
 
 

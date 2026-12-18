@@ -3,6 +3,11 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from app.config import PUBLIC_URL
 
 
+NEW_TASK = "+ Задача"
+SHOWCASE = "Витрина"
+ADD_BOUQUET = "+ Букет"
+ADD_COMPOSITION = "+ Композиция"
+
 BOUQUET = "💐 Букет"
 COMPOSITION = "🎋 Композиция"
 TASKS = "📋 Задачи"
@@ -227,9 +232,6 @@ def settings_times_kb():
 
 def settings_kpi_kb():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("Лёгкие опоздания", callback_data="setval:kpi_late_light_max")],
-        [InlineKeyboardButton("Средние опоздания", callback_data="setval:kpi_late_medium_max")],
-        [InlineKeyboardButton("Жёсткие опоздания", callback_data="setval:kpi_late_heavy_max")],
         [InlineKeyboardButton("« Назад", callback_data="settings:main")],
     ])
 
@@ -249,9 +251,6 @@ SETTING_LABELS = {
     "flowwow_time":              "время Flowwow (напр. 15:00)",
     "shift_start_time":          "время начала смены (напр. 10:00)",
     "timeout_minutes":           "минуты ожидания до закрытия задачи (напр. 30)",
-    "kpi_late_light_max":        "макс лёгких опозданий (напр. 4)",
-    "kpi_late_medium_max":       "макс средних опозданий (напр. 3)",
-    "kpi_late_heavy_max":        "макс серьёзных опозданий (напр. 2)",
     "bouquet_check_days":        "день проверки букета (напр. 4)",
     "bouquet_max_days":          "день разбора букета (напр. 6)",
     "composition_check_days":    "день разбора композиции (напр. 4)",

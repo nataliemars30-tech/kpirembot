@@ -12,50 +12,37 @@ TASK_LABELS = {
 }
 
 LATE_LABELS = {
-    "light":   "лёгкое (10:05–10:15)",
-    "medium":  "опоздание (10:15–10:30)",
-    "heavy":   "серьёзное (10:30–11:00)",
-    "no_show": "критическое (после 11:00)",
+    "light": "1-я категория (после 10:05 до 10:15 включительно)",
+    "heavy": "2-я категория (после 10:15)",
+    "medium": "опоздание по старой классификации",
+    "no_show": "невыход",
 }
 
-FINE_AMOUNT = 2000  # ₽
-
-
 def get_late_type(receipt_time_str: str, start_time: str = "10:00") -> str | None:
-    """Классификация опоздания по времени фото чека.
+    """Classify a recorded opening time for reports and legacy callers."""
+    from datetime import datetime
 
-    Дедлайн = start_time + 5 минут (как в старой версии: смена с 10:00,
-    вовремя — до 10:05 включительно).
-    """
-    from datetime import datetime, timedelta, time as dtime
     try:
-        t = datetime.strptime(receipt_time_str, "%H:%M")
+        received = datetime.strptime(receipt_time_str, "%H:%M")
         start = datetime.strptime(start_time, "%H:%M")
-    except ValueError:
+    except (TypeError, ValueError):
         return "no_show"
-    deadline = (start + timedelta(minutes=5)).time()
-    if t.time() <= deadline:
+    delay = (received - start).total_seconds() / 60
+    if delay <= 5:
         return None
-    if t.time() <= (start + timedelta(minutes=15)).time():
-        return "light"
-    if t.time() <= (start + timedelta(minutes=30)).time():
-        return "medium"
-    if t.time() <= (start + timedelta(minutes=60)).time():
-        return "heavy"
-    return "no_show"
+    return "light" if delay <= 15 else "heavy"
 
 
-def late_fine(lates: dict, max_light: int, max_medium: int, max_heavy: int) -> tuple[bool, int]:
-    """(KPI провален по опозданиям, сумма штрафа). Единая логика для бота и отчётов."""
-    if lates.get("no_show", 0) >= 1:
-        return True, FINE_AMOUNT * lates["no_show"]
-    if lates.get("heavy", 0) >= max_heavy:
-        return True, FINE_AMOUNT
-    if lates.get("medium", 0) >= max_medium:
-        return True, FINE_AMOUNT
-    if lates.get("light", 0) >= max_light:
-        return True, FINE_AMOUNT
-    return False, 0
+def monthly_bonus(points, base_pct):
+    cap = 5000 if base_pct >= 95 else 3500 if base_pct >= 85 else 2000 if base_pct >= 75 else 0
+    return min(cap, max(0, int(points // 15)) * 500)
+
+
+def lateness_summary(lates):
+    """Treat the old 'medium' interval as category 2 for historical records."""
+    return dict(light=lates.get("light", 0),
+                heavy=lates.get("heavy", 0) + lates.get("medium", 0),
+                no_show=lates.get("no_show", 0))
 
 
 async def calc_kpi(florist_id: int, year_month: str) -> dict:
@@ -63,10 +50,6 @@ async def calc_kpi(florist_id: int, year_month: str) -> dict:
     shifts = await db.get_month_shifts(florist_id, year_month)
     bouquets = await db.get_month_bouquets(year_month, florist_id)
     lates = await db.get_month_lates(florist_id, year_month)
-
-    max_light = int(await db.get_setting("kpi_late_light_max", "4") or 4)
-    max_medium = int(await db.get_setting("kpi_late_medium_max", "3") or 3)
-    max_heavy = int(await db.get_setting("kpi_late_heavy_max", "2") or 2)
 
     results = {}
 
@@ -122,12 +105,7 @@ async def calc_kpi(florist_id: int, year_month: str) -> dict:
                                       failed=b_quality == "bad")
 
     # ── Опоздания ──
-    late_kpi_fail, fine = late_fine(lates, max_light, max_medium, max_heavy)
-    results["lates"] = dict(light=lates.get("light", 0), medium=lates.get("medium", 0),
-                            heavy=lates.get("heavy", 0), no_show=lates.get("no_show", 0),
-                            failed=late_kpi_fail, fine=fine,
-                            max_light=max_light, max_medium=max_medium,
-                            max_heavy=max_heavy)
+    results["lates"] = dict(**lateness_summary(lates), failed=False)
 
     # ── Обязательные задачи ──
     missed_mandatory = await db.get_mandatory_misses(year_month, florist_id)
@@ -142,7 +120,7 @@ async def calc_kpi(florist_id: int, year_month: str) -> dict:
     discipline = await db.get_standards_stats(year_month, florist_id)
     norm = int(await db.get_setting("monthly_points_norm", "40") or 40)
     return dict(criteria=results, kpi_passed=kpi_passed,
-                num_shifts=len(shifts), year_month=year_month, late_fine=fine,
+                num_shifts=len(shifts), year_month=year_month,
                 points=stats, discipline=discipline, points_norm=norm)
 
 
@@ -199,13 +177,11 @@ def format_kpi(florist_name: str, kpi_data: dict, custom_stats: str = "") -> str
     ]
 
     l = c["lates"]
-    ls = "❌ Не пройден" if l["failed"] else "✅ Пройден"
     lines += [
         "⏰ Опоздания",
-        f"  Лёгкие: {l['light']}/{l['max_light'] - 1} допустимых",
-        f"  Средние: {l['medium']}/{l['max_medium'] - 1} допустимых",
-        f"  Серьёзные: {l['heavy']}/{l['max_heavy'] - 1} допустимых",
-        f"  {ls}" + (f" · Штраф: —{l['fine']:,} ₽".replace(",", " ") if l["fine"] else ""),
+        f"  1-я категория: {l['light']}",
+        f"  2-я категория: {l['heavy']}",
+        *([f"  Невыходы: {l['no_show']}"] if l["no_show"] else []),
         "",
     ]
 
@@ -216,8 +192,6 @@ def format_kpi(florist_name: str, kpi_data: dict, custom_stats: str = "") -> str
     ordinary = c.get("unfinished_tasks")
     if ordinary and ordinary["missed"]:
         lines.append(f"Невыполненные задачи: {ordinary['missed']} — минус в KPI")
-    if kpi_data.get("late_fine"):
-        overall += f"\n❗ Штраф за опоздания: —{kpi_data['late_fine']:,} ₽".replace(",", " ")
     lines.append(f"{'—' * 16}\n{overall}")
 
     # Баллы и дисциплина (стандарты 5S + рейтинг)
@@ -231,6 +205,7 @@ def format_kpi(florist_name: str, kpi_data: dict, custom_stats: str = "") -> str
             f"  Разовые и проекты: {p['custom']} б.",
             f"  Внеплановые: +{p['adhoc']} б. · Кайдзен: +{p['kaizen']} б.",
             f"  Штрафы: {(-abs(float(p['penalty'])) if p['penalty'] else 0.0):.1f} б.",
+            f"  Премия по баллам и Базе: {monthly_bonus(p['total'], d.get('pct', 0))} ₽",
             f"  Рейтинг: {p['total']} б. (норма {kpi_data.get('points_norm', 40)})",
         ]
     if custom_stats:

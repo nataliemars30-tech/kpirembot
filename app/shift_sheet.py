@@ -90,5 +90,8 @@ async def _sync_shift_sheet():
                                              params={"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"},
                                              json={"values": additions})
                 response.raise_for_status()
+    except httpx.HTTPStatusError as error:
+        log.warning("Shift journal Google API rejected request: HTTP %s (%s)",
+                    error.response.status_code, error.request.url.host)
     except (httpx.HTTPError, KeyError, ValueError):
         log.warning("Shift journal could not sync to Google Sheets", exc_info=False)

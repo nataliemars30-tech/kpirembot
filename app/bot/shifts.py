@@ -62,7 +62,8 @@ def keyboard(*, director=False, helper=False):
     elif helper:
         rows = [[kb.TASKS, kb.ORDERS]]
     else:
-        rows = [[OPEN, CLOSE], [kb.BOUQUET, kb.COMPOSITION], [kb.TASKS, kb.ORDERS]]
+        rows = [[OPEN, CLOSE], [kb.NEW_TASK, kb.TASKS, kb.ORDERS],
+                [kb.SHOWCASE, kb.ADD_BOUQUET, kb.ADD_COMPOSITION]]
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
 

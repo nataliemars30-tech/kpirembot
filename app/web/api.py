@@ -185,7 +185,9 @@ def _is_overdue(t: dict) -> bool:
     if t["status"] not in ("pending", "in_hour", "waiting_photo"):
         return False
     try:
-        return (t["date"], t["scheduled_time"]) < (today(), now_time())
+        return t["date"] < today() or (
+            t["date"] == today() and bool(t.get("scheduled_time")) and t["scheduled_time"] < now_time()
+        )
     except TypeError:
         return False
 
@@ -368,7 +370,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         now_ones = [t for t in day_tasks if t["kind"] in ("custom", "standard", "project")]
         quadrants = {"now": [], "today": [], "later": []}
         for t in now_ones:
-            if t["overdue"] or (t["mandatory"] and t["scheduled_time"] <= now_time()):
+            if t["overdue"] or (t["mandatory"] and t["scheduled_time"] and t["scheduled_time"] <= now_time()):
                 quadrants["now"].append(t)
             elif t["difficulty"] == "light":
                 quadrants["later"].append(t)

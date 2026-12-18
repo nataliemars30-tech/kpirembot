@@ -16,9 +16,9 @@ from app.bot import task_completion
 from app.bot import keyboards as kb
 from app.roster import NAMES, name_key
 from app.config import ANTHROPIC_API_KEY, PUBLIC_URL
-from app.bot import shifts, order_approvals
+from app.bot import florist_tasks, shifts, order_approvals
 from app.kpi import (TASK_LABELS, RATING_LABELS, calc_kpi, format_custom_tasks_stats,
-                     format_kpi, format_sales_report)
+                     format_kpi, format_sales_report, lateness_summary, monthly_bonus)
 from app.utils import MSK, fmt_minutes, fmt_money, now_iso, now_time, today, year_month
 
 log = logging.getLogger(__name__)
@@ -1508,12 +1508,23 @@ async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     text = update.message.text.strip()
 
-    if text in (kb.TASKS, kb.ALL_TASKS, kb.ORDERS):
-        handler = cmd_view_orders if text == kb.ORDERS else cmd_view_tasks
-        await handler(update, ctx)
+    if text in (kb.NEW_TASK, kb.TASKS, kb.ALL_TASKS, kb.ORDERS, kb.SHOWCASE,
+                kb.BOUQUET, kb.COMPOSITION, kb.ADD_BOUQUET, kb.ADD_COMPOSITION):
+        ctx.user_data.pop(florist_tasks.DRAFT, None)
+        if text == kb.NEW_TASK:
+            await cmd_new_task(update, ctx)
+        elif text == kb.ORDERS:
+            await cmd_view_orders(update, ctx)
+        elif text in (kb.TASKS, kb.ALL_TASKS):
+            await cmd_view_tasks(update, ctx)
+        elif text == kb.SHOWCASE:
+            await cmd_vitrina(update, ctx)
+        else:
+            category = "bouquet" if text in (kb.BOUQUET, kb.ADD_BOUQUET) else "composition"
+            await begin_showcase_upload(update, ctx, category)
         return
-    if text in (kb.BOUQUET, kb.COMPOSITION):
-        await begin_showcase_upload(update, ctx, "bouquet" if text == kb.BOUQUET else "composition")
+    if florist_tasks.DRAFT in ctx.user_data and await menu_employee(update, ctx):
+        await florist_tasks.advance(update, ctx, user, text)
         return
 
     if pending := ctx.user_data.get("showcase_pending_action"):
@@ -2212,7 +2223,7 @@ async def cmd_zakryt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_new_task(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    user = await db.get_user(update.effective_user.id)
+    user = await menu_employee(update, ctx)
     if not user:
         return
     from app.access import is_manager
@@ -2225,7 +2236,7 @@ async def cmd_new_task(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "Кому ставим задачу?\n(подсказка по графику появится после выбора)",
             reply_markup=kb.task_target_kb(florists))
     else:
-        await update.message.reply_text("Какой вид задачи?", reply_markup=kb.task_kind_kb(is_director=False))
+        await florist_tasks.start(update, ctx, user)
 
 
 async def cmd_ideya(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2269,6 +2280,29 @@ async def cmd_view_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     day = today()
     manager = await is_manager(user)
     all_tasks = manager and (update.effective_message.text or "").strip() == kb.ALL_TASKS
+    if not manager:
+        rows = await db.get_day_tasks(day)
+        lines = []
+        for task in rows:
+            if task["assigned_to"] != user["id"] and task.get("visibility") != "all":
+                continue
+            tags = []
+            if task.get("rollover_from"):
+                tags.append("Вчерашняя задача")
+            if task.get("mandatory") or task["type"] == "standard":
+                tags.append("База")
+            title = f"<b>{escape((task.get('title') or TASK_LABELS.get(task['type'], 'Задача'))[:300])}</b>"
+            clock = task.get("scheduled_time")
+            if clock:
+                title += f" ({'с' if task.get('rollover_from') else 'до'} {escape(clock)})"
+            if task["status"] in task_completion.DONE_STATUSES:
+                title += " · Выполнено"
+            lines.append(f"{len(lines) + 1}. " + " · ".join([*tags, title]))
+        if not lines:
+            await update.message.reply_text("📋 На сегодня задач нет.", parse_mode="HTML")
+            return
+        await send_menu_lines(update.message, "📋 Задачи на сегодня:", lines)
+        return
     rows = await db.get_day_tasks(day, None if all_tasks else user["id"])
     tasks = [
         task for task in rows
@@ -2298,19 +2332,28 @@ async def cmd_view_orders(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     day = today()
     orders = await db.get_orders(day, day)
-    heading = f"<b>🛍 Заказы</b>\n<i>Сегодня · {len(orders)}</i>"
-    message = heading
+    if not orders:
+        await update.message.reply_text("📦 На сегодня заказов нет.", parse_mode="HTML")
+        return
+    lines = []
     for order in orders:
         status = ORDER_STATUSES.get(order_status(order.get("status")), "Статус уточняется")
-        kind = "Свадебный" if order.get("type") == "wedding" else "Обычный"
-        time_label = when(day, order.get("time")) if order.get("time") else "Время уточняется"
+        time_label = escape(order.get("time") or "Время уточняется")
         client = escape((order.get("client") or "Клиент не указан")[:250])
-        line = f"\n\n<b>{client}</b>\n<i>{time_label} · {kind} · {status}</i>"
-        if len(message) + len(line) > 4000:
-            await update.message.reply_text(message, parse_mode="HTML")
-            message = heading
-        message += line
-    await update.message.reply_text(message, parse_mode="HTML")
+        comment = escape((order.get("comment") or "")[:350])
+        lines.append(f"• <b>№{order['id']}</b> — {client} · {time_label} · {status}"
+                     + (f" · {comment}" if comment else ""))
+    await send_menu_lines(update.message, "📦 Заказы на сегодня:", lines)
+
+
+async def send_menu_lines(message, heading, lines):
+    text = heading
+    for line in lines:
+        if len(text) + len(line) + 1 > 4000:
+            await message.reply_text(text, parse_mode="HTML")
+            text = heading
+        text += "\n" + line
+    await message.reply_text(text, parse_mode="HTML")
 
 
 async def cmd_buket(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2322,32 +2365,26 @@ async def cmd_kompoziciya(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_vitrina(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    user = await db.get_user(update.effective_user.id)
-    if not user:
+    if not await menu_employee(update, ctx):
         return
-    bouquets = await db.get_active_bouquets()
-    if not bouquets:
-        await update.message.reply_text("Активных букетов в витрине нет.")
+    from app.showcase import inventory, _money
+    from fastapi import HTTPException
+    try:
+        rows = (await inventory())["rows"]
+    except HTTPException:
+        await update.message.reply_text("💐 Витрина временно недоступна.", parse_mode="HTML")
         return
-    now = datetime.now(MSK)
-    await update.message.reply_text(f"Активных букетов в витрине: {len(bouquets)} шт.")
-    for b in bouquets:
-        try:
-            created = datetime.fromisoformat(str(b["created_at"]))
-            if created.tzinfo is None:
-                created = MSK.localize(created)
-        except Exception:
-            created = now
-        days = (now - created).days
-        warn = " ⚠️ Проверить!" if days >= 4 else ""
-        caption = (f"Букет #{b['id']}\nФлорист: {b['florist_name']}\n"
-                   f"Себестоимость: {fmt_money(b.get('cost') or 0)}\nЦена: {fmt_money(b['price'])}\n"
-                   f"В витрине: {days} дн.{warn}")
-        if b.get("photo_file_id"):
-            await update.message.reply_photo(photo=b["photo_file_id"], caption=caption,
-                                             reply_markup=kb.bouquet_status_kb(b["id"]))
-        else:
-            await update.message.reply_text(caption, reply_markup=kb.bouquet_status_kb(b["id"]))
+    if not rows:
+        await update.message.reply_text("💐 На витрине пока нет позиций.", parse_mode="HTML")
+        return
+    lines = []
+    for row in rows:
+        label = "Букет" if row["category"] == "bouquet" else "Композиция"
+        number = escape(str(row["number"] or "—"))
+        price = _money(row["price_kopecks"])
+        cost = _money(row["cost_kopecks"])
+        lines.append(f"• {label} <b>№{number}</b> · {price} / {cost} · {row['age']} дн.")
+    await send_menu_lines(update.message, "💐 Витрина · цена / себестоимость", lines)
 
 
 async def cmd_vitrina_kompozicii(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2498,78 +2535,23 @@ async def cmd_pravila(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = await db.get_user(update.effective_user.id)
     if not user or user["role"] != "florist":
         return
-    ym = year_month()
-    lates = await db.get_month_lates(user["id"], ym)
-    max_light = int(await db.get_setting("kpi_late_light_max", "4") or 4)
-    max_medium = int(await db.get_setting("kpi_late_medium_max", "3") or 3)
-    max_heavy = int(await db.get_setting("kpi_late_heavy_max", "2") or 2)
-    l, m, h, n = (lates.get("light", 0), lates.get("medium", 0),
-                  lates.get("heavy", 0), lates.get("no_show", 0))
-
-    def bar(cur, mx):
-        if mx <= 0:
-            return "🟢"
-        pct = cur / mx
-        if pct == 0:
-            return "🟢"
-        elif pct < 0.5:
-            return "🟡"
-        elif pct < 1.0:
-            return "🟠"
-        else:
-            return "🔴"
-
-    fine = 0
-    warn = []
-    if n >= 1:
-        fine = 2000
-        warn.append("После 11:00 — штраф начислен!")
-    elif h >= max_heavy:
-        fine = 2000
-        warn.append(f"Серьёзных {h}/{max_heavy} — штраф!")
-    elif m >= max_medium:
-        fine = 2000
-        warn.append(f"Средних {m}/{max_medium} — штраф!")
-    elif l >= max_light:
-        fine = 2000
-        warn.append(f"Лёгких {l}/{max_light} — штраф!")
-
-    sep = "—" * 20
+    month = year_month()
+    lates = lateness_summary(await db.get_month_lates(user["id"], month))
+    points = await db.get_points_stats(month, user["id"])
+    base = await db.get_standards_stats(month, user["id"])
+    premium = monthly_bonus(points["total"], base["pct"])
     lines = [
-        f"📋 Правила студии REN · {ym}", "",
-        "🕐 СМЕНА",
-        "  Открытие: в 10:00 кнопка «Начать смену»",
-        "  После нажатия — фото чека с терминала",
-        "  До 10:05 = вовремя · После 10:05 = опоздание",
-        "  Закрытие: в 21:00 кнопка «Закрыть смену»",
-        "  → фото чека + 2 фото холодильника", "",
-        "⏰ ОПОЗДАНИЯ И ШТРАФЫ",
-        f"  ✅ До 10:05 — вовремя",
-        f"  🟡 10:05–10:15 — лёгкое · штраф на {max_light}-й раз (-2 000 ₽)",
-        f"  🟠 10:15–10:30 — среднее · штраф на {max_medium}-й раз (-2 000 ₽)",
-        f"  🔴 10:30–11:00 — серьёзное · штраф на {max_heavy}-й раз (-2 000 ₽)",
-        f"  🔴 После 11:00 — каждый раз -2 000 ₽", "",
-        f"Моя статистика опозданий · {ym}:",
-        f"  {bar(l, max_light - 1)} Лёгких: {l} / {max_light - 1} допустимых",
-        f"  {bar(m, max_medium - 1)} Средних: {m} / {max_medium - 1} допустимых",
-        f"  {bar(h, max_heavy - 1)} Серьёзных: {h} / {max_heavy - 1} допустимых",
-        f"  {'🔴' if n else '🟢'} После 11:00: {n}",
-        ("\n⚠️ " + " | ".join(warn) + f"\nШтраф: -{fine} ₽") if warn else "\n✅ Штрафов нет!", "",
-        sep, "🌸 ЕЖЕДНЕВНЫЕ ОТЧЁТЫ",
-        f"  {await db.get_setting('vitrina_bouquets_time', '14:00')} — Витрина букетов (фото)",
-        f"  {await db.get_setting('vitrina_compositions_time', '18:00')} — Витрина композиций (фото)",
-        f"  {await db.get_setting('flowwow_time', '15:00')} — Flowwow через день (фото/скрин)",
-        "  Допустимо пропустить: ≤3 раза в месяц",
-        "  На витрине минимум 6 активных букетов", "",
-        sep, "🌹 БУКЕТЫ",
-        "  /buket → фото → себестоимость, цена",
-        "  День 4 — проверить · День 6 — разобрать", "",
-        sep, "📊 KPI",
-        "  ✅ ≤3 пропусков по каждому отчёту",
-        "  ✅ Качество: менее 30% оценок «Плохо»",
-        "  ✅ Опоздания: не превышены пороги",
+        "📋 <b>Правила студии REN</b>",
+        "Открытие: «Открыть смену» → фото чека. До 10:05 включительно — вовремя.",
+        "Закрытие: «Закрыть смену» → фото чека → фото холодильника.",
+        "",
+        f"1-я категория (после 10:05 до 10:15 включительно): {lates['light']}.",
+        f"2-я категория (после 10:15): {lates['heavy']}.",
+        f"Невыходы: {lates['no_show']}.",
+        "",
+        f"За месяц: <b>{points['total']} б.</b> · База {base['pct']}% · Премия <b>{premium} ₽</b>.",
     ]
-    await update.message.reply_text("\n".join(lines))
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
 
 # ── Демо-данные для наглядности ───────────────────────────

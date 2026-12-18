@@ -63,7 +63,6 @@ def build_bot_app() -> Application:
     app.add_handler(CommandHandler("test_reminder", h.cmd_test_reminder))
     app.add_handler(MessageHandler(filters.Regex(r"^Открыть смену$"), shifts.start_open))
     app.add_handler(MessageHandler(filters.Regex(r"^Закрыть смену$"), shifts.start_close))
-    app.add_handler(MessageHandler(filters.Regex(r"^Фото отправлены$"), shifts.finish_photos))
     app.add_handler(MessageHandler(filters.PHOTO, h.photo_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, h.text_handler))
 

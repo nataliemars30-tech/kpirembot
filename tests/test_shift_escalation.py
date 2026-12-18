@@ -3,7 +3,7 @@ import unittest
 from contextlib import asynccontextmanager
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 os.environ.setdefault("BOT_TOKEN", "123456:local-check")
 os.environ.setdefault("DATABASE_URL", "postgresql://localhost/ren_test")
@@ -50,7 +50,9 @@ class ShiftEscalationTest(unittest.IsolatedAsyncioTestCase):
     async def test_opening_at_1018_notifies_director(self):
         received = MSK.localize(datetime(2026, 12, 19, 10, 18))
         msg = SimpleNamespace(date=received, photo=[SimpleNamespace(file_id="receipt")], reply_text=AsyncMock())
-        ctx = SimpleNamespace(user_data={"shift_open_photo": DAY}, bot=object())
+        create_task = Mock(side_effect=lambda coroutine: coroutine.close())
+        ctx = SimpleNamespace(user_data={"shift_open_photo": DAY}, bot=object(),
+                              application=SimpleNamespace(create_task=create_task))
         update = SimpleNamespace(effective_message=msg)
 
         @asynccontextmanager
@@ -64,6 +66,7 @@ class ShiftEscalationTest(unittest.IsolatedAsyncioTestCase):
                             get_director=AsyncMock(return_value=DIRECTOR)), \
              patch.object(shifts, "_send_once", AsyncMock(return_value=True)) as send:
             self.assertTrue(await shifts.photo(update, ctx, WORKER))
+        create_task.assert_called_once()
         self.assertEqual(send.await_args.args[4], 101)
         self.assertIn("10:18", send.await_args.args[5])
         self.assertEqual(send.await_args.kwargs["parse_mode"], "HTML")

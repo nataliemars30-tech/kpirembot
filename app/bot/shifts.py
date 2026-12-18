@@ -4,21 +4,22 @@ from datetime import datetime, time
 from html import escape
 
 from telegram.error import BadRequest
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, WebAppInfo
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
 
 from app import db
 from app.bot import keyboards as kb
-from app.bot.message_style import notification, when
-from app.config import PUBLIC_URL
+from app.shift_sheet import sync_shift_sheet
 from app.roster import NAMES, name_key
 from app.utils import MSK, fmt_minutes, today
 
 log = logging.getLogger(__name__)
 OPEN = "Открыть смену"
 CLOSE = "Закрыть смену"
-PHOTOS_DONE = "Фото отправлены"
-FINISH_PROMPT = "Пришлите фото витрины. Можно отправить несколько фото или альбом, затем нажмите «Фото отправлены»."
-FRIDGE_PROMPT = "Пришлите фото холодильника. Можно отправить несколько фото или альбом, затем нажмите «Фото отправлены»."
+OPEN_PROMPT = "☀️ Чтобы открыть смену, пришли фото чека."
+CLOSE_PROMPT = "🌙 Чтобы закрыть смену, пришли фото чека."
+FRIDGE_PROMPT = "✅ Чек принят. ❄️ Далее пришли фото холодильника (можно несколько)."
+LATE_PROMPT = "⚠️ Смена до сих пор не открыта. Зафиксировано опоздание, пришли фото чека."
+HEAVY_PROMPT = "⚠️ Смена не открыта уже 15 минут. Начинается опоздание 2-й категории. Срочно пришли фото чека."
 
 
 def opening_lateness(received):
@@ -29,10 +30,23 @@ def opening_lateness(received):
     return None
 
 
-async def reply(message, heading, detail, **kwargs):
-    kwargs.setdefault("reply_markup", keyboard())
-    await message.reply_text(notification(heading, "REN flowers", escape(detail)),
-                             parse_mode="HTML", **kwargs)
+def opening_minutes(clock, late_type):
+    parsed = time.fromisoformat(clock)
+    return max(0, parsed.hour * 60 + parsed.minute - 600) if late_type else 0
+
+
+def opening_details(clock, late_type):
+    if late_type is None:
+        return ""
+    minutes = opening_minutes(clock, late_type)
+    category = 1 if late_type == "light" else 2
+    return f" Зафиксировано опоздание {category}-й категории ({minutes} минут)."
+
+
+async def reply(message, text, detail=None):
+    if detail:
+        text += f" {escape(detail)}"
+    await message.reply_text(text, parse_mode="HTML", reply_markup=keyboard())
 
 
 def opening_button(worker_id):
@@ -42,15 +56,13 @@ def opening_button(worker_id):
 
 
 
-def keyboard(report=False, *, director=False, helper=False):
+def keyboard(*, director=False, helper=False):
     if director:
         rows = [[kb.ALL_TASKS, kb.ORDERS], [kb.BOUQUET, kb.COMPOSITION]]
     elif helper:
         rows = [[kb.TASKS, kb.ORDERS]]
     else:
         rows = [[OPEN, CLOSE], [kb.BOUQUET, kb.COMPOSITION], [kb.TASKS, kb.ORDERS]]
-    if report:
-        rows.append([PHOTOS_DONE])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
 
@@ -71,12 +83,15 @@ async def on_duty(worker, day):
     name = NAMES.get(name_key(worker.get("name") or ""))
     if name not in ("Аня", "Кристина"):
         return False
+    def matches(member):
+        return NAMES.get(name_key(member["name"])) == name
+
     scheduled = await db.get_scheduled_florists(day)
-    if not any(NAMES.get(name_key(member["name"])) == name for member in scheduled):
+    if not any(map(matches, scheduled)):
         from app.roster_sync import sync_roster
         await sync_roster()
         scheduled = await db.get_scheduled_florists(day)
-    return any(NAMES.get(name_key(member["name"])) == name for member in scheduled)
+    return any(map(matches, scheduled))
 
 
 async def test_on_duty(name, day):
@@ -118,14 +133,14 @@ async def start_open(update, context):
     if not await on_duty(worker, today()):
         await reply(update.effective_message, "🌿 Сегодня выходной", "В графике нет вашей смены.")
         return
-    if await db.has_receipt(worker["id"], today()):
-        await reply(update.effective_message, "✅ Смена открыта", "Чек уже принят.")
+    shift = await db.get_shift(worker["id"], today())
+    if shift and shift["open_receipt_photo"]:
+        await reply(update.effective_message, f"ℹ️ Смена уже открыта с <b>{shift['receipt_time']}</b>. Чек принят.")
         return
     await db.start_shift(worker["id"], today())
     context.user_data["shift_open_photo"] = today()
     context.user_data.pop("shift_close_photo", None)
-    await reply(update.effective_message, "☀️ Открытие смены", "Пришлите фото чека до 10:05.",
-                reply_markup=keyboard())
+    await reply(update.effective_message, OPEN_PROMPT)
 
 
 async def start_close(update, context):
@@ -139,11 +154,14 @@ async def start_close(update, context):
     if existing is None and not await on_duty(worker, today()):
         await reply(update.effective_message, "🌿 Сегодня выходной", "В графике нет вашей смены.")
         return
-    if existing is None and await db.has_shift_closed(worker["id"], today()):
-        await reply(update.effective_message, "✅ Смена закрыта", "Фотоотчёт уже принят.")
-        return
     if existing is None:
-        await db.start_shift(worker["id"], today())
+        shift = await db.get_shift(worker["id"], today())
+        if not shift or not shift["open_receipt_photo"]:
+            await reply(update.effective_message, "⚠️ Смена сегодня не открывалась, закрывать нечего.")
+            return
+        if shift["closed_at"]:
+            await reply(update.effective_message, f"ℹ️ Смена уже закрыта в <b>{shift['closed_at']}</b>. Чек принят.")
+            return
         async with db.pool().acquire() as conn:
             await conn.execute("""
                 UPDATE shifts SET report_step='receipt' WHERE user_id=$1 AND date=$2 AND report_step IS NULL
@@ -151,9 +169,7 @@ async def start_close(update, context):
     context.user_data.pop("shift_open_photo", None)
     context.user_data["shift_close_photo"] = existing["date"] if existing else today()
     step = existing["report_step"] if existing else "receipt"
-    prompts = {"receipt": "Пришлите фото чека закрытия смены.", "fridge": FRIDGE_PROMPT, "display": FINISH_PROMPT}
-    await reply(update.effective_message, "🌙 Закрытие смены", prompts[step],
-                reply_markup=keyboard(report=step != "receipt"))
+    await reply(update.effective_message, CLOSE_PROMPT if step == "receipt" else FRIDGE_PROMPT)
 
 
 async def photo(update, context, worker):
@@ -169,7 +185,14 @@ async def photo(update, context, worker):
         current = await db.get_shift(worker["id"], day)
         if current and not current["open_receipt_photo"] and await on_duty(worker, day):
             report = None
+    if not report and getattr(msg, "media_group_id", None) and not opening:
+        async with db.pool().acquire() as conn:
+            report = await conn.fetchrow("""
+                SELECT date FROM shifts WHERE user_id=$1 AND fridge_album=$2 AND report_step='done'
+            """, worker["id"], msg.media_group_id)
     if report:
+        if not await on_duty(worker, report["date"]):
+            return False
         async with db.pool().acquire() as conn, conn.transaction():
             shift = await conn.fetchrow("SELECT * FROM shifts WHERE user_id=$1 AND date=$2 FOR UPDATE",
                                         worker["id"], report["date"])
@@ -183,27 +206,45 @@ async def photo(update, context, worker):
                 overtime = max(0, int((wall - work_start.replace(hour=21)).total_seconds() // 60))
                 worked = max(0, int((wall-start).total_seconds() // 60)) if shift["receipt_time"] else None
                 await conn.execute("""
-                    UPDATE shifts SET close_receipt_photo=$3,closed_at=$4,close_received_at=$5,
-                        overtime_minutes=$6,worked_minutes=$7,close_receipt_album=$8,
-                        close_receipt_message_id=$9,report_step='fridge'
+                    UPDATE shifts SET close_receipt_photo=$3,close_received_at=$4,
+                        overtime_minutes=$5,worked_minutes=$6,close_receipt_album=$7,
+                        close_receipt_message_id=$8,report_step='fridge'
                     WHERE user_id=$1 AND date=$2
-                """, worker["id"], shift["date"], receipt_id, received.strftime("%H:%M"), received,
+                """, worker["id"], shift["date"], receipt_id, received,
                     overtime, worked, msg.media_group_id, msg.message_id)
-            elif step in ("fridge", "display"):
+            elif step in ("fridge", "display", "done"):
                 is_receipt = msg.message_id == shift["close_receipt_message_id"] or (
                     msg.media_group_id and msg.media_group_id == shift["close_receipt_album"])
-                if not is_receipt:
+                if is_receipt or (step == "done" and shift["fridge_album"] != msg.media_group_id):
+                    return True
+                inserted = await conn.fetchval("""
+                    INSERT INTO shift_report_photos(user_id,date,stage,message_id,file_id)
+                    VALUES($1,$2,'fridge',$3,$4) ON CONFLICT DO NOTHING RETURNING message_id
+                """, worker["id"], shift["date"], msg.message_id, receipt_id)
+                if step != "done":
+                    close_clock = shift["closed_at"] or shift["close_received_at"].astimezone(MSK).strftime("%H:%M")
                     await conn.execute("""
-                        INSERT INTO shift_report_photos(user_id,date,stage,message_id,file_id)
-                        VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING
-                    """, worker["id"], shift["date"], step, msg.message_id, receipt_id)
-                return True
+                        UPDATE shifts SET report_step='done',fridge_album=$3,closed_at=$4
+                        WHERE user_id=$1 AND date=$2
+                    """, worker["id"], shift["date"], msg.media_group_id, close_clock)
             else:
                 return False
-        summary = f"Чек принят. Смена закрыта в {received:%H:%M}."
-        if overtime:
-            summary += f" Переработка: {fmt_minutes(overtime)}."
-        await reply(msg, "🌙 Чек принят", summary + "\n\n" + FRIDGE_PROMPT, reply_markup=keyboard(report=True))
+        if step == "receipt":
+            await reply(msg, FRIDGE_PROMPT)
+            return True
+        if step != "done":
+            context.user_data.pop("shift_close_photo", None)
+            context.application.create_task(sync_shift_sheet())
+            await reply(msg, f"🌙 Смена закрыта в <b>{close_clock}</b>. Чек и фотоотчёт приняты.")
+            overtime = fmt_minutes(shift["overtime_minutes"] or 0)
+            await send_director_photo(
+                context.bot, worker, shift["date"], "close-receipt",
+                f"🌙 Флорист <b>{escape(worker['name'])}</b> закрыла смену в <b>{close_clock}</b>. "
+                f"Переработка: {overtime}.", shift["close_receipt_photo"],
+            )
+        if inserted:
+            await send_director_photo(context.bot, worker, shift["date"], f"fridge-{msg.message_id}",
+                                      f"❄️ Холодильник · <b>{escape(worker['name'])}</b>", receipt_id)
         return True
 
     if not await on_duty(worker, day):
@@ -220,97 +261,63 @@ async def photo(update, context, worker):
     late_type = opening_lateness(received)
     async with db.pool().acquire() as conn:
         saved = await conn.fetchval("""
-            UPDATE shifts SET open_receipt_photo=$3, receipt_time=$4, late_type=$5
+            UPDATE shifts SET open_receipt_photo=$3, receipt_time=$4, late_type=$5, late_minutes=$6
             WHERE user_id=$1 AND date=$2 AND open_receipt_photo IS NULL AND closed_at IS NULL RETURNING user_id
-        """, worker["id"], day, receipt_id, received.strftime("%H:%M"), late_type)
+        """, worker["id"], day, receipt_id, received.strftime("%H:%M"), late_type,
+            opening_minutes(received.strftime("%H:%M"), late_type))
     context.user_data.pop("shift_open_photo", None)
     if saved:
-        status = "Опоздание зафиксировано." if late_type else "Чек принят вовремя."
-        if late_type == "heavy":
-            director = await db.get_director()
-            if director and director.get("telegram_id"):
-                await _send_once(
-                    context.bot, worker["id"], day, "opened-heavy", director["telegram_id"],
-                    notification("⚠️ Смена открыта с опозданием", worker["name"],
-                                 f"{when(day, received.strftime('%H:%M'))} · Опоздание типа 2"),
-                    parse_mode="HTML",
-                )
-        await reply(msg, "✅ Смена открыта", f"{received:%H:%M} · {status}", reply_markup=keyboard())
+        context.application.create_task(sync_shift_sheet())
+        clock = received.strftime("%H:%M")
+        detail = opening_details(clock, late_type)
+        await reply(msg, f"✅ Смена открыта в <b>{clock}</b>. Чек принят.{detail}")
+        await send_director_photo(
+            context.bot, worker, day, "opened-heavy" if late_type == "heavy" else "opened-receipt",
+            director_opened(worker, clock, late_type), receipt_id,
+        )
     return True
 
 
-async def finish_photos(update, context):
-    worker = await employee(update)
-    if not worker:
-        return
-    report = await pending_report(worker["id"])
-    if not report:
-        return
-    async with db.pool().acquire() as conn, conn.transaction():
-        shift = await conn.fetchrow("SELECT * FROM shifts WHERE user_id=$1 AND date=$2 FOR UPDATE",
-                                    worker["id"], report["date"])
-        step = shift["report_step"]
-        if step not in ("fridge", "display"):
-            return
-        photos = await conn.fetchval("SELECT count(*) FROM shift_report_photos WHERE user_id=$1 AND date=$2 AND stage=$3",
-                                     worker["id"], shift["date"], step)
-        if photos:
-            await conn.execute("UPDATE shifts SET report_step=$3 WHERE user_id=$1 AND date=$2",
-                               worker["id"], shift["date"], "display" if step == "fridge" else "done")
-    if photos:
-        if step == "display":
-            context.user_data.pop("shift_close_photo", None)
-        text = FINISH_PROMPT if step == "fridge" else "Фотоотчёт принят."
-    else:
-        text = "Сначала пришлите хотя бы одну фотографию для этого шага."
-    await reply(update.effective_message, "📷 Фотоотчёт смены", text,
-                reply_markup=keyboard(report=not photos or step == "fridge"))
+def director_opened(worker, clock, late_type):
+    icon = "⚠️" if late_type else "☀️"
+    return (f"{icon} Флорист <b>{escape(worker['name'])}</b> открыла смену в <b>{clock}</b>."
+            + opening_details(clock, late_type))
+
+
+async def send_director_photo(bot, worker, day, kind, message, photo):
+    director = await db.get_director()
+    if director and director.get("telegram_id"):
+        await _send_once(bot, worker["id"], day, kind, director["telegram_id"], message,
+                         photo=photo, parse_mode="HTML")
 
 
 async def notify(bot, kind, day):
     for worker in await db.get_scheduled_florists(day):
         worker_id = worker["id"]
         shift = await db.get_shift(worker_id, day)
-        if kind == "close" and shift and shift["closed_at"]:
-            continue
         opened = bool(shift and shift["open_receipt_photo"])
-        if kind not in ("open", "close") and opened:
-            continue
-        if kind == "open" and opened:
-            director = await db.get_director()
-            if director and director.get("telegram_id"):
-                await _send_once(bot, worker_id, day, "opened-at-ten", director["telegram_id"],
-                                 notification("☀️ Смена открыта", worker["name"], when(day, shift["receipt_time"])),
-                                 parse_mode="HTML")
-            continue
-        async with db.pool().acquire() as conn:
-            claimed = await conn.fetchval("""
-                INSERT INTO shift_notifications(user_id,date,kind) VALUES($1,$2,$3)
-                ON CONFLICT DO NOTHING RETURNING user_id
-            """, worker_id, day, kind)
-        if not claimed:
-            continue
-        try:
-            await db.start_shift(worker_id, day)
-            if kind == "close":
-                async with db.pool().acquire() as conn:
-                    await conn.execute("UPDATE shifts SET report_step='receipt' WHERE user_id=$1 AND date=$2 AND report_step IS NULL AND closed_at IS NULL",
-                                       worker_id, day)
-            if kind == "close":
-                label, callback = "📸 Закрыть смену", f"close_shift:{worker_id}"
-                text = notification("🌙 Закрытие смены", "REN flowers", "21:00 · Чек, холодильник, витрина")
-            else:
-                label, callback = "📸 Открыть смену", f"shift:{worker_id}"
-                detail = "10:00 · Пришлите чек до 10:05" if kind == "open" else "Чек открытия ещё не получен. Пришлите фото."
-                text = notification("☀️ Открытие смены" if kind == "open" else "⚠️ Чек ещё не получен", "REN flowers", detail)
-            await bot.send_message(worker["telegram_id"], text, parse_mode="HTML",
-                                   reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=callback)]]))
-            # Menu buttons call the same guarded handlers as the commands.
-        except Exception:
-            log.exception("Shift notification %s failed for %s", kind, worker_id)
+        if kind == "close":
+            if not opened or shift.get("close_receipt_photo") or shift["closed_at"]:
+                continue
             async with db.pool().acquire() as conn:
-                await conn.execute("DELETE FROM shift_notifications WHERE user_id=$1 AND date=$2 AND kind=$3",
-                                   worker_id, day, kind)
+                await conn.execute("""
+                    UPDATE shifts SET report_step='receipt'
+                    WHERE user_id=$1 AND date=$2 AND report_step IS NULL AND closed_at IS NULL
+                """, worker_id, day)
+            text = CLOSE_PROMPT
+        elif opened:
+            if kind == "open":
+                await send_director_photo(bot, worker, day, "opened-at-ten",
+                                          director_opened(worker, shift["receipt_time"], shift.get("late_type")),
+                                          shift["open_receipt_photo"])
+            continue
+        else:
+            await db.start_shift(worker_id, day)
+            if kind == "open":
+                text = f"☀️ Доброе утро, <b>{escape(worker['name'])}</b>! Пора открыть смену. Чтобы открыть смену, пришли фото чека."
+            else:
+                text = HEAVY_PROMPT if kind == "open-followup-1015" else LATE_PROMPT
+        await _send_once(bot, worker_id, day, kind, worker["telegram_id"], text, parse_mode="HTML")
 
 
 async def _send_once(bot, worker_id, day, kind, telegram_id, message, *, fallback_without_photo=False, **kwargs):
@@ -353,16 +360,12 @@ async def escalate_unopened(bot, day):
         shift = await db.get_shift(worker_id, day)
         if shift and shift["open_receipt_photo"]:
             continue
-        journal = InlineKeyboardMarkup([[
-            InlineKeyboardButton("Учёт смен и опозданий", web_app=WebAppInfo(f"{PUBLIC_URL}/?shiftJournal=1"))
-        ]]) if PUBLIC_URL.startswith("https://") else None
         delivered = await _send_once(
             bot, worker_id, day, "unopened-director", director["telegram_id"],
-            notification("🚨 Смена не открыта после 10:15", worker["name"],
-                         f"Время проверки: {when(day, '10:20')}"), reply_markup=journal, parse_mode="HTML")
+            f"🚨 Тревога: смена не открыта в <b>10:20</b>. Флорист <b>{escape(worker['name'])}</b> не вышла на связь с чеком открытия.",
+            parse_mode="HTML")
         if delivered:
             await _send_once(
                 bot, worker_id, day, "unopened-mirror", worker["telegram_id"],
-                notification("⚠️ Директор уведомлён об опоздании", "Смена не открыта",
-                             f"{when(day, '10:20')} · Пришлите фото чека открытия"),
-                reply_markup=opening_button(worker_id), parse_mode="HTML")
+                "🚨 Смена не открыта в <b>10:20</b>. Директор уведомлён об опоздании. Пришли фото чека, чтобы открыть смену.",
+                parse_mode="HTML")

@@ -227,6 +227,8 @@ async def init_db():
         migrations = [
             "ALTER TABLE shifts ADD COLUMN IF NOT EXISTS open_receipt_photo TEXT",
             "ALTER TABLE shifts ADD COLUMN IF NOT EXISTS receipt_time TEXT",
+            "ALTER TABLE shifts ADD COLUMN IF NOT EXISTS fridge_album TEXT",
+            "ALTER TABLE shifts ADD COLUMN IF NOT EXISTS late_minutes INTEGER",
             "ALTER TABLE shifts ADD COLUMN IF NOT EXISTS late_type TEXT",
             "ALTER TABLE shifts ADD COLUMN IF NOT EXISTS close_receipt_photo TEXT",
             "ALTER TABLE shifts ADD COLUMN IF NOT EXISTS fridge_photo1 TEXT",

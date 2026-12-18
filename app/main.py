@@ -78,6 +78,8 @@ async def main():
     from app.task_rollover import roll_unfinished_tasks
     from app.utils import MSK
     from datetime import datetime
+    from app.shift_sheet import warn_missing_google_access
+    warn_missing_google_access()
     await sync_roster()
     from app.standards import generate_for_date
     from app.utils import today

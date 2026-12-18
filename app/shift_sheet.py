@@ -19,6 +19,16 @@ LATES = {"light": "Тип 1", "heavy": "Тип 2", "medium": "Среднее", "
 _sync_lock = asyncio.Lock()
 
 
+def warn_missing_google_access():
+    roster = os.getenv("REN_GOOGLE_OAUTH_JSON")
+    journal = os.getenv("REN_SHIFT_SHEETS_OAUTH_JSON") or roster
+    if not roster:
+        log.warning("Google roster access is not configured: set REN_GOOGLE_OAUTH_JSON.")
+    if not journal:
+        log.warning("Google shift journal access is not configured: set REN_SHIFT_SHEETS_OAUTH_JSON.")
+
+
+
 def shift_values(row):
     opened = row["receipt_time"] or ""
     late_type = row["late_type"]

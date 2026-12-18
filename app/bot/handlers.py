@@ -18,7 +18,8 @@ from app.roster import NAMES, name_key
 from app.config import ANTHROPIC_API_KEY, PUBLIC_URL
 from app.bot import florist_tasks, shifts, order_approvals
 from app.kpi import (TASK_LABELS, RATING_LABELS, calc_kpi, format_custom_tasks_stats,
-                     format_kpi, format_sales_report, lateness_summary, premium_from_stats)
+                     format_kpi, format_sales_report, premium_from_stats)
+from app.lateness import format_summary, monthly, team_report
 from app.utils import MSK, fmt_minutes, fmt_money, now_iso, now_time, today, year_month
 
 log = logging.getLogger(__name__)
@@ -2426,8 +2427,10 @@ async def cmd_my_kpi(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     kpi = await calc_kpi(user["id"], ym)
     tasks = await db.get_month_custom_tasks(ym, user["id"])
     await update.message.reply_text(
-        format_kpi(user["name"], kpi,
-                   format_custom_tasks_stats(tasks, TASK_DIFFICULTY_WEIGHTS)))
+        escape(format_kpi(user["name"], kpi,
+                          format_custom_tasks_stats(tasks, TASK_DIFFICULTY_WEIGHTS)))
+        + "\n\n⏰ <b>Опоздания и штрафы</b>\n" + format_summary(await monthly(user, ym)),
+        parse_mode="HTML")
 
 
 async def cmd_report(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2437,6 +2440,7 @@ async def cmd_report(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     from app.bot.claude_ai import generate_monthly_report
     report = await generate_monthly_report(year_month())
     await update.message.reply_text(report)
+    await update.message.reply_text(await team_report(year_month()), parse_mode="HTML")
 
 
 async def cmd_kpi(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2447,7 +2451,9 @@ async def cmd_kpi(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         kpi = await calc_kpi(f["id"], ym)
         tasks = await db.get_month_custom_tasks(ym, f["id"])
         await update.message.reply_text(
-            format_kpi(f["name"], kpi, format_custom_tasks_stats(tasks, TASK_DIFFICULTY_WEIGHTS)))
+            escape(format_kpi(f["name"], kpi, format_custom_tasks_stats(tasks, TASK_DIFFICULTY_WEIGHTS)))
+            + "\n\n⏰ <b>Опоздания и штрафы</b>\n" + format_summary(await monthly(f, ym)),
+            parse_mode="HTML")
 
 
 async def cmd_chasy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2537,7 +2543,7 @@ async def cmd_pravila(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not user or user["role"] != "florist":
         return
     month = year_month()
-    lates = lateness_summary(await db.get_month_lates(user["id"], month))
+    lates = await monthly(user, month)
     points = await db.get_points_stats(month, user["id"])
     base = await db.get_standards_stats(month, user["id"])
     premium = premium_from_stats(points, base)
@@ -2546,9 +2552,11 @@ async def cmd_pravila(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "Открытие: «Открыть смену» → фото чека. До 10:05 включительно — вовремя.",
         "Закрытие: «Закрыть смену» → фото чека → фото холодильника.",
         "",
-        f"1-я категория (после 10:05 до 10:15 включительно): {lates['light']}.",
-        f"2-я категория (после 10:15): {lates['heavy']}.",
-        f"Невыходы: {lates['no_show']}.",
+        "⏰ <b>Опоздания и штрафы за месяц</b>",
+        "1-я категория: после 10:05 до 10:15 включительно. 2-я категория: после 10:15.",
+        "5-е опоздание 1-й категории: 1 500 ₽. 4-е опоздание 2-й категории: 3 000 ₽.",
+        "3-й рабочий отрезок с опозданием подряд: 1 500 ₽. При совпадении действует большая сумма.",
+        format_summary(lates),
         "",
         f"За месяц: <b>{points['total']} б.</b> · База {base['pct']}% · Премия <b>{premium} ₽</b>.",
     ]

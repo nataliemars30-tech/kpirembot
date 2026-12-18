@@ -21,6 +21,7 @@ from app import db
 from app.bot import notification_pilot
 from app.bot.claude_ai import ai_enabled, ask_claude
 from app.kpi import calc_kpi, premium_from_stats
+from app.lateness import monthly as monthly_lateness
 from app.order_workflow import order_status, ORDER_STATUSES, approval_assignee, approvals_for_day
 from app.sales_accounting import refresh_sales
 from app.bot import task_completion
@@ -333,7 +334,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             raise HTTPException(422, "Выберите период не длиннее 93 дней")
         async with db.pool().acquire() as conn:
             rows = await conn.fetch("""
-                SELECT s.date, u.name, s.receipt_time, s.closed_at, s.late_type, s.overtime_minutes
+                SELECT s.date, u.name, s.receipt_time, s.closed_at, s.late_type, s.late_minutes, s.overtime_minutes
                 FROM shifts s JOIN users u ON u.id=s.user_id
                 WHERE s.date BETWEEN $1 AND $2 AND ($3::integer IS NULL OR s.user_id=$3)
                 ORDER BY s.date DESC, u.name
@@ -1007,7 +1008,8 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         )
         return {"florist": staff_name(fl["name"]) if fl else "?", "month": ym,
                 "points": pts, "base": base, "bonus": premium_from_stats(pts, base),
-                "shifts": shift_points, "sales_sync": sync}
+                "shifts": shift_points, "sales_sync": sync,
+                "lateness": await monthly_lateness(fl, ym)}
 
     @routes.post("/api/tasks/{task_id}/status")
     async def task_status(task_id: int, payload: dict, user: WebAppUser = Depends(current_user)):
@@ -1172,16 +1174,22 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     async def kpi(month: str | None = None, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
         ym = month or year_month()
-        if await is_manager(u):
-            result = []
-            staff = await db.get_florists()
-            for offset in range(0, len(staff), 4):
-                group = staff[offset:offset + 4]
-                values = await asyncio.gather(*(calc_kpi(f["id"], ym) for f in group))
-                result.extend({"florist": f["name"], **value} for f, value in zip(group, values))
-            return {"month": ym, "florists": result}
-        k = await calc_kpi(u["id"], ym)
-        return {"month": ym, "florists": [{"florist": u["name"], **k}]}
+        try:
+            _date.fromisoformat(ym + "-01")
+        except ValueError:
+            raise HTTPException(400, "Формат месяца: ГГГГ-ММ")
+
+        async def employee_report(employee):
+            kpi_data, lateness_data = await asyncio.gather(
+                calc_kpi(employee["id"], ym), monthly_lateness(employee, ym),
+            )
+            return {"florist": employee["name"], **kpi_data, "lateness": lateness_data}
+
+        staff = await db.get_florists() if await is_manager(u) else [u]
+        result = []
+        for offset in range(0, len(staff), 4):
+            result.extend(await asyncio.gather(*(employee_report(f) for f in staff[offset:offset + 4])))
+        return {"month": ym, "florists": result}
 
     # ── Витрина ───────────────────────────────────────────
 

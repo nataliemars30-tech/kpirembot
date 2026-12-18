@@ -574,7 +574,6 @@ async def job_kpi_warning(app):
             ("витрина композиций", kpi["criteria"]["vitrina_compositions"]),
             ("Flowwow", kpi["criteria"]["flowwow"]),
             ("качество букетов", kpi["criteria"]["bouquet_quality"]),
-            ("опоздания", kpi["criteria"]["lates"]),
             ("обязательные задачи", kpi["criteria"].get("mandatory_tasks", {"failed": False})),
         ] if data["failed"]]
         if at_risk:
@@ -593,6 +592,7 @@ async def job_weekly_report(app):
         return
     from app.kpi import calc_kpi
     ym = year_month()
+    from app.lateness import team_report
     lines = ["📊 <b>Итог недели</b>\n"]
     for f in await db.get_florists():
         kpi = await calc_kpi(f["id"], ym)
@@ -602,11 +602,10 @@ async def job_weekly_report(app):
         sold_sum = sum((b.get("sold_price") or b.get("price") or 0)
                        for b in bouquets + compositions
                        if b["status"] in ("sold_studio", "sold_flowwow", "sold_discount"))
-        lates = await db.get_month_lates(f["id"], ym)
-        total_l = sum(lates.values())
         status = "✅ В порядке" if kpi["kpi_passed"] else "⚠️ Есть риски"
         lines.append(f"<b>{escape(f['name'])}</b> · {len(month_shifts)} смен · "
-                     f"{sold_sum:,} ₽ · {total_l} опозданий · {status}".replace(",", " "))
+                     f"{sold_sum:,} ₽ · {status}".replace(",", " "))
+    lines.extend(["", await team_report(ym)])
     try:
         await app.bot.send_message(director["telegram_id"], "\n".join(lines), parse_mode="HTML")
     except Exception as e:
@@ -619,9 +618,11 @@ async def job_monthly_report(app):
         return
     prev = (now_msk().date().replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
     from app.bot.claude_ai import generate_monthly_report
+    from app.lateness import team_report
     report = await generate_monthly_report(prev)
     try:
         await app.bot.send_message(director["telegram_id"], "📊 <b>Итог месяца</b>\n\n" + escape(report), parse_mode="HTML")
+        await app.bot.send_message(director["telegram_id"], await team_report(prev), parse_mode="HTML")
     except Exception as e:
         log.error(e)
 

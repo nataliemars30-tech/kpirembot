@@ -56,7 +56,6 @@ async def calc_kpi(florist_id: int, year_month: str) -> dict:
     tasks = await db.get_month_tasks(year_month, florist_id)
     shifts = await db.get_month_shifts(florist_id, year_month)
     bouquets = await db.get_month_bouquets(year_month, florist_id)
-    lates = await db.get_month_lates(florist_id, year_month)
 
     results = {}
 
@@ -110,9 +109,6 @@ async def calc_kpi(florist_id: int, year_month: str) -> dict:
     results["bouquet_quality"] = dict(total=total_b, bad=bad_b, norm=norm_b,
                                       excellent=good_b, quality=b_quality,
                                       failed=b_quality == "bad")
-
-    # ── Опоздания ──
-    results["lates"] = dict(**lateness_summary(lates), failed=False)
 
     # ── Обязательные задачи ──
     missed_mandatory = await db.get_mandatory_misses(year_month, florist_id)
@@ -181,15 +177,6 @@ def format_kpi(florist_name: str, kpi_data: dict, custom_stats: str = "") -> str
         "🌹 Качество букетов",
         f"  Оценено: {b['total']} — {b['excellent']} отл / {b['norm']} норм / {b['bad']} плохо {_quality_emoji(b['quality'])}",
         f"  {bs}",
-        "",
-    ]
-
-    l = c["lates"]
-    lines += [
-        "⏰ Опоздания",
-        f"  1-я категория: {l['light']}",
-        f"  2-я категория: {l['heavy']}",
-        *([f"  Невыходы: {l['no_show']}"] if l["no_show"] else []),
         "",
     ]
 

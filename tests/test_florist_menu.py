@@ -70,14 +70,13 @@ async def test_list_visibility_and_empty_states(monkeypatch):
     }))
     monkeypatch.setattr(handlers.db, "get_orders", orders)
     await handlers.cmd_view_tasks(update, ctx)
-    header, shared, personal = update.message.reply_text.await_args_list
-    assert header.args == ("<b>Задачи на сегодня (2)</b>",)
-    assert shared.args == ("<b>1. 11:00 · Общая</b>\n<i>❗ Сегодня</i>",)
-    assert shared.kwargs["reply_markup"] is None
-    assert personal.args == ("<b>2. 14:00–16:00 · Перебрать &lt;нобилис&gt;</b>\n"
+    tasks.assert_awaited_once_with(DAY, FLORIST["id"])
+    header, personal = update.message.reply_text.await_args_list
+    assert header.args == ("<b>Задачи на сегодня (1)</b>",)
+    assert personal.args == ("<b>1. 14:00–16:00 · Перебрать &lt;нобилис&gt;</b>\n"
                              "<i>🌿 Окно · Вчерашняя (создана 17.12, перенесена 1 раз)</i>",)
     buttons = personal.kwargs["reply_markup"].inline_keyboard[0]
-    assert [button.text for button in buttons] == ["2. Готово", "2. Перенести"]
+    assert [button.text for button in buttons] == ["1. Готово", "1. Перенести"]
     tasks.return_value = [hidden]
     await handlers.cmd_view_tasks(update, ctx)
     assert update.message.reply_text.await_args.args[0] == "📋 На сегодня задач нет."

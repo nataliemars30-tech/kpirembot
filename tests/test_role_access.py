@@ -87,7 +87,7 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
              patch.object(api.db, "pool", lambda: SimpleNamespace(acquire=acquire)):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web), base_url="http://test") as client:
                 self.actor = 104
-                self.assertEqual((await client.post(target, json=payload)).status_code, 403)
+                self.assertEqual((await client.post(target, json=payload)).status_code, 404)
                 send.assert_not_awaited()
                 self.actor = 103
                 self.assertEqual((await client.post(target, json={**payload, "date": DAY})).status_code, 422)
@@ -108,12 +108,12 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual([row["user_id"] for row in response.json()["rows"]], expected)
 
-    async def test_visible_task_is_read_only_for_other_florist(self):
+    async def test_other_florist_cannot_read_or_complete_task(self):
         for actor in (101, 102, 103, 104):
             with self.subTest(actor=actor):
                 self.actor = actor
-                self.assertEqual((await self.client.get("/api/task/17")).status_code, 200)
                 expected = 404 if actor == 104 else 200
+                self.assertEqual((await self.client.get("/api/task/17")).status_code, expected)
                 response = await self.client.post("/api/tasks/17/status", json={"action": "done"})
                 self.assertEqual(response.status_code, expected)
                 if expected == 200:
@@ -136,7 +136,7 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
             for status in ("pending", "done"):
                 rows[2]["status"] = status
                 for actor, all_ids in ((101, [1, 2, 3, 4]), (102, [1, 2, 3, 4]),
-                                       (103, [3]), (104, [3, 4])):
+                                       (103, [3]), (104, [4])):
                     self.actor = actor
                     for scope, ids in (("my", [EMPLOYEES[actor]["id"]]), ("all", all_ids)):
                         response = await self.client.get("/api/tasks", params={"date": DAY, "scope": scope})
@@ -176,6 +176,8 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
         accepted = await self.client.post("/api/tasks/17/report", content=photo, headers=headers)
         self.assertEqual(accepted.status_code, 200, accepted.text)
         self.actor = 104
+        self.assertEqual((await self.client.get("/api/task/17")).status_code, 404)
+        self.actor = 102
         seen = (await self.client.get("/api/task/17")).json()
         self.assertTrue(seen["done"] and seen["has_report"])
         self.assertFalse(seen["can_complete"])
@@ -203,12 +205,12 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.json()["client"], "Тест")
                 self.assertEqual((await self.client.delete("/api/tasks/17")).status_code, deletion)
 
-    async def test_december_tasks_are_visible_in_calendar(self):
+    async def test_calendar_shows_tasks_only_to_assignee_and_managers(self):
         for actor in (101, 102, 103, 104):
             self.actor = actor
             response = await self.client.get("/api/month", params={"month": "2026-12"})
             self.assertEqual(response.status_code, 200)
-            self.assertIn("2026-12-10", response.json()["days"])
+            self.assertEqual("2026-12-10" in response.json()["days"], actor != 104)
 
 
 class BotRoleAccessTest(unittest.IsolatedAsyncioTestCase):

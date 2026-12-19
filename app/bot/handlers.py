@@ -322,6 +322,11 @@ async def confirm_staff_signup(target, key, nonce, approve):
         )
         if current and current["role"] == "director":
             return "Эту учётную запись нельзя переключить с роли директора."
+        if current and NAMES.get(name_key(current["name"])) not in (None, name):
+            return "Эта учётная запись уже привязана к другому сотруднику."
+        profiles = await conn.fetch("SELECT telegram_id, name FROM users WHERE telegram_id <> $1", target)
+        if any(NAMES.get(name_key(profile["name"])) == name for profile in profiles):
+            return "Сотрудник уже связан с другим аккаунтом. Сначала проверьте существующую привязку."
         await conn.execute("""
             INSERT INTO users(telegram_id, name, role, active)
             VALUES($1, $2, 'florist', 1)
@@ -2359,10 +2364,10 @@ async def cmd_view_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     day = today()
     manager = await is_manager(user)
     all_tasks = manager and (update.effective_message.text or "").strip() == kb.ALL_TASKS
-    rows = await db.get_day_tasks(day, user["id"]) if manager and not all_tasks else await db.get_day_tasks(day)
+    rows = await db.get_day_tasks(day) if all_tasks else await db.get_day_tasks(day, user["id"])
     tasks = sorted(
         (task for task in rows if not task_list.is_order_assembly(task) and task["status"] != "cancelled"
-         and (manager or task["assigned_to"] == user["id"] or task.get("visibility") == "all")),
+         and (all_tasks or task["assigned_to"] == user["id"])),
         key=lambda task: (task.get("scheduled_time") or "99:99", task["id"]),
     )
     if not tasks:

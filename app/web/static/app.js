@@ -278,7 +278,7 @@ async function renderDay(version = state.viewVersion) {
   const isOffice = !isFlorist;
   const shiftTasks = state.role === "all" && ME.role === "director"
     ? tasks.filter(task => task.florist_id === ME.id) : tasks;
-  const shiftTaskMins = shiftTasks.reduce((total, task) => total + (task.duration_min || 30), 0);
+  const shiftTaskMins = shiftTasks.reduce((total, task) => total + (task.done && task.actual_minutes ? task.actual_minutes : (task.duration_min || 30)), 0);
   const shiftHtml = renderShiftTime(shiftTaskMins, isOffice ? 0 : salesMins, isOff);
 
   const showSalesList = isFlorist && (ME.role !== "director" || data.salesSync === "test" ||
@@ -387,8 +387,13 @@ function completedTaskRow(task) {
 
 function showActionError(error) {
   if (error.message === "auth") return;
-  if (typeof tg?.showAlert === "function") tg.showAlert(error.message);
-  else window.alert(error.message);
+  const message = error?.message || String(error);
+  if (typeof tg?.showAlert === "function") tg.showAlert(message);
+  else {
+    const status = document.querySelector("#modalSheet [role=status]");
+    if (status) status.textContent = message;
+    else window.alert(message);
+  }
 }
 
 async function saveTask(task, request, { refresh = true } = {}) {
@@ -592,7 +597,7 @@ function taskCardHtml(t) {
   return `
     <div class="task-item day-task-card task-tone-${taskCardColor(t)} ${t.done ? "done" : ""}" data-taskmodal="${t.id}">
       <div class="task-row-1">
-        <time class="task-time">${esc(t.scheduled_time)}</time>
+        <time class="task-time">${esc(t.scheduled_time || "В течение дня")}</time>
         <div class="task-name">${esc(t.title)}${t.mandatory ? ' <span class="card-base">БАЗА</span>' : ""}</div>
         <span class="card-points">${points}</span>
         <button type="button" class="check-btn ${t.done ? "checked" : ""} ${!t.can_complete ? "check-unavailable" : ""}" data-toggle="${t.id}"
@@ -618,7 +623,7 @@ async function toggleTaskDone(id) {
 }
 
 async function completeTask(task) {
-  if (pendingTasks.has(task.id)) return;
+  if (!task || pendingTasks.has(task.id)) return;
   if (!task.can_complete) {
     openModal(`<div class="section-title">${esc(task.title)}</div>
       <p role="status">${esc(task.completion_unavailable || "Задача недоступна для завершения.")}</p>
@@ -1101,7 +1106,7 @@ function renderDayEventsList(ds, monthData, ordersByDay, timeline = false) {
     ${items.map(item => `
       <button type="button" class="week-row ${item.kind === "order" ? "is-order" : `task-tone-${item.tone}`} ${item.done ? "is-done" : ""} ${item.future ? "future-occurrence" : ""}"
         data-event-time="${esc(item.time || "")}" data-${item.kind}id="${item.id}">
-        <time class="week-time">${esc(item.time || "—")}</time>
+        <time class="week-time">${esc(item.time || (item.kind === "task" ? "днём" : "—"))}</time>
         ${item.photo ? `<img class="calendar-order-photo" src="${esc(item.photo)}" alt="" loading="lazy">` : ""}
         <span class="calendar-event-description">${esc(item.title)}
           ${item.subtitle ? `<small>${esc(item.subtitle)}</small>` : ""}</span>
@@ -1376,6 +1381,7 @@ function openTaskModal(id) {
       <div class="field"><label>Дата</label><input id="edTDate" type="date" value="${t.date}" /></div>
       <div class="field"><label>Время</label><input id="edTTime" type="time" value="${t.scheduled_time}" /></div>
     </div>
+    ${noTimeToggle("edT", t.scheduled_time)}
     ${taskDuration("edT", t.duration_min)}
     <div class="shift-top-grid">
       <div class="field"><label>Исполнитель</label><select id="edTAssignee">${assigneeOptions(t.florist_id)}</select></div>
@@ -1421,23 +1427,61 @@ function openTaskModal(id) {
     </div>`);
     document.getElementById("deleteTaskButton").onclick = () => confirmTaskDeletion(t);
     bindRepeatToggle("edT");
+    bindNoTimeToggle("edT", t.scheduled_time);
   };
   if (t) return build();
   openModal('<div class="summary-stat-label" role="status">Загрузка задачи…</div>');
-  api(`/api/task/${id}`).then(remote => { t = remote; build(); }).catch(error => {
+  api(`/api/task/${id}`).then(remote => {
+    if (request !== cardRequest) { closeModal(); return; }
+    t = remote;
+    build();
+  }).catch(error => {
     if (request === cardRequest) { closeModal(); showActionError(error); }
   });
 }
 
 function taskDetailsButtons(task) {
+  const canEditActual = ME.role === "director" || task.florist_id === ME.id;
   return `<div class="task-detail-links">
     ${task.can_request_transfer ? '<button class="btn-secondary" onclick="openTaskTransfer()">Попросить перенос</button>' : ""}
+    ${canEditActual ? `<button class="btn-secondary" onclick="openActualMinutesModal(${task.id})">Факт. время: ${task.actual_minutes || task.duration_min || 30} мин</button>` : ""}
     ${task.can_complete ? `<button class="btn-secondary" onclick="completeTask(state.openTask)">${task.require_photo ? "Загрузить фотоотчёт" : "Завершить задачу"}</button>` : ""}
     ${!task.can_complete && task.completion_unavailable ? `<span class="summary-stat-label">${esc(task.completion_unavailable)}</span>` : ""}
     ${task.has_report ? `<button class="btn-secondary" onclick="openTaskPhoto(${task.id}, true)">Фотоотчёт</button>` : ""}
     ${task.has_attachment ? `<button class="btn-secondary" onclick="openTaskPhoto(${task.id})">Фото задачи</button>` : ""}
     ${ME.role === "director" ? `<button class="btn-secondary" onclick="openTaskHistory(${task.id})">История изменений</button>` : ""}
   </div>`;
+}
+
+function openActualMinutesModal(id) {
+  const task = state.openTask || state.tasks.find(item => item.id === Number(id));
+  if (!task) return;
+  openModal(`
+    <div class="section-title">Фактическое время · ${esc(task.title)}</div>
+    <form id="actualMinutesForm">
+      <div class="field"><label for="actualMinutesInput">Сколько минут заняла задача?</label>
+        <input id="actualMinutesInput" type="number" min="1" max="1440" value="${task.actual_minutes || task.duration_min || 30}" required>
+        <small>План: ${task.duration_min || 30} мин. Баллы считаются по плановой длительности.</small></div>
+      <p role="status"></p>
+      <div class="modal-actions">
+        <button type="button" class="btn-secondary" onclick="openTaskModal(${task.id})">Назад</button>
+        <button type="submit" class="btn-primary">Сохранить</button>
+      </div>
+    </form>`);
+  document.getElementById("actualMinutesForm").onsubmit = async e => {
+    e.preventDefault();
+    const button = e.target.querySelector('[type="submit"]');
+    button.disabled = true;
+    try {
+      await api(`/api/tasks/${task.id}/status`, { method: "POST", body: JSON.stringify({
+        action: "actual_minutes", minutes: Number(document.getElementById("actualMinutesInput").value),
+      })});
+      task.actual_minutes = Number(document.getElementById("actualMinutesInput").value);
+      closeModal();
+      render();
+    } catch (error) { showActionError(error); }
+    finally { button.disabled = false; }
+  };
 }
 
 function openTaskTransfer() {
@@ -1542,7 +1586,7 @@ async function saveTaskEdit(id, explicitReminders) {
     const payload = {
       title: document.getElementById("edTTitle").value,
       date: document.getElementById("edTDate").value,
-      scheduled_time: document.getElementById("edTTime").value,
+      scheduled_time: document.getElementById("edTNoTime").checked ? "" : document.getElementById("edTTime").value,
       duration_min: readTaskDuration("edT"),
       urgency: document.getElementById("edTUrg").value,
       card_color: document.getElementById("edTColor").value || null,
@@ -1629,6 +1673,20 @@ function repeatExtraFields(prefix) {
       <input id="${prefix}Interval" type="number" min="1" max="365" value="2"></div>`;
 }
 
+function noTimeToggle(prefix, clock) {
+  return `<label class="flag task-form-flag"><input id="${prefix}NoTime" type="checkbox" ${clock ? "" : "checked"}> Без точного времени (в течение дня)</label>`;
+}
+
+function bindNoTimeToggle(prefix, clock) {
+  const box = document.getElementById(prefix + "NoTime");
+  const input = document.getElementById(prefix + "Time");
+  if (!box || !input) return;
+  const update = () => { input.disabled = box.checked; if (box.checked) input.value = ""; else if (!input.value) input.value = "15:00"; };
+  box.onchange = update;
+  if (clock) input.value = clock;
+  update();
+}
+
 function bindRepeatToggle(prefix) {
   const select = document.getElementById(prefix + "Repeat");
   const update = () => {
@@ -1672,6 +1730,7 @@ function openNewTaskModal(ds) {
       <div class="field"><label>Дата</label><input id="nwTDate" type="date" value="${ds || state.selectedDay}" /></div>
       <div class="field"><label>Время</label><input id="nwTTime" type="time" value="15:00" /></div>
     </div>
+    ${noTimeToggle("nwT", "15:00")}
     <div class="shift-top-grid">
       ${taskDuration("nwT")}
       <div class="field"><label>Срочность</label>
@@ -1714,6 +1773,7 @@ function openNewTaskModal(ds) {
       <button class="btn-primary" onclick="createTask(this)">Добавить</button>
     </div>`);
   bindRepeatToggle("nwT");
+  bindNoTimeToggle("nwT", "15:00");
 }
 
 async function createTask(button) {
@@ -1725,7 +1785,7 @@ async function createTask(button) {
     title,
     comment: document.getElementById("nwTComment").value,
     date: document.getElementById("nwTDate").value,
-    scheduled_time: document.getElementById("nwTTime").value,
+    scheduled_time: document.getElementById("nwTNoTime").checked ? "" : document.getElementById("nwTTime").value,
     duration_min: readTaskDuration("nwT"),
     visibility: document.getElementById("nwTVis").value,
     mandatory: document.getElementById("nwTBase").checked,
@@ -1905,11 +1965,33 @@ function showOrderForm(order) {
       ${input("prepaid", "Предоплата (₽)", "number")}
       ${input("balance", "Фактический остаток (₽)", "number")}
       <label><input name="balance_paid" type="checkbox" ${order.balance_paid ? "checked" : ""}> Остаток оплачен</label>
+      ${order.id && ME.role === "director" ? `<div style="margin-bottom:10px"><button type="button" class="btn-danger" id="deleteOrderBtn">Удалить заказ</button></div>` : ""}
       <div class="modal-actions">
         <button type="button" class="btn-secondary" onclick="closeModal()">Отмена</button>
         <button type="submit" class="btn-primary">${order.id ? "Сохранить" : "Создать"}</button>
       </div>
     </form>`);
+  if (order.id && ME.role === "director") {
+    document.getElementById("deleteOrderBtn").onclick = () => {
+      openModal(`
+        <div class="section-title">Удалить заказ «${esc(order.client)}»?</div>
+        <p>Заказ будет удалён безвозвратно.</p>
+        <div class="modal-actions">
+          <button class="btn-secondary" id="cancelDeleteOrder">Отмена</button>
+          <button class="btn-danger" id="confirmDeleteOrder">Удалить</button>
+        </div>`);
+      document.getElementById("cancelDeleteOrder").onclick = () => showOrderForm(order);
+      document.getElementById("confirmDeleteOrder").onclick = async e => {
+        e.target.disabled = true;
+        try {
+          await api(`/api/orders/${order.id}`, { method: "DELETE" });
+          state.ordersCache = null;
+          closeModal();
+          render();
+        } catch (error) { showActionError(error); }
+      };
+    };
+  }
   const form = document.getElementById("orderForm");
   const mode = form.elements.budget_mode;
   const maxAmount = form.elements.amount_max;

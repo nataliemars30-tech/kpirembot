@@ -102,6 +102,7 @@ def _task_json(t: dict, employee: dict, manager: bool) -> dict:
         "mandatory": bool(t.get("mandatory")),
         "require_photo": bool(t.get("require_photo")),
         "duration_min": t.get("duration_min") or 30,
+        "actual_minutes": t.get("actual_minutes"),
         "visibility": t.get("visibility") or "all",
         "carried": t.get("carried") or 0,
         "template_id": t.get("template_id"),
@@ -189,8 +190,10 @@ def _is_overdue(t: dict) -> bool:
     if t["status"] not in ("pending", "in_hour", "waiting_photo"):
         return False
     try:
+        if not t.get("scheduled_time"):
+            return t["date"] < today()
         return t["date"] < today() or (
-            t["date"] == today() and bool(t.get("scheduled_time")) and t["scheduled_time"] < now_time()
+            t["date"] == today() and t["scheduled_time"] < now_time()
         )
     except TypeError:
         return False
@@ -440,8 +443,12 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
 
         try:
             start = _date.fromisoformat(payload.get("date") or today())
-            hour, minute = map(int, (payload.get("scheduled_time") or "12:00").split(":"))
-            time_s = datetime(2000, 1, 1, hour, minute).strftime("%H:%M")
+            raw_clock = payload.get("scheduled_time")
+            if raw_clock:
+                hour, minute = map(int, raw_clock.split(":"))
+                time_s = datetime(2000, 1, 1, hour, minute).strftime("%H:%M")
+            else:
+                time_s = ""
             duration = int(payload.get("duration_min") or 30)
             if not 1 <= duration <= 660:
                 raise ValueError()
@@ -618,8 +625,8 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                 kw["title"] = payload["title"].strip()
             if payload.get("date") and payload["date"] != task["date"]:
                 target_date = payload["date"]
-            if payload.get("scheduled_time"):
-                kw["scheduled_time"] = payload["scheduled_time"]
+            if "scheduled_time" in payload:
+                kw["scheduled_time"] = payload["scheduled_time"] or ""
             if payload.get("assigned_to"):
                 target = payload["assigned_to"]
                 if target == "shift":
@@ -746,6 +753,14 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         if not order:
             raise HTTPException(status_code=404, detail="Заказ не найден")
         return _order_json(order)
+
+    @routes.delete("/api/orders/{order_id}")
+    async def delete_order(order_id: int, user: WebAppUser = Depends(current_user)):
+        if not await is_manager(await _registered_user(user)):
+            raise HTTPException(status_code=403, detail="Удаление заказа доступно директору")
+        if not await db.delete_order(order_id):
+            raise HTTPException(status_code=404, detail="Заказ не найден")
+        return {"ok": True}
 
     @routes.post("/api/orders/import/reminders")
     async def import_reminders(payload: dict, user: WebAppUser = Depends(current_user)):
@@ -1067,6 +1082,14 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             minutes = int(payload.get("minutes") or 30)
             snooze_str = (datetime.now(MSK) + timedelta(minutes=minutes)).strftime("%H:%M")
             await db.update_task(task_id, snoozed_until=snooze_str, sent_at=None)
+        elif action == "actual_minutes":
+            try:
+                minutes = int(payload.get("minutes"))
+            except (TypeError, ValueError):
+                raise HTTPException(400, "Укажите число минут")
+            if not 1 <= minutes <= 1440:
+                raise HTTPException(400, "Фактическое время: от 1 до 1440 минут")
+            await db.update_task(task_id, actual_minutes=minutes)
         elif action == "cancel":
             if not await is_manager(u):
                 raise HTTPException(status_code=403, detail="Только директор")

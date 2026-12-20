@@ -249,6 +249,31 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.client.put("/api/orders/19", json={"client": "Чужое"})).status_code, 403)
             self.assertEqual(update_order.await_count, 2)
 
+    async def test_task_without_time_can_be_created(self):
+        self.actor = 103
+        with patch.object(api.db, "create_custom_task", AsyncMock(return_value=41)) as create_mock, \
+             patch.object(api.db, "update_task", AsyncMock(return_value=41)):
+            response = await self.client.post("/api/tasks", json={
+                "kind": "custom", "title": "Разобрать коробки", "date": DAY,
+                "scheduled_time": "", "duration_min": 30,
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(create_mock.await_args.args[3], "")
+
+    async def test_director_can_delete_order(self):
+        with patch.object(api.db, "delete_order", AsyncMock(return_value=True)) as delete_mock:
+            self.assertEqual((await self.client.delete("/api/orders/19")).status_code, 200)
+            delete_mock.assert_awaited_once_with(19)
+            self.actor = 103
+            self.assertEqual((await self.client.delete("/api/orders/19")).status_code, 403)
+
+    async def test_florist_can_set_actual_minutes(self):
+        self.actor = 103
+        with patch.object(api.db, "update_task", AsyncMock(return_value=17)) as update_mock:
+            response = await self.client.post("/api/tasks/17/status", json={"action": "actual_minutes", "minutes": 45})
+            self.assertEqual(response.status_code, 200, response.text)
+            update_mock.assert_awaited_with(17, actual_minutes=45)
+
     async def test_snooze_completed_task_rejected(self):
         self.task["status"] = "done"
         response = await self.client.post("/api/tasks/17/status", json={"action": "snooze", "minutes": 30})

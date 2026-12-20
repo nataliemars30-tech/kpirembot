@@ -259,6 +259,7 @@ async def init_db():
             "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS duration_min INTEGER DEFAULT 30",
             "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS visibility TEXT DEFAULT 'all'",
             "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS carried INTEGER DEFAULT 0",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS actual_minutes INTEGER",
         ]
         for sql in migrations:
             await conn.execute(sql)
@@ -1410,6 +1411,11 @@ async def get_order(order_id: int) -> dict | None:
         except Exception:
             d["refs"] = []
     return d
+
+
+async def delete_order(order_id: int) -> bool:
+    async with pool().acquire() as conn:
+        return bool(await conn.fetchval("DELETE FROM orders WHERE id=$1 RETURNING id", order_id))
 
 
 async def update_order(order_id: int, **kwargs):

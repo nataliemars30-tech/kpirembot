@@ -501,6 +501,12 @@ async def dispatch_callback(update, ctx):
         if user and task and task["assigned_to"] == user["id"] and task["status"] == "pending" and not task.get("rollover_missed"):
             await db.update_task(task_id, ack_at=now_iso())
             await safe_edit(q, f"Принято · {task['title']}")
+            if user["role"] != "director":
+                await send_to_director(
+                    ctx.bot,
+                    notification("✅ Задача принята", f"{user['name']} · {task['title']}",
+                                 f"Исполнитель подтвердил получение задачи ({task['date'][8:]}.{task['date'][5:7]})"),
+                    parse_mode="HTML")
         else:
             await unavailable_callback(q)
         return

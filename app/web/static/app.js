@@ -1013,7 +1013,7 @@ async function renderCalendar(version) {
       shift_days: {...data.shift_days, ...next?.shift_days},
     };
     const ordersByDay = {};
-    odata.orders.forEach(o => (ordersByDay[o.date] = ordersByDay[o.date] || []).push(o));
+    odata.orders.filter(order => order.status !== "done").forEach(o => (ordersByDay[o.date] = ordersByDay[o.date] || []).push(o));
 
     let days = [];
     for (let i = 0; i < 7; i++) days.push(addDays(start, i));
@@ -1058,7 +1058,7 @@ async function renderCalendar(version) {
   ]);
   if (version !== state.viewVersion) return;
   const ordersByDay = {};
-  odata.orders.forEach(o => (ordersByDay[o.date] = ordersByDay[o.date] || []).push(o));
+  odata.orders.filter(order => order.status !== "done").forEach(o => (ordersByDay[o.date] = ordersByDay[o.date] || []).push(o));
 
   let cells = [];
   for (let i = 0; i < offset; i++) cells.push(null);
@@ -1156,7 +1156,7 @@ function calendarPhoto(ref) {
 }
 
 function renderDayEventsList(ds, monthData, ordersByDay, timeline = false) {
-  const items = (ordersByDay[ds] || []).map(order => ({
+  const items = (ordersByDay[ds] || []).filter(order => order.status !== "done").map(order => ({
     kind:"order", id:order.id, time:order.time, title:`${order.type_label} · ${order.client}`,
     subtitle:order.delivery, photo:order.refs?.[0] ? calendarPhoto(order.refs[0]) : "", done:order.status === "done",
   }));

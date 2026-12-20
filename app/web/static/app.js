@@ -242,7 +242,7 @@ async function renderDay(version = state.viewVersion) {
   const container = document.getElementById("viewContainer");
   const ds = state.selectedDay;
   const fid = roleFloristId();
-  const isFlorist = (ME.role !== "director" && ["Аня", "Кристина"].includes(ME.name)) || Boolean(fid && ME.florists.find(f => f.id === fid)?.shift_staff);
+  const isFlorist = (ME.role !== "director" && ME.shift_staff) || Boolean(fid && ME.florists.find(f => f.id === fid)?.shift_staff);
 
   const data = await loadDayData(ds, fid);
   if (version !== state.viewVersion) return;
@@ -276,7 +276,7 @@ async function renderDay(version = state.viewVersion) {
     </div>`;
 
   const isOffice = !isFlorist;
-  const shiftTasks = state.role === "all" && ME.role === "director"
+  const shiftTasks = state.role === "my" && ME.role === "director"
     ? tasks.filter(task => task.florist_id === ME.id) : tasks;
   const shiftTaskMins = shiftTasks.reduce((total, task) => total + (task.done && task.actual_minutes ? task.actual_minutes : (task.duration_min || 30)), 0);
   const shiftHtml = renderShiftTime(shiftTaskMins, isOffice ? 0 : salesMins, isOff);
@@ -591,7 +591,7 @@ function taskCardHtml(t) {
   const person = (ME.florists || []).find(f => f.id === t.florist_id)?.name ||
     (t.florist_id === ME.id ? "Мои" : t.florist_name);
   const label = { "urg-today": "🔥 Сегодня", "urg-imp": "📌 Важно", "urg-win": "🌿 Окно" }[urgency.cls] || urgency.label;
-  const points = t.points ? `${t.points > 0 ? "+" : ""}${fmt(t.points)} б.` : "";
+  const duration = t.duration_min ? hoursAndMinutes(t.duration_min) : "";
   const transfer = t.carried > 0
     ? `перенос ${fmt(t.carried)}${t.move_limit != null ? "/" + fmt(t.move_limit) : ""}` : "";
   return `
@@ -599,10 +599,10 @@ function taskCardHtml(t) {
       <div class="task-row-1">
         <time class="task-time">${esc(t.scheduled_time || "В течение дня")}</time>
         <div class="task-name">${esc(t.title)}${t.mandatory ? ' <span class="card-base">БАЗА</span>' : ""}</div>
-        <span class="card-points">${points}</span>
+        <span class="card-points" title="Длительность задачи">${esc(duration)}</span>
         <button type="button" class="check-btn ${t.done ? "checked" : ""} ${!t.can_complete ? "check-unavailable" : ""}" data-toggle="${t.id}"
           aria-label="${t.done ? "Задача выполнена" : !t.can_complete ? "Почему задача недоступна" : t.require_photo ? "Загрузить фотоотчёт" : "Отметить выполненной"}"
-          ${pendingTasks.has(t.id) ? "disabled" : ""} ${pendingTasks.has(t.id) ? 'aria-busy="true"' : ""} aria-pressed="${t.done}">${t.done ? "✓" : t.require_photo && t.can_complete ? "📷" : ""}</button>
+          ${pendingTasks.has(t.id) ? "disabled" : ""} ${pendingTasks.has(t.id) ? 'aria-busy="true"' : ""} aria-pressed="${t.done}">${t.done ? "✓" : ""}</button>
       </div>
       <div class="task-row-2">
         <span class="badge-urg ${urgency.cls}">${label}</span>
@@ -1370,7 +1370,7 @@ function openTaskModal(id) {
     state.openTask = t;
     if (ME.role !== "director") {
       openModal(`<div class="form-hero form-edit task-form-head">${taskCloseButton}<h2>${esc(t.title)}</h2>
-        <p>${esc(shortDay(t.date))} · ${esc(t.scheduled_time)}</p></div>
+        <p>${esc(shortDay(t.date))} · ${esc(t.scheduled_time || "В течение дня")} · ${t.points ? esc(t.points) + " б." : ""}</p></div>
         ${t.comment ? `<div class="field"><label>Комментарий</label><p class="task-comment">${esc(t.comment)}</p></div>` : ""}${taskDetailsButtons(t)}`);
       return;
     }

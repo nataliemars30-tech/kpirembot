@@ -316,10 +316,11 @@ async def job_composition_check_4day(app):
 # ── Разовые задачи ─────────────────────────────────────────
 
 async def can_notify_worker(employee):
+    """Назначения и напоминания по задачам — только сменному флористу."""
     if not employee or not employee.get("active"):
         return False
     if employee["role"] != "florist" or name_key(employee["name"]) == "арсен":
-        return True
+        return False
     return await shifts.on_duty(employee, today_msk())
 
 

@@ -279,7 +279,7 @@ async function renderDay(version = state.viewVersion) {
   const shiftTasks = state.role === "my" && ME.role === "director"
     ? tasks.filter(task => task.florist_id === ME.id) : tasks;
   const shiftTaskMins = shiftTasks.reduce((total, task) => total + (task.done && task.actual_minutes ? task.actual_minutes : (task.duration_min || 30)), 0);
-  const shiftHtml = renderShiftTime(shiftTaskMins, isOffice ? 0 : salesMins, isOff);
+  const shiftHtml = renderShiftTime(shiftTaskMins, isOffice ? 0 : salesMins, isOff, isOffice ? 720 : 660);
 
   const showSalesList = isFlorist && (ME.role !== "director" || data.salesSync === "test" ||
     data.salesSync === "unconfigured" || isOff);
@@ -309,20 +309,13 @@ async function renderDay(version = state.viewVersion) {
     </div>
     <div id="dayTaskRows">${dayTaskRows(tasks, approvals, isOff)}</div>
     ${!testMode ? `
-      <details class="card" id="shipmentPanel" aria-label="Отгрузки МойСклад">
+      <section class="card" id="shipmentPanel" aria-label="Отгрузки МойСклад">
         <summary><strong>Отгрузки МойСклад</strong> <span class="summary-stat-label">нажмите, чтобы загрузить</span></summary>
         <div id="shipmentBody"></div>
-      </details>` : ""}`;
+      </section>` : ""}`;
 
   const shipmentPanel = container.querySelector("#shipmentPanel");
-  if (shipmentPanel) {
-    shipmentPanel.ontoggle = () => {
-      if (shipmentPanel.open && !shipmentPanel.dataset.loaded) {
-        shipmentPanel.dataset.loaded = "1";
-        loadShipments(ds, null, data.allSales);
-      }
-    };
-  }
+  if (shipmentPanel) loadShipments(ds, null, data.allSales);
   container.querySelectorAll("[data-day-filter]").forEach(button => button.onclick = () => {
     const filter = button.dataset.dayFilter;
     if (filter === "orders") {
@@ -423,8 +416,8 @@ function refreshDayListOnly() {
   rows.innerHTML = dayTaskRows(state.tasks, state.dayProjection.approvals, state.dayProjection.isOff);
 }
 
-function renderShiftTime(taskMins, salesMins, isOff) {
-  const capacity = isOff ? 0 : 720;
+function renderShiftTime(taskMins, salesMins, isOff, shiftMinutes = 660) {
+  const capacity = isOff ? 0 : shiftMinutes;
   const breakMins = isOff ? 0 : 60;
   const occupied = taskMins + salesMins + breakMins;
   const free = capacity - occupied;
@@ -436,7 +429,7 @@ function renderShiftTime(taskMins, salesMins, isOff) {
   ].filter(item => item.minutes > 0);
   return `<div class="card day-shift">
     <div class="shift-summary">
-      <strong>${isOff ? "Выходной по графику" : "Смена 12 ч"}</strong>
+      <strong>${isOff ? "Выходной по графику" : "Смена " + shiftMinutes / 60 + " ч"}</strong>
       ${isOff ? "" : `<span>${free < 0 ? "Сверх плана " : "Свободно "}${hoursAndMinutes(Math.abs(free))}</span>`}
     </div>
     ${isOff ? "" : `<div class="day-plan">Занято ${hoursAndMinutes(occupied)} · включая перерыв 1 ч</div>`}
@@ -479,7 +472,6 @@ async function loadShipments(day, fid, accounted, offset = 0) {
   const panel = document.getElementById("shipmentBody");
   if (!panel) return;
   const title = "<strong>Отгрузки МойСклад</strong>";
-  const expanded = offset > 0 || Boolean(panel.querySelector("details[open]"));
   const query = new URLSearchParams({day, offset, include_summary: true});
   if (fid) query.set("florist_id", fid);
   try {
@@ -487,10 +479,9 @@ async function loadShipments(day, fid, accounted, offset = 0) {
     if (!panel.isConnected) return;
     const credits = new Map(accounted.filter(sale => sale.source === "moysklad").map(sale => [sale.id, sale]));
     const points = [...credits.values()].reduce((total, sale) => total + (sale.points || 0), 0);
-    panel.innerHTML = `<details ${expanded ? "open" : ""}>
-      <summary><span>${title} · <strong>${fmt(page.total_kopecks / 100)} ₽</strong></span>
-        <small>${fmt(page.conducted_count)} продаж · ${fmt(points)} б. учтено</small></summary>
-      <div class="shipment-list"></div></details>`;
+    panel.innerHTML = `<div class="shipments-head"><span>${title} · <strong>${fmt(page.total_kopecks / 100)} ₽</strong></span></div>
+        <small>${fmt(page.conducted_count)} продаж · ${fmt(points)} б. учтено</small>
+      <div class="shipment-list"></div>`;
     const list = panel.querySelector(".shipment-list");
     list.innerHTML = page.rows.length ? page.rows.map((item, index) => {
       const credit = credits.get(item.id);

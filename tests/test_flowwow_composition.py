@@ -180,3 +180,16 @@ async def test_today_placeholder_repair_updates_same_id_preserving_amount(monkey
     assert result == "existing"
     assert len(writes) == 1
     assert writes[0].url.path.endswith("/demand/existing")
+
+
+def test_settlement_matches_order_27491773_without_double_counting():
+    from app.flowwow_finance import settlement
+    raw = {"price": "31500", "costDetails": {
+        "currency": "RUB", "commissionSum": {"value": 12490}, "clientBonuses": {"value": 1153},
+        "rentCost": {"value": 0}, "deliveryCompensationCost": {"value": 153},
+        "commission": {"value": 11529}, "acquirePercent": {"value": 961},
+        "productCommissions": [{"value": 11529}],
+    }}
+    assert settlement(raw)["net_kopecks"] == 1770400
+    assert settlement(raw)["deductions_kopecks"] == 1379600
+    assert settlement({"price": 31500}) is None

@@ -2,6 +2,7 @@
 import json
 import hashlib
 import logging
+from pathlib import Path
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 import unicodedata
 
@@ -47,13 +48,12 @@ async def recipe(client, item, shop_id, flowwow_headers):
     if len(matches) != 1:
         raise RuntimeError("Flowwow не вернул однозначную карточку заказанного товара")
     product = matches[0]
-    components = product.get("consist")
+    components = product.get("consist") or (product.get("properties") or {}).get("consist")
     if not components:
-        log.info("Flowwow recipe diagnostic product=%s fields=%s", product.get("productId"), sorted(product))
-        log.info("Flowwow recipe diagnostic recipe_fields=%s", json.dumps({
-            key: value for key, value in product.items() if any(part in key.casefold()
-            for part in ("consist", "compos", "propert", "content"))
-        }, ensure_ascii=False))
+        snapshots = json.loads(Path(__file__).with_name("flowwow_recipes.json").read_text())
+        components = snapshots.get(str(product.get("productId")))
+        if components:
+            log.info("Flowwow product %s uses saved mini-bot recipe", product.get("productId"))
     if not isinstance(components, list) or not components:
         raise RuntimeError("В карточке Flowwow не заполнен состав")
     result = []
@@ -61,7 +61,7 @@ async def recipe(client, item, shop_id, flowwow_headers):
         name = str(component.get("name") or "").strip()
         if not name or component.get("measure") != 1:
             raise RuntimeError("Состав Flowwow должен содержать наименования и количество в штуках")
-        result.append((name, positive_count(component.get("val"))))
+        result.append((name, positive_count(component.get("val") if component.get("val") is not None else component.get("quantity"))))
     return result
 
 

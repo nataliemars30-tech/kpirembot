@@ -214,11 +214,20 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
             defaults = None if repair else await _moysklad_defaults(client, headers)
             moment = f"{order['delivery_date']} {order['time_from'] or '12:00'}:00"
             unresolved = []
-            priced_order = {**order, "price_kopecks": current["sum"]} if repair else order
+            document_amount = (order["settlement"]["net_kopecks"] if order.get("settlement")
+                               else current["sum"] if repair else order["price_kopecks"])
+            priced_order = {**order, "price_kopecks": int(document_amount)}
             positions = await demand_positions(client, priced_order, shop_id=_shop_id(),
                                                flowwow_headers=_headers(), moysklad_headers=headers,
                                                unresolved=unresolved)
             description = f"Заказ Flowwow №{order['id']} · {order['client_name']} · {order['delivery_type']}"
+            if order.get("settlement"):
+                finance = order["settlement"]
+                description += (f"\nОплачено клиентом {finance['paid_kopecks']/100:.2f} ₽; "
+                                f"удержания {finance['deductions_kopecks']/100:.2f} ₽; "
+                                f"к выплате {finance['net_kopecks']/100:.2f} ₽.")
+            else:
+                description += "\nУдержания Flowwow не подтверждены: сумма требует сверки."
             if unresolved:
                 description += "\nТребуется сопоставление состава, остатки этих компонентов не списаны: " + ", ".join(unresolved)
             if repair:
@@ -268,16 +277,20 @@ async def sync_flowwow_orders(days_back: int = 2, days_ahead: int = 14) -> int:
             return 0
         saved = 0
         for raw in raw_orders:
-            if int(raw["id"]) == 27491773:
+            finance = None
+            if int(raw.get("status") or 1) in SCORED_STATUSES:
                 try:
                     async with httpx.AsyncClient(base_url=FLOWWOW_BASE, headers=_headers(), timeout=15) as details_client:
-                        detail = await _get_json(details_client, "/orders/view", {"shopId": _shop_id(), "orderId": 27491773})
-                    log.info("Flowwow finance diagnostic 27491773 fields=%s", sorted(detail.keys()))
-                    cost = detail.get("costDetails")
-                    log.info("Flowwow finance diagnostic 27491773 costDetails=%s", json.dumps(cost, ensure_ascii=False))
+                        detail = await _get_json(details_client, "/orders/view", {"shopId": _shop_id(), "orderId": int(raw["id"])})
+                    from app.flowwow_finance import settlement
+                    finance = settlement(detail)
+                    if finance:
+                        log.info("Flowwow order %s settlement paid=%s deductions=%s net=%s",
+                                 raw["id"], finance["paid_kopecks"], finance["deductions_kopecks"], finance["net_kopecks"])
                 except Exception:
-                    log.warning("Flowwow finance diagnostic 27491773 failed")
+                    log.warning("Flowwow order %s settlement could not be verified", raw["id"])
             order = normalize_order(raw)
+            order["settlement"] = finance
             scheduled = await db.get_scheduled_florists(order["delivery_date"])
             order["assigned_to"] = scheduled[0]["id"] if scheduled else None
             is_new_or_changed = await db.upsert_flowwow_order(order)

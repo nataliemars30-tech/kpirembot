@@ -22,7 +22,10 @@ def settlement(raw):
         return None
     if any(not isinstance(details.get(key), dict) or "value" not in details[key] for key in fields):
         return None
-    paid = amount(raw.get("price"))
+    income_fields = ("productPrice", "dopProductPrice", "delivery")
+    if any(not isinstance(details.get(key), dict) or "value" not in details[key] for key in income_fields):
+        return None
+    paid = sum(amount(details[key]["value"]) for key in income_fields)
     deductions = {key: amount(details[key]["value"]) for key in fields}
     total = sum(deductions.values())
     if total > paid:

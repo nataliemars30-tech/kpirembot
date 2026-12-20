@@ -209,6 +209,10 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
                 response.raise_for_status()
                 old_positions = response.json().get("rows") or []
                 repair = len(old_positions) == 1 and old_positions[0].get("assortment", {}).get("name") == "Заказ Flowwow"
+                finance = order.get("settlement")
+                amount_changed = finance and current.get("sum") != finance["net_kopecks"]
+                if not repair and amount_changed and "Оплачено клиентом" in (current.get("description") or ""):
+                    repair = True
                 if not repair:
                     return current["id"]
             defaults = None if repair else await _moysklad_defaults(client, headers)

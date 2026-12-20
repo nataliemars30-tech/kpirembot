@@ -1,11 +1,20 @@
 """Resolve Flowwow recipes to stocked MoySklad products before creating a demand."""
 import json
+import hashlib
+import logging
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 import unicodedata
 
 import httpx
 
 from app.web.moysklad import API_ROOT
+
+log = logging.getLogger(__name__)
+
+
+class UnmatchedComponent(RuntimeError):
+    pass
+
 
 FLOWWOW_PRODUCTS = "https://apis.flowwow.com/apiseller/products"
 
@@ -57,16 +66,35 @@ async def stocked_product(client, name, headers):
     payload = response.json()
     rows = payload.get("rows") or []
     if payload.get("meta", {}).get("size", len(rows)) > len(rows):
-        raise RuntimeError("Слишком много совпадений номенклатуры для компонента состава")
+        raise UnmatchedComponent("Слишком много совпадений номенклатуры для компонента состава")
     matches = [row for row in rows if normalized_name(row.get("name", "")) == normalized_name(name)
                and not row.get("archived")]
     if len(matches) != 1:
-        raise RuntimeError(f"Компонент «{name[:120]}»: в МойСклад найдено точных совпадений {len(matches)}")
+        raise UnmatchedComponent(f"Компонент «{name[:120]}»: в МойСклад найдено точных совпадений {len(matches)}")
     product = matches[0]
     meta = product.get("meta") or {}
     if meta.get("type") != "product" or not str(meta.get("href", "")).startswith(f"{API_ROOT}entity/product/"):
         raise RuntimeError("Компонент состава не является складским товаром МойСклад")
     return product
+
+
+
+async def unresolved_service(client, name, headers):
+    code = "fw-unmatched:" + hashlib.sha256(normalized_name(name).encode()).hexdigest()[:24]
+    response = await client.get(f"{API_ROOT}entity/service",
+                                params={"filter": f"externalCode={code}", "limit": 2}, headers=headers)
+    response.raise_for_status()
+    rows = response.json().get("rows") or []
+    if len(rows) > 1:
+        raise RuntimeError("Дубли служебной позиции несопоставленного состава")
+    if rows:
+        return rows[0]
+    response = await client.post(f"{API_ROOT}entity/service", headers=headers, json={
+        "name": f"Сопоставить: {name}"[:255], "externalCode": code,
+        "description": "Компонент Flowwow не сопоставлен со складским товаром. Требует замены в отгрузке. Остатки не списаны.",
+    })
+    response.raise_for_status()
+    return response.json()
 
 
 def priced_positions(components, total_kopecks):
@@ -95,7 +123,7 @@ def priced_positions(components, total_kopecks):
     return positions
 
 
-async def demand_positions(client: httpx.AsyncClient, order, *, shop_id, flowwow_headers, moysklad_headers):
+async def demand_positions(client: httpx.AsyncClient, order, *, shop_id, flowwow_headers, moysklad_headers, unresolved=None):
     items = json.loads(order.get("items_json") or "[]")
     if not items:
         raise RuntimeError("В заказе Flowwow отсутствуют товары")
@@ -109,5 +137,12 @@ async def demand_positions(client: httpx.AsyncClient, order, *, shop_id, flowwow
             names[key] = name
     components = []
     for key, quantity in counts.items():
-        components.append((await stocked_product(client, names[key], moysklad_headers), quantity))
+        try:
+            product = await stocked_product(client, names[key], moysklad_headers)
+        except UnmatchedComponent:
+            if unresolved is None:
+                raise
+            product = await unresolved_service(client, names[key], moysklad_headers)
+            unresolved.append(names[key])
+        components.append((product, quantity))
     return priced_positions(components, order["price_kopecks"])

@@ -677,7 +677,7 @@ def setup_scheduler(app) -> AsyncIOScheduler:
                           misfire_grace_time=3600)
         from app.flowwow import configured as flowwow_configured, sync_flowwow_orders
         if flowwow_configured():
-            scheduler.add_job(wrapn(job_flowwow_sync), "interval", minutes=3)
+            scheduler.add_job(wrapn(job_flowwow_sync), "interval", minutes=3, next_run_time=now_msk())
 
         scheduler.add_job(wrapn(job_vitrina_bouquets), CronTrigger(hour=vh, minute=vm, timezone=tz))
         scheduler.add_job(wrapn(job_vitrina_compositions), CronTrigger(hour=ch, minute=cm, timezone=tz))

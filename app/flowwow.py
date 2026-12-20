@@ -194,14 +194,39 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(12, connect=4)) as client:
             existing = await client.get(f"{API_ROOT}entity/demand",
-                                        params={"filter": f"externalCode={external_code}", "limit": 1}, headers=headers)
+                                        params={"filter": f"externalCode={external_code}", "limit": 2}, headers=headers)
             existing.raise_for_status()
-            if existing.json().get("rows"):
-                return existing.json()["rows"][0]["id"]
-            defaults = await _moysklad_defaults(client, headers)
+            existing_rows = existing.json().get("rows") or []
+            current = existing_rows[0] if existing_rows else None
+            if len(existing_rows) > 1:
+                raise RuntimeError("Несколько отгрузок для одного заказа Flowwow")
+            repair = False
+            if current:
+                if order["delivery_date"] != today() or current.get("name") != f"FW-{order['id']}":
+                    return current["id"]
+                response = await client.get(f"{API_ROOT}entity/demand/{current['id']}/positions",
+                                            params={"expand": "assortment", "limit": 1000}, headers=headers)
+                response.raise_for_status()
+                old_positions = response.json().get("rows") or []
+                repair = len(old_positions) == 1 and old_positions[0].get("assortment", {}).get("name") == "Заказ Flowwow"
+                if not repair:
+                    return current["id"]
+            defaults = None if repair else await _moysklad_defaults(client, headers)
             moment = f"{order['delivery_date']} {order['time_from'] or '12:00'}:00"
-            positions = await demand_positions(client, order, shop_id=_shop_id(),
-                                               flowwow_headers=_headers(), moysklad_headers=headers)
+            unresolved = []
+            priced_order = {**order, "price_kopecks": current["sum"]} if repair else order
+            positions = await demand_positions(client, priced_order, shop_id=_shop_id(),
+                                               flowwow_headers=_headers(), moysklad_headers=headers,
+                                               unresolved=unresolved)
+            description = f"Заказ Flowwow №{order['id']} · {order['client_name']} · {order['delivery_type']}"
+            if unresolved:
+                description += "\nТребуется сопоставление состава, остатки этих компонентов не списаны: " + ", ".join(unresolved)
+            if repair:
+                response = await client.put(f"{API_ROOT}entity/demand/{current['id']}",
+                                            json={"positions": positions, "description": description}, headers=headers)
+                response.raise_for_status()
+                log.info("Flowwow order %s demand %s recipe repaired; unmatched=%s", order["id"], current["id"], len(unresolved))
+                return current["id"]
             body = {
                 "externalCode": external_code,
                 "name": f"FW-{order['id']}",
@@ -211,7 +236,7 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
                 "agent": defaults["agent"],
                 "store": defaults["store"],
                 "positions": positions,
-                "description": f"Заказ Flowwow №{order['id']} · {order['client_name']} · {order['delivery_type']}",
+                "description": description,
             }
             if defaults["sales_channel"]:
                 body["salesChannel"] = defaults["sales_channel"]
@@ -219,6 +244,7 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
             if created.status_code not in (200, 201):
                 log.warning("MoySklad demand for Flowwow %s failed: %s %s", order["id"], created.status_code, created.text[:300])
                 return None
+            log.info("Flowwow order %s demand created; unmatched=%s", order["id"], len(unresolved))
             return created.json().get("id")
     except RuntimeError as error:
         log.warning("MoySklad sync for Flowwow %s: %s", order["id"], error)
@@ -242,6 +268,15 @@ async def sync_flowwow_orders(days_back: int = 2, days_ahead: int = 14) -> int:
             return 0
         saved = 0
         for raw in raw_orders:
+            if int(raw["id"]) == 27491773:
+                try:
+                    async with httpx.AsyncClient(base_url=FLOWWOW_BASE, headers=_headers(), timeout=15) as details_client:
+                        detail = await _get_json(details_client, "/orders/view", {"shopId": _shop_id(), "orderId": 27491773})
+                    log.info("Flowwow finance diagnostic 27491773 fields=%s", sorted(detail.keys()))
+                    cost = detail.get("costDetails")
+                    log.info("Flowwow finance diagnostic 27491773 costDetails=%s", json.dumps(cost, ensure_ascii=False))
+                except Exception:
+                    log.warning("Flowwow finance diagnostic 27491773 failed")
             order = normalize_order(raw)
             scheduled = await db.get_scheduled_florists(order["delivery_date"])
             order["assigned_to"] = scheduled[0]["id"] if scheduled else None

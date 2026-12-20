@@ -35,7 +35,7 @@ async def test_recipe_stock_quantities_total_and_distinct_tokens():
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         positions = await demand_positions(client, {
-            "items_json": json.dumps([{"offer_id": "REN-1", "count": 2}]), "price_kopecks": 3150000,
+            "items_json": json.dumps([{"offer_id": "REN-1", "count": 2}]), "price_kopecks": 315000,
         }, shop_id=260, flowwow_headers={"Authorization": "Bearer fw"},
             moysklad_headers={"Authorization": "Bearer ms"})
     quantities = {}
@@ -43,7 +43,7 @@ async def test_recipe_stock_quantities_total_and_distinct_tokens():
         href = position["assortment"]["meta"]["href"]
         quantities[href] = quantities.get(href, 0) + position["quantity"]
     assert sorted(quantities.values()) == [2, 14]
-    assert sum(Decimal(str(p["price"])) * p["quantity"] for p in positions) == 3150000
+    assert sum((Decimal(str(p["price"])) * p["quantity"] * (1 - Decimal(str(p.get("discount", 0))) / 100)).quantize(Decimal("1")) for p in positions) == 315000
     assert len(requests) == 3
 
 
@@ -66,10 +66,11 @@ async def test_missing_or_ambiguous_stock_fails_without_writes(stock):
 
 
 def test_price_rounding_keeps_every_unit_and_kopeck():
-    positions = priced_positions([(product(), 7), (product("Лента", "ribbon"), 2)], 1770400)
+    positions = priced_positions([(product(), 7), (product("Лента", "ribbon"), 2)], 315000)
     assert sum(p["quantity"] for p in positions) == 9
-    assert sum(p["price"] * p["quantity"] for p in positions) == 1770400
-    assert all(type(p["quantity"]) is int for p in positions)
+    assert sum(p["price"] * p["quantity"] * (1 - p["discount"] / 100) for p in positions) == 315000
+    assert all(type(p["quantity"]) is int and p["price"] == 50000 for p in positions)
+    assert len(positions) == 2
 
 
 @pytest.mark.asyncio
@@ -102,7 +103,7 @@ async def test_real_entry_point_posts_recipe_and_preserves_existing_document(mon
             return httpx.Response(200, json={"rows": [product()]})
         if path.endswith("/entity/demand") and request.method == "POST":
             body = json.loads(request.content)
-            assert body["positions"] == [{"quantity": 7, "price": 10000,
+            assert body["positions"] == [{"quantity": 7, "price": 50000, "discount": 80.0,
                                           "assortment": {"meta": product()["meta"]}}]
             assert body["applicable"] is True
             return httpx.Response(200, json={"id": "demand-id"})
@@ -125,30 +126,22 @@ async def test_real_entry_point_posts_recipe_and_preserves_existing_document(mon
 
 
 @pytest.mark.asyncio
-async def test_unmatched_component_creates_explicit_service():
+async def test_unmatched_component_never_creates_any_catalogue_entry():
     requests = []
-
     def handler(request):
         requests.append(request)
         if request.url.host == "apis.flowwow.com":
             return httpx.Response(200, json={"items": [{"offerId": "REN-1", "consist": [
                 {"name": "Роза", "val": 5, "measure": 1},
             ]}]})
-        if request.method == "GET":
-            return httpx.Response(200, json={"rows": []})
-        assert request.url.path.endswith("/entity/service")
-        body = json.loads(request.content)
-        assert body["name"] == "Сопоставить: Роза"
-        return httpx.Response(200, json={"meta": {"type": "service", "href": flowwow.API_ROOT + "entity/service/missing"}})
-
-    unresolved = []
+        assert request.method == "GET"
+        return httpx.Response(200, json={"rows": []})
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        positions = await demand_positions(client, {
-            "items_json": json.dumps([{"offer_id": "REN-1", "count": 1}]), "price_kopecks": 100,
-        }, shop_id=260, flowwow_headers={}, moysklad_headers={}, unresolved=unresolved)
-    assert unresolved == ["Роза"]
-    assert positions[0]["quantity"] == 5
-    assert sum(p["quantity"] * p["price"] for p in positions) == 100
+        with pytest.raises(RuntimeError, match="точных совпадений"):
+            await demand_positions(client, {
+                "items_json": json.dumps([{"offer_id": "REN-1", "count": 1}]), "price_kopecks": 100,
+            }, shop_id=260, flowwow_headers={}, moysklad_headers={}, unresolved=[])
+    assert not any("entity/service" in str(request.url) for request in requests)
 
 
 @pytest.mark.asyncio

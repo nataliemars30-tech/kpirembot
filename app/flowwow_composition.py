@@ -1,9 +1,8 @@
 """Resolve Flowwow recipes to stocked MoySklad products before creating a demand."""
 import json
-import hashlib
 import logging
 from pathlib import Path
-from decimal import Decimal, InvalidOperation, ROUND_FLOOR
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import unicodedata
 
 import httpx
@@ -91,47 +90,35 @@ async def stocked_product(client, name, headers):
 
 
 
-async def unresolved_service(client, name, headers):
-    code = "fw-unmatched:" + hashlib.sha256(normalized_name(name).encode()).hexdigest()[:24]
-    response = await client.get(f"{API_ROOT}entity/service",
-                                params={"filter": f"externalCode={code}", "limit": 2}, headers=headers)
-    response.raise_for_status()
-    rows = response.json().get("rows") or []
-    if len(rows) > 1:
-        raise RuntimeError("Дубли служебной позиции несопоставленного состава")
-    if rows:
-        return rows[0]
-    response = await client.post(f"{API_ROOT}entity/service", headers=headers, json={
-        "name": f"Сопоставить: {name}"[:255], "externalCode": code,
-        "description": "Компонент Flowwow не сопоставлен со складским товаром. Требует замены в отгрузке. Остатки не списаны.",
-    })
-    response.raise_for_status()
-    return response.json()
-
 
 def priced_positions(components, total_kopecks):
-    """Allocate the existing order total without changing it or duplicating stock quantities."""
+    """Preserve catalogue prices and quantities. Only discounts may adjust the total."""
     if type(total_kopecks) is not int or total_kopecks < 0:
         raise RuntimeError("Неверная сумма заказа Flowwow")
-    weights = []
+    merged = {}
     for product, quantity in components:
-        prices = [Decimal(str(price.get("value", 0))) for price in product.get("salePrices", [])]
-        weight = next((price for price in prices if price.is_finite() and price > 0), Decimal(1))
-        weights.append(weight * quantity)
-    total_weight = sum(weights)
-    if not components or total_weight <= 0:
-        raise RuntimeError("Не удалось распределить сумму заказа по составу")
-    allocations = [int((Decimal(total_kopecks) * weight / total_weight).to_integral_value(rounding=ROUND_FLOOR))
-                   for weight in weights]
-    for index in range(total_kopecks - sum(allocations)):
-        allocations[index % len(allocations)] += 1
+        href = product["meta"]["href"]
+        if href in merged:
+            merged[href][1] += quantity
+        else:
+            merged[href] = [product, quantity]
     positions = []
-    for (product, quantity), amount in zip(components, allocations):
-        unit_price, extra = divmod(amount, quantity)
-        # Separate the units receiving one extra kopeck to preserve the exact document total.
-        for count, price in ((quantity - extra, unit_price), (extra, unit_price + 1)):
-            if count:
-                positions.append({"quantity": count, "price": price, "assortment": {"meta": product["meta"]}})
+    for product, quantity in merged.values():
+        prices = [Decimal(str(price.get("value", 0))) for price in product.get("salePrices", [])]
+        price = next((value for value in prices if value.is_finite() and value > 0), None)
+        if price is None:
+            raise RuntimeError("У существующего товара нет исходной цены продажи. Требуется выбор цены.")
+        positions.append({"quantity": quantity, "price": float(price), "assortment": {"meta": product["meta"]}})
+    base = sum(Decimal(str(position["price"])) * position["quantity"] for position in positions)
+    if base <= 0 or total_kopecks > base:
+        raise RuntimeError("Итог Flowwow нельзя получить скидкой к исходным ценам. Требуется решение владельца.")
+    discount = ((base - total_kopecks) * 100 / base).quantize(Decimal("0.00000001"))
+    actual = sum((Decimal(str(position["price"])) * position["quantity"] * (1 - discount / 100))
+                 .quantize(Decimal("1"), rounding=ROUND_HALF_UP) for position in positions)
+    if actual != total_kopecks:
+        raise RuntimeError("Округление скидки не даёт точный итог. Цены не изменены; требуется согласование.")
+    for position in positions:
+        position["discount"] = float(discount)
     return positions
 
 
@@ -141,16 +128,9 @@ async def demand_positions(client: httpx.AsyncClient, order, *, shop_id, flowwow
         raise RuntimeError("В заказе Flowwow отсутствуют товары")
     counts = {}
     names = {}
-    missing_recipes = []
     for item in items:
         multiplier = positive_count(item.get("count"))
-        try:
-            components = await recipe(client, item, shop_id, flowwow_headers)
-        except MissingRecipe:
-            if unresolved is None:
-                raise
-            missing_recipes.append((item.get("name") or "Товар Flowwow", multiplier))
-            continue
+        components = await recipe(client, item, shop_id, flowwow_headers)
         if item.get("_saved_recipe"):
             order["saved_recipe"] = True
         for name, quantity in components:
@@ -159,17 +139,6 @@ async def demand_positions(client: httpx.AsyncClient, order, *, shop_id, flowwow
             names[key] = name
     components = []
     for key, quantity in counts.items():
-        try:
-            product = await stocked_product(client, names[key], moysklad_headers)
-        except UnmatchedComponent:
-            if unresolved is None:
-                raise
-            product = await unresolved_service(client, names[key], moysklad_headers)
-            unresolved.append(names[key])
+        product = await stocked_product(client, names[key], moysklad_headers)
         components.append((product, quantity))
-    for name, quantity in missing_recipes:
-        label = f"Нет состава: {name}"
-        service = await unresolved_service(client, label, moysklad_headers)
-        unresolved.append(label)
-        components.append((service, quantity))
     return priced_positions(components, order["price_kopecks"])

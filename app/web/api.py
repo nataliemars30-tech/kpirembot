@@ -1089,7 +1089,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                 raise HTTPException(status_code=400, detail="Уже выполнена")
             if task.get("require_photo"):
                 raise HTTPException(status_code=400, detail="Для этой задачи нужен фотоотчёт")
-            if not await task_completion.complete(task, u, notify=not test_mode):
+            if not await task_completion.complete(task, u, rating_buttons=True, notify=not test_mode):
                 raise HTTPException(409, "Задача уже изменилась. Откройте её заново.")
         elif action == "snooze":
             if task["status"] in DONE_STATUSES:

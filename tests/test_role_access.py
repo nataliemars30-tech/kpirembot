@@ -119,6 +119,7 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
                 if expected == 200:
                     self.assertEqual(self.complete.await_args.args[1]["id"], EMPLOYEES[actor]["id"])
                     self.assertTrue(self.complete.await_args.kwargs["notify"])
+                    self.assertTrue(self.complete.await_args.kwargs["rating_buttons"])
         self.task["visibility"] = "private"
         self.actor = 104
         self.assertEqual((await self.client.get("/api/task/17")).status_code, 404)

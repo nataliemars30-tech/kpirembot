@@ -522,3 +522,8 @@ button.day-metric[aria-pressed="true"] { outline: 2px solid var(--ink); outline-
 .day-order-copy small { color:var(--muted); font-size:11px; line-height:1.35; }
 .day-order-card.is-done { opacity:.62; }
 @media (max-width:360px) { .day-order-card { gap:8px; padding:10px; } .day-order-card time { flex-basis:80px; font-size:12px; } }
+
+.completed-task-row.completed-order-row { display:grid; background:var(--ord-wedding-bg); border-color:#edc6d5; grid-template-columns:18px 100px minmax(0,1fr); }
+.completed-order-row time { font-size:12px; }
+
+.completed-order-row s { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }

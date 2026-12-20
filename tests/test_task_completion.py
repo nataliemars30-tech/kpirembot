@@ -59,6 +59,7 @@ class TaskCompletionTest(unittest.IsolatedAsyncioTestCase):
         db_conn.execute.assert_awaited_once()
         self.assertIn("task_completion_delivery", db_conn.execute.await_args.args[0])
         self.assertIn("Арсен", db_conn.execute.await_args.args)
+        self.assertIs(db_conn.execute.await_args.args[6], True)
 
     async def test_notification_escapes_text_and_retries_after_telegram_error(self):
         row = dict(task_id=19, title="<Проверка>", actor_name="Арсен & команда",
@@ -80,3 +81,23 @@ class TaskCompletionTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("&lt;Проверка&gt;", call.args[1])
         self.assertNotIn("2026-12-19", call.args[1])
         self.assertIn("delivered_at", db_conn.execute.await_args.args[0])
+
+
+    async def test_completion_delivery_prompts_director_for_rating(self):
+        row = dict(task_id=19, title="Проверка", actor_name="Арсен",
+                   completed_at=MSK.localize(datetime(2026, 12, 19, 12)), photo_id=None, rating_buttons=True)
+        conn = SimpleNamespace(transaction=transaction, execute=AsyncMock(), fetch=AsyncMock(return_value=[row]))
+        @asynccontextmanager
+        async def acquire():
+            yield conn
+        bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=7)))
+        with patch.multiple(task_completion.db, pool=lambda: SimpleNamespace(acquire=acquire),
+                            get_director=AsyncMock(return_value={"telegram_id":101})):
+            await task_completion.deliver(bot)
+        call = bot.send_message.await_args
+        self.assertEqual(call.args[0],101)
+        self.assertIn("Оцените выполнение задачи",call.args[1])
+        self.assertEqual(call.kwargs["parse_mode"],"HTML")
+        buttons = call.kwargs["reply_markup"].inline_keyboard[0]
+        self.assertEqual([button.callback_data for button in buttons],["rate:0:19","rate:1:19","rate:2:19"])
+        self.assertTrue(any("director_msg_id" in item.args[0] for item in conn.execute.await_args_list))

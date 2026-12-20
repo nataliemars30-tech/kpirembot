@@ -36,7 +36,7 @@ async def change_open_status(task, status):
         """, task["id"], task["status"], task["date"], task["assigned_to"], status))
 
 
-async def complete(task, actor, *, photo=None, report=None, submitted=False, rating_buttons=False, notify=True):
+async def complete(task, actor, *, photo=None, report=None, submitted=False, rating_buttons=True, notify=True):
     if not can_complete(task):
         return False
     now = datetime.now(MSK)
@@ -84,6 +84,8 @@ async def deliver(bot):
             text = notification("✅ Задача выполнена", f"{row['actor_name']} · {row['title']}",
                                 when(completed.date().isoformat(), completed.strftime("%H:%M")))
             markup = keyboards.rating_kb(row["task_id"]) if row["rating_buttons"] else None
+            if markup:
+                text += "\nОцените выполнение задачи."
             try:
                 if row["photo_id"]:
                     message = await bot.send_photo(director["telegram_id"], photo=row["photo_id"],
@@ -104,5 +106,6 @@ async def deliver(bot):
                 """, row["task_id"])
             else:
                 await conn.execute("UPDATE task_completion_delivery SET delivered_at=now() WHERE task_id=$1", row["task_id"])
+                log.info("Task completion delivered: task=%s rating_buttons=%s", row["task_id"], bool(markup))
                 if row["rating_buttons"]:
                     await conn.execute("UPDATE tasks SET director_msg_id=$2 WHERE id=$1", row["task_id"], message.message_id)

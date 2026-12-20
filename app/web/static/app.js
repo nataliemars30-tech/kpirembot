@@ -252,7 +252,7 @@ async function renderDay(version = state.viewVersion) {
   const approvals = (data.order_approvals || []).filter(order =>
     state.role === "all" ||
     order.assignee === (state.role === "my" ? ME.id : fid));
-  state.dayProjection = { ds, version, original: data.tasks, approvals, isFlorist, isOff,
+  state.dayProjection = { ds, version, original: data.tasks, approvals, orders: data.orders, isFlorist, isOff,
                           salesMins: sales.reduce((total, sale) => total + (sale.minutes || 0), 0) };
   const tasks = visibleDayTasks(state.dayProjection);
   state.tasks = tasks;
@@ -307,14 +307,7 @@ async function renderDay(version = state.viewVersion) {
     <div class="section-head">
       <div class="section-title">${state.dayFilter === "open" ? "Не выполнено" : "Задачи"}</div>
     </div>
-    <div id="dayTaskRows">${dayTaskRows(tasks, approvals, isOff)}</div>
-    ${daysOrders.some(order => order.source === "flowwow") ? `
-      <section id="dayFlowwowOrders" aria-label="Заказы Flowwow">
-        <div class="section-title task-group">Заказы Flowwow</div>
-        ${daysOrders.filter(order => order.source === "flowwow")
-          .sort((a, b) => Number(a.status === "done") - Number(b.status === "done") || (a.time || "99:99").localeCompare(b.time || "99:99"))
-          .map(flowwowDayCardHtml).join("")}
-      </section>` : ""}
+    <div id="dayTaskRows">${dayTaskRows(tasks, approvals, isOff, daysOrders)}</div>
     ${!testMode ? `
       <section class="card" id="shipmentPanel" aria-label="Отгрузки МойСклад">
         <strong>Отгрузки МойСклад</strong>
@@ -322,11 +315,6 @@ async function renderDay(version = state.viewVersion) {
         <div id="shipmentBody"></div>
       </section>` : ""}`;
 
-  const dayOrders = container.querySelector("#dayFlowwowOrders");
-  if (dayOrders) dayOrders.onclick = event => {
-    const card = event.target.closest("[data-fworder]");
-    if (card) openFlowwowInfo(card.dataset.fworder, daysOrders.find(order => String(order.flowwow_id) === card.dataset.fworder));
-  };
   const shipmentPanel = container.querySelector("#shipmentPanel");
   if (shipmentPanel) loadShipments(ds, null, data.allSales);
   container.querySelectorAll("[data-day-filter]").forEach(button => button.onclick = () => {
@@ -339,7 +327,7 @@ async function renderDay(version = state.viewVersion) {
     state.dayFilter = filter === "open" && state.dayFilter !== "open" ? "open" : null;
     container.querySelector(".section-head .section-title").textContent = state.dayFilter === "open" ? "Не выполнено" : "Задачи";
     const rows = document.getElementById("dayTaskRows");
-    rows.innerHTML = dayTaskRows(state.tasks, approvals, isOff);
+    rows.innerHTML = dayTaskRows(state.tasks, approvals, isOff, daysOrders);
     container.querySelector('[data-day-filter="open"]').setAttribute("aria-pressed", state.dayFilter === "open");
     container.querySelector('[data-day-filter="tasks"]').setAttribute("aria-pressed", state.dayFilter !== "open");
     if (state.dayFilter === "open") rows.scrollIntoView({block:"start", behavior:"smooth"});
@@ -347,6 +335,8 @@ async function renderDay(version = state.viewVersion) {
   const testButton = container.querySelector("[data-complete-notification-test]");
   if (testButton) testButton.onclick = () => completeNotificationTest(notificationTest, testButton);
   document.getElementById("dayTaskRows").onclick = event => {
+    const order = event.target.closest("[data-fworder]");
+    if (order) return openFlowwowInfo(order.dataset.fworder, daysOrders.find(item => String(item.flowwow_id) === order.dataset.fworder));
     const toggle = event.target.closest("[data-toggle]");
     if (toggle) return toggleTaskDone(toggle.dataset.toggle);
     const card = event.target.closest("[data-taskmodal]");
@@ -359,34 +349,54 @@ function visibleDayTasks(projection) {
     .sort((a,b) => Number(a.done) - Number(b.done) || a.scheduled_time.localeCompare(b.scheduled_time));
 }
 
-function dayTaskRows(tasks, approvals, isOff) {
-  const pending = tasks.filter(task => !task.done);
-  const completed = state.dayFilter === "open" ? [] : tasks.filter(task => task.done);
-  let tasksHtml = "";
-  if (ME.role === "director" && state.role === "all") {
-    const myTasks = pending.filter(task => task.florist_id === ME.id);
-    const teamTasks = pending.filter(task => task.florist_id !== ME.id);
-    if (myTasks.length) tasksHtml += '<div class="section-title task-group">Мои задачи</div>' + myTasks.map(taskCardHtml).join("");
-    if (teamTasks.length) tasksHtml += '<div class="section-title task-group">Задачи команды</div>' + teamTasks.map(taskCardHtml).join("");
-  } else {
-    tasksHtml = pending.map(taskCardHtml).join("");
+function dayTaskRows(tasks, approvals, isOff, orders = []) {
+  const entries = tasks.map(task => ({kind:"task", time:task.scheduled_time, done:task.done, data:task}));
+  approvals.forEach(order => entries.push({kind:"approval", time:order.scheduled_time || order.time, done:order.done, data:order}));
+  orders.filter(order => order.source === "flowwow").forEach(order => entries.push({
+    kind:"order", time:order.time, done:order.status === "done", data:order,
+  }));
+  entries.sort((a,b) => (a.time || "99:99").localeCompare(b.time || "99:99"));
+  const pending = entries.filter(entry => !entry.done);
+  const completed = state.dayFilter === "open" ? [] : entries.filter(entry => entry.done);
+  const card = entry => entry.kind === "order" ? flowwowDayCardHtml(entry.data)
+    : entry.kind === "approval" ? approvalCard(entry.data) : taskCardHtml(entry.data);
+  let html = pending.map(card).join("");
+  if (completed.length) {
+    html += `<div class="section-title task-group">Выполнено (${completed.length})</div>` + completed.map(entry => {
+      if (entry.kind === "order") return flowwowDayCardHtml(entry.data);
+      return completedTaskRow(entry.kind === "approval"
+        ? {scheduled_time:"", title:`Согласовано · ${entry.data.client}`} : entry.data);
+    }).join("");
   }
-  tasksHtml += approvals.filter(order => !order.done).map(approvalCard).join("");
-  const completedApprovals = state.dayFilter === "open" ? [] : approvals.filter(order => order.done);
-  if (completed.length || completedApprovals.length) {
-    tasksHtml += `<div class="section-title task-group">Выполнено (${completed.length + completedApprovals.length})</div>` +
-      [...completed, ...completedApprovals.map(order => ({
-        scheduled_time: "", title: `Согласовано · ${order.client}`,
-      }))].map(completedTaskRow).join("");
-  }
-  if (!tasksHtml) tasksHtml = `<div class="empty-state">${isOff ? "Выходной день — задач нет" : "На этот день задач нет"}</div>`;
-
-  return tasksHtml;
+  return html || `<div class="empty-state">${isOff ? "Выходной день — задач нет" : "На этот день задач нет"}</div>`;
 }
+
+async function refreshDayOrders() {
+  const projection = state.dayProjection;
+  if (state.tab !== "day" || document.visibilityState === "hidden" || !projection) return;
+  try {
+    const data = await api(`/api/orders?date_from=${projection.ds}&date_to=${projection.ds}`);
+    if (state.tab !== "day" || projection !== state.dayProjection) return;
+    const orders = data.orders.filter(order => order.date === projection.ds);
+    if (JSON.stringify(orders) === JSON.stringify(projection.orders)) return;
+    projection.orders = orders;
+    state.ordersCache = null;
+    refreshDayListOnly();
+    const metric = document.querySelector('[data-day-filter="orders"] strong');
+    if (metric) metric.textContent = `${orders.filter(order => order.status === "done").length} из ${orders.length}`;
+  } catch (_) {
+    // Keep the last confirmed state; the next background read will retry.
+  }
+}
+
+setInterval(refreshDayOrders, 30000);
 
 function flowwowDayCardHtml(order) {
   const clock = order.time ? order.time + (order.end_time ? "–" + order.end_time : "") : "Время уточняется";
-  return `<button type="button" class="day-order-card ${order.status === "done" ? "is-done" : ""}" data-fworder="${esc(order.flowwow_id)}">
+  if (order.status === "done") return `<button type="button" class="completed-task-row completed-order-row is-done" data-fworder="${esc(order.flowwow_id)}">
+    <span aria-hidden="true">✓</span><time>${esc(clock)}</time><s>Заказ Flowwow №${esc(order.flowwow_id)} · ${esc(order.client || "Клиент не указан")}</s>
+  </button>`;
+  return `<button type="button" class="day-order-card" data-fworder="${esc(order.flowwow_id)}">
     <time>${esc(clock)}</time>
     ${order.refs?.[0] ? `<img src="${esc(order.refs[0])}" alt="" loading="lazy">` : ""}
     <span class="day-order-copy"><span class="day-order-name">${esc(order.client || "Клиент не указан")}</span>
@@ -438,7 +448,7 @@ function refreshDayListOnly() {
   if (state.tab !== "day" || !state.dayProjection) return;
   const rows = document.getElementById("dayTaskRows");
   if (!rows) return;
-  rows.innerHTML = dayTaskRows(state.tasks, state.dayProjection.approvals, state.dayProjection.isOff);
+  rows.innerHTML = dayTaskRows(state.tasks, state.dayProjection.approvals, state.dayProjection.isOff, state.dayProjection.orders || []);
 }
 
 function renderShiftTime(taskMins, salesMins, isOff, shiftMinutes = 660) {

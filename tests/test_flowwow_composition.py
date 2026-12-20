@@ -188,3 +188,23 @@ def test_settlement_matches_order_27491773_without_double_counting():
     assert settlement(raw)["net_kopecks"] == 1770400
     assert settlement(raw)["deductions_kopecks"] == 1379600
     assert settlement({"price": 31500}) is None
+
+
+def test_discount_only_merges_existing_product_and_preserves_base_price():
+    existing = product()
+    positions = priced_positions([(existing, 4), (existing, 3), (product("Лента", "ribbon"), 2)], 177041)
+    assert len(positions) == 2
+    assert positions[0]["quantity"] == 7
+    assert all(position["price"] == 50000 for position in positions)
+    total = sum((Decimal(str(p["price"])) * p["quantity"] * (1 - Decimal(str(p["discount"])) / 100))
+                .quantize(Decimal("1")) for p in positions)
+    assert total == 177041
+
+
+def test_discount_only_rejects_total_above_base_and_missing_price():
+    with pytest.raises(RuntimeError, match="нельзя получить скидкой"):
+        priced_positions([(product(), 1)], 50001)
+    unpriced = product()
+    unpriced["salePrices"] = []
+    with pytest.raises(RuntimeError, match="нет исходной цены"):
+        priced_positions([(unpriced, 1)], 100)

@@ -208,7 +208,10 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
                                             params={"expand": "assortment", "limit": 1000}, headers=headers)
                 response.raise_for_status()
                 old_positions = response.json().get("rows") or []
-                repair = len(old_positions) == 1 and old_positions[0].get("assortment", {}).get("name") == "Заказ Flowwow"
+                old_names = [p.get("assortment", {}).get("name", "") for p in old_positions]
+                old_hrefs = [p.get("assortment", {}).get("meta", {}).get("href") for p in old_positions]
+                repair = (any(name == "Заказ Flowwow" or name.startswith("Сопоставить:") for name in old_names)
+                          or len(old_hrefs) != len(set(old_hrefs)))
                 finance = order.get("settlement")
                 amount_changed = finance and current.get("sum") != finance["net_kopecks"]
                 if not repair and amount_changed:
@@ -281,15 +284,6 @@ async def sync_flowwow_orders(days_back: int = 2, days_ahead: int = 14) -> int:
         except Exception:
             log.exception("Flowwow orders fetch failed")
             return 0
-        if os.environ.get("MOYSKLAD_FLOWWOW_AUTO_DEMAND") == "0":
-            async with httpx.AsyncClient(timeout=15) as audit:
-                for word in ("гиперикум", "эустома", "вегги", "аспарагус", "тренсеттер", "nina", "лента"):
-                    response = await audit.get(f"{API_ROOT}entity/product", params={"search": word, "limit": 100},
-                                               headers={"Authorization": f"Bearer {_configured_token()}"})
-                    response.raise_for_status()
-                    log.info("Flowwow catalogue audit %s: %s", word, json.dumps([{
-                        "id": row["id"], "name": row["name"], "salePrices": row.get("salePrices"), "archived": row.get("archived")
-                    } for row in response.json().get("rows", [])], ensure_ascii=False))
         saved = 0
         for raw in raw_orders:
             finance = None

@@ -112,12 +112,15 @@ def priced_positions(components, total_kopecks):
     base = sum(Decimal(str(position["price"])) * position["quantity"] for position in positions)
     if base <= 0 or total_kopecks > base:
         raise RuntimeError("Итог Flowwow нельзя получить скидкой к исходным ценам. Требуется решение владельца.")
-    discount = ((base - total_kopecks) * 100 / base).quantize(Decimal("0.00000001"))
-    actual = sum((Decimal(str(position["price"])) * position["quantity"] * (1 - discount / 100))
-                 .quantize(Decimal("1"), rounding=ROUND_HALF_UP) for position in positions)
-    if actual != total_kopecks:
-        raise RuntimeError("Округление скидки не даёт точный итог. Цены не изменены; требуется согласование.")
-    for position in positions:
+    line_bases = [Decimal(str(position["price"])) * position["quantity"] for position in positions]
+    amounts = [int(Decimal(total_kopecks) * value / base) for value in line_bases]
+    for index in range(total_kopecks - sum(amounts)):
+        amounts[index % len(amounts)] += 1
+    for position, line_base, amount in zip(positions, line_bases, amounts):
+        discount = ((line_base - amount) * 100 / line_base).quantize(Decimal("0.00000001"))
+        actual = (line_base * (1 - discount / 100)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        if actual != amount or not 0 <= discount <= 100:
+            raise RuntimeError("Округление скидки не даёт точный итог. Цены не изменены; требуется согласование.")
         position["discount"] = float(discount)
     return positions
 

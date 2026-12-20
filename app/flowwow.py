@@ -111,7 +111,7 @@ async def _get_json(client: httpx.AsyncClient, path: str, params: dict, retries:
 
 async def fetch_orders(client: httpx.AsyncClient, date_from: date, date_to: date) -> list[dict]:
     """Список последних заказов (проверенные shopId+limit); фильтр по дате доставки — локально."""
-    items, page = [], 0
+    items, page = [], 1
     while page < 4:
         payload = await _get_json(client, "/orders/list", {
             "shopId": _shop_id(), "limit": 100, "page": page,

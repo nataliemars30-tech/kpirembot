@@ -41,7 +41,7 @@ async def test_fetch_orders_retries_on_423():
         calls += 1
         if calls == 1:
             return httpx.Response(423, json={"message": "locked"})
-        return httpx.Response(200, json={"items": [{"id": 1, "status": 1}]})
+        return httpx.Response(200, json={"items": [{"id": 1, "status": 1, "createdDate": 1797760000}]})
 
     transport = httpx.MockTransport(handler)
     async with httpx.AsyncClient(transport=transport, base_url=flowwow.FLOWWOW_BASE) as client:

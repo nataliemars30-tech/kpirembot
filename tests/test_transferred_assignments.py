@@ -119,3 +119,12 @@ async def test_prepare_off_day_does_not_enqueue_or_change_anything(monkeypatch):
     monkeypatch.setattr(db, 'pool', pool)
     assert await db.prepare_transferred_assignments(DAY) == 0
     pool.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_started_in_miniapp_keeps_deadline_checks_without_assignment_race(monkeypatch):
+    task = {**transferred(), "status": "in_hour"}
+    monkeypatch.setattr(task_assignments, "transfer_ready", AsyncMock(return_value=True))
+    assert await task_assignments.regular_reminder_ready(task, worker())
+    monkeypatch.setattr(task_assignments, "transfer_ready", AsyncMock(return_value=False))
+    assert not await task_assignments.regular_reminder_ready(task, worker())

@@ -129,10 +129,10 @@ async def fetch_orders(client: httpx.AsyncClient, date_from: date, date_to: date
     return result
 
 
-async def _ms_get(client: httpx.AsyncClient, path: str, params: dict) -> dict:
-    response = await client.get(f"{API_ROOT}{path}", params=params)
+async def _ms_get(client: httpx.AsyncClient, path: str, params: dict, headers: dict) -> dict:
+    response = await client.get(f"{API_ROOT}{path}", params=params, headers=headers)
     if response.status_code in (401, 403):
-        raise RuntimeError("MoySklad 401: обновите MOYSKLAD_TOKEN в переменных сервиса")
+        raise RuntimeError(f"MoySklad {response.status_code} на {path}: проверьте права токена или задайте ID явно")
     if response.status_code >= 400:
         raise RuntimeError(f"MoySklad {response.status_code}: {response.text[:200]}")
     data = response.json()
@@ -141,36 +141,54 @@ async def _ms_get(client: httpx.AsyncClient, path: str, params: dict) -> dict:
     return data
 
 
-async def _moysklad_defaults(client: httpx.AsyncClient) -> dict:
+def _ref_meta(ref: dict | None) -> dict | None:
+    meta = (ref or {}).get("meta")
+    return {"meta": meta} if isinstance(meta, dict) and meta.get("href") else None
+
+
+async def _moysklad_defaults(client: httpx.AsyncClient, headers: dict) -> dict:
     org_id = os.environ.get("MOYSKLAD_ORGANIZATION_ID", "").strip()
     agent_id = os.environ.get("MOYSKLAD_AGENT_ID", "").strip()
     store_id = os.environ.get("MOYSKLAD_STORE_ID", "").strip()
     product_id = os.environ.get("MOYSKLAD_FLOWWOW_PRODUCT_ID", "").strip()
-    if not org_id:
-        org_id = (await _ms_get(client, "entity/organization", {"limit": 1}))["rows"][0]["id"]
-    if not agent_id:
-        agent_id = (await _ms_get(client, "entity/counterparty", {"limit": 1}))["rows"][0]["id"]
-    if not store_id:
-        store_id = (await _ms_get(client, "entity/store", {"limit": 1}))["rows"][0]["id"]
-    if not product_id:
-        data = await client.get(f"{API_ROOT}entity/assortment", params={"filter": "name=Заказ Flowwow", "limit": 1})
+    org_ref = _ref_meta(org_id and {"meta": {"href": f"{API_ROOT}entity/organization/{org_id}"}})
+    agent_ref = _ref_meta(agent_id and {"meta": {"href": f"{API_ROOT}entity/counterparty/{agent_id}"}})
+    store_ref = _ref_meta(store_id and {"meta": {"href": f"{API_ROOT}entity/store/{store_id}"}})
+    product_ref = _ref_meta(product_id and {"meta": {"href": f"{API_ROOT}entity/product/{product_id}"}})
+
+    if not (org_ref and agent_ref and store_ref):
+        recent = await _ms_get(client, "entity/demand", {"limit": 1, "order": "created,desc"}, headers)
+        sample = recent["rows"][0]
+        org_ref = org_ref or _ref_meta(sample.get("organization"))
+        agent_ref = agent_ref or _ref_meta(sample.get("agent"))
+        store_ref = store_ref or _ref_meta(sample.get("store"))
+
+    if not product_ref:
+        data = await client.get(f"{API_ROOT}entity/assortment",
+                                params={"filter": "name=Заказ Flowwow", "limit": 1}, headers=headers)
         rows = data.json().get("rows") or [] if data.status_code == 200 else []
-        if not rows:
-            created = (await client.post(f"{API_ROOT}entity/service", json={
-                "name": "Заказ Flowwow",
-                "meta": {"href": f"{API_ROOT}entity/service/new", "type": "service", "mediaType": "application/json"},
-            })).json()
-            product_id = created["id"]
-        else:
-            product_id = rows[0]["id"]
-    channel_id = os.environ.get("MOYSKLAD_FLOWWOW_CHANNEL_ID", "").strip()
-    if not channel_id:
-        data = (await client.get(f"{API_ROOT}entity/saleschannel", params={"filter": "name=Flowwow", "limit": 1})).json()
-        rows = data.get("rows") or []
         if rows:
-            channel_id = rows[0]["id"]
-    return dict(org_id=org_id, agent_id=agent_id, store_id=store_id,
-                product_id=product_id, channel_id=channel_id)
+            product_ref = _ref_meta(rows[0])
+        else:
+            created = await client.post(f"{API_ROOT}entity/service", json={"name": "Заказ Flowwow"}, headers=headers)
+            if created.status_code not in (200, 201):
+                raise RuntimeError(f"MoySklad service create failed: {created.status_code} {created.text[:200]}")
+            product_ref = _ref_meta(created.json())
+
+    channel_ref = _ref_meta(None)
+    channel_id = os.environ.get("MOYSKLAD_FLOWWOW_CHANNEL_ID", "").strip()
+    if channel_id:
+        channel_ref = _ref_meta({"meta": {"href": f"{API_ROOT}entity/saleschannel/{channel_id}"}})
+    else:
+        data = await client.get(f"{API_ROOT}entity/saleschannel",
+                                params={"filter": "name~Flowwow", "limit": 1}, headers=headers)
+        rows = data.json().get("rows") or [] if data.status_code == 200 else []
+        if rows:
+            channel_ref = _ref_meta(rows[0])
+    if not (org_ref and agent_ref and store_ref and product_ref):
+        raise RuntimeError("MoySklad: не удалось определить организацию, склад или контрагента из существующих документов")
+    return dict(organization=org_ref, agent=agent_ref, store=store_ref,
+                product=product_ref, sales_channel=channel_ref)
 
 
 def _meta(collection: str, obj_id: str) -> dict:
@@ -191,27 +209,26 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
                                         params={"filter": f"externalCode={external_code}", "limit": 1}, headers=headers)
             if existing.status_code == 200 and existing.json().get("rows"):
                 return existing.json()["rows"][0]["id"]
-            defaults = await _moysklad_defaults(client)
+            defaults = await _moysklad_defaults(client, headers)
             moment = f"{order['delivery_date']} {order['time_from'] or '12:00'}:00"
             positions = [{
                 "quantity": 1,
                 "price": order["price_kopecks"],
-                "assortment": _meta("product" if os.environ.get("MOYSKLAD_FLOWWOW_PRODUCT_ID") else "service",
-                                    defaults["product_id"]),
+                "assortment": defaults["product"],
             }]
             body = {
                 "externalCode": external_code,
                 "name": f"FW-{order['id']}",
                 "moment": moment,
                 "applicable": True,
-                "organization": _meta("organization", defaults["org_id"]),
-                "agent": _meta("counterparty", defaults["agent_id"]),
-                "store": _meta("store", defaults["store_id"]),
+                "organization": defaults["organization"],
+                "agent": defaults["agent"],
+                "store": defaults["store"],
                 "positions": positions,
                 "description": f"Заказ Flowwow №{order['id']} · {order['client_name']} · {order['delivery_type']}",
             }
-            if defaults["channel_id"]:
-                body["salesChannel"] = _meta("saleschannel", defaults["channel_id"])
+            if defaults["sales_channel"]:
+                body["salesChannel"] = defaults["sales_channel"]
             created = await client.post(f"{API_ROOT}entity/demand", json=body, headers=headers)
             if created.status_code not in (200, 201):
                 log.warning("MoySklad demand for Flowwow %s failed: %s %s", order["id"], created.status_code, created.text[:300])

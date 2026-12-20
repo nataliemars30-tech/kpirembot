@@ -310,7 +310,8 @@ async function renderDay(version = state.viewVersion) {
     <div id="dayTaskRows">${dayTaskRows(tasks, approvals, isOff)}</div>
     ${!testMode ? `
       <section class="card" id="shipmentPanel" aria-label="Отгрузки МойСклад">
-        <summary><strong>Отгрузки МойСклад</strong> <span class="summary-stat-label">нажмите, чтобы загрузить</span></summary>
+        <strong>Отгрузки МойСклад</strong>
+        <div class="summary-stat-label">Загрузка…</div>
         <div id="shipmentBody"></div>
       </section>` : ""}`;
 

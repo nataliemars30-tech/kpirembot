@@ -719,6 +719,49 @@ async def move_task_with_limit(task_id: int, expected_date: str, **fields) -> bo
         return True
 
 
+async def move_task_approved(task_id: int, new_date: str, new_time: str | None = None,
+                             recipient_id: int | None = None) -> dict | None:
+    """Согласованный перенос руководителем: счётчик не растёт, дубль повтора не создаётся."""
+    async with pool().acquire() as conn, conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock(1598794302)")
+        task = await conn.fetchrow("SELECT * FROM tasks WHERE id=$1 AND NOT rollover_missed FOR UPDATE", task_id)
+        if not task or task["date"] == new_date:
+            return None
+        if task["template_id"]:
+            existing = await conn.fetchrow(
+                "SELECT id, carried FROM tasks WHERE template_id=$1 AND date=$2 AND id<>$3 "
+                "AND NOT rollover_missed AND status <> 'cancelled'",
+                task["template_id"], new_date, task_id)
+            if existing:
+                await conn.execute("""
+                    UPDATE tasks SET assigned_to=COALESCE($2, assigned_to),
+                        scheduled_time=COALESCE($3, scheduled_time),
+                        carried=COALESCE(carried,0)+$4
+                    WHERE id=$1
+                """, existing["id"], recipient_id, new_time, (task["carried"] or 0) + 1)
+                await conn.execute("""
+                    UPDATE tasks SET rollover_missed=true, rollover_penalty=0,
+                        status=CASE WHEN mandatory=1 THEN 'missed_mandatory' ELSE 'missed' END
+                    WHERE id=$1
+                """, task_id)
+                return {"merged_into": existing["id"]}
+        await conn.execute("""
+            UPDATE tasks SET date=$2, assigned_to=COALESCE($3, assigned_to),
+                scheduled_time=COALESCE($4, scheduled_time),
+                first_transfer_from=COALESCE(first_transfer_from, date),
+                sent_at=NULL, ack_at=NULL, snoozed_until=NULL, status='pending'
+            WHERE id=$1
+        """, task_id, new_date, recipient_id, new_time)
+        return {"moved": True}
+
+
+async def get_existing_template_occurrence(template_id: int, date_str: str) -> int | None:
+    async with pool().acquire() as conn:
+        return await conn.fetchval(
+            "SELECT id FROM tasks WHERE template_id=$1 AND date=$2 AND NOT rollover_missed "
+            "AND status <> 'cancelled' LIMIT 1", template_id, date_str)
+
+
 async def update_task(task_id: int, **kwargs):
     sets = ", ".join(f"{k} = ${i + 1}" for i, k in enumerate(kwargs))
     async with pool().acquire() as conn:
@@ -1418,8 +1461,6 @@ def task_move_limit(task: dict) -> int | None:
     if task.get("mandatory") and re.search(r"топ[\s‑–-]*18", task.get("title","").casefold()):
         return 0
     urgency = task.get("urgency")
-    if task.get("mandatory") and (urgency or task.get("kind") == "standard"):
-        return None  # The remaining individual base limits are to be agreed.
     if not urgency:
         urgency = "today" if task.get("mandatory") or task.get("difficulty") == "hard" else (
             "window" if task.get("difficulty") == "light" else "important")

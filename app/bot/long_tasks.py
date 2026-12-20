@@ -51,11 +51,39 @@ async def move(task_id, *, approved, expected_date, employee_id, request_require
             if not decided:
                 return False
         if approved:
+            if task.get("template_id"):
+                existing = await conn.fetchval(
+                    "SELECT id FROM tasks WHERE template_id=$1 AND date=$2 AND id<>$3 AND NOT rollover_missed "
+                    "AND status <> 'cancelled' LIMIT 1", task.get("template_id"), target.isoformat(), task_id)
+                if existing:
+                    await conn.execute(
+                        "UPDATE tasks SET assigned_to=COALESCE($2, assigned_to), "
+                        "carried=COALESCE(carried,0)+COALESCE($3,0)+1 WHERE id=$1",
+                        existing, recipient, task.get("carried") or 0)
+                    await conn.execute("""
+                        UPDATE tasks SET rollover_missed=true, rollover_penalty=0,
+                          status=CASE WHEN mandatory=1 THEN 'missed_mandatory' ELSE 'missed' END
+                        WHERE id=$1
+                    """, task_id)
+                    return True
             await conn.execute("""
                 UPDATE tasks SET date=$2,assigned_to=$3, first_transfer_from=COALESCE(first_transfer_from,date),sent_at=NULL,ack_at=NULL,snoozed_until=NULL,status='pending'
                 WHERE id=$1
             """, task_id, target.isoformat(), recipient)
         else:
+            if task.get("template_id"):
+                existing = await conn.fetchval(
+                    "SELECT id FROM tasks WHERE template_id=$1 AND date=$2 AND NOT rollover_missed "
+                    "AND status <> 'cancelled' LIMIT 1", task.get("template_id"), target.isoformat())
+                if existing:
+                    await conn.execute(
+                        "UPDATE tasks SET carried=COALESCE(carried,0)+1 WHERE id=$1", existing)
+                    await conn.execute("""
+                        UPDATE tasks SET rollover_missed=true, rollover_penalty=1,
+                          status=CASE WHEN mandatory=1 THEN 'missed_mandatory' ELSE 'missed' END
+                        WHERE id=$1
+                    """, task_id)
+                    return True
             await conn.execute("""
                 INSERT INTO tasks (
                     type,assigned_to,date,scheduled_time,title,created_by,difficulty,mandatory,require_photo,

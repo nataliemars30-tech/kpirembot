@@ -43,7 +43,16 @@ async def roll_unfinished_tasks(current: date) -> int:
                     recipients[0] if len(recipients) == 1 else None
                 )
                 # Preserve a missed occurrence for reports, while the new card keeps its existing settings.
-                await conn.execute("""
+                existing_id = None
+                if task.get("template_id"):
+                    existing_id = await conn.fetchval(
+                        "SELECT id FROM tasks WHERE template_id=$1 AND date=$2 AND NOT rollover_missed "
+                        "AND status <> 'cancelled' LIMIT 1", task.get("template_id"), next_day)
+                    if existing_id:
+                        await conn.execute(
+                            "UPDATE tasks SET carried=COALESCE(carried,0)+1 WHERE id=$1", existing_id)
+                if not existing_id:
+                    await conn.execute("""
                     INSERT INTO tasks (
                         type,assigned_to,date,scheduled_time,title,created_by,difficulty,mandatory,require_photo,
                         kind,category,points,assign_mode,duration_min,visibility,carried,reminder_minutes,

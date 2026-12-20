@@ -498,6 +498,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
 
         if kind == "adhoc":
             pts = int(payload.get("points") or (await db.get_setting("adhoc_points", "2")))
+            assigned_to = assigned_to or u["id"]
             async with db.pool().acquire() as conn:
                 await conn.execute(
                     "INSERT INTO tasks (type, kind, assigned_to, created_by, date, scheduled_time, title, "
@@ -600,26 +601,23 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             raise HTTPException(status_code=404, detail="Задача не найдена")
         recurrence = payload.get("recurrence")
         if "recurrence" in payload and recurrence is not None:
-            if not isinstance(recurrence, dict) or recurrence.get("type") not in ("daily", "weekdays", "interval"):
+            if not isinstance(recurrence, dict) or recurrence.get("type") not in ("daily", "weekdays", "interval", "monthdays"):
                 raise HTTPException(400, "Проверьте период повтора")
             if recurrence["type"] == "interval" and (type(recurrence.get("days")) is not int or not 1 <= recurrence["days"] <= 365):
                 raise HTTPException(400, "Интервал повтора от 1 до 365 дней")
         kw = {}
+        target_date = None
         if payload.get("action") == "move_tomorrow":
             try:
                 y, m, d = map(int, task["date"].split("-"))
-                new_date = (_date(y, m, d) + timedelta(days=1)).isoformat()
+                target_date = (_date(y, m, d) + timedelta(days=1)).isoformat()
             except ValueError:
                 raise HTTPException(status_code=400, detail="Неверная дата")
-            kw.update(date=new_date, carried=(task.get("carried") or 0) + 1,
-                      status="pending", sent_at=None, snoozed_until=None)
         else:
             if payload.get("title"):
                 kw["title"] = payload["title"].strip()
-            if payload.get("date"):
-                if task["date"] != payload["date"]:
-                    kw["carried"] = (task.get("carried") or 0) + 1
-                kw["date"] = payload["date"]
+            if payload.get("date") and payload["date"] != task["date"]:
+                target_date = payload["date"]
             if payload.get("scheduled_time"):
                 kw["scheduled_time"] = payload["scheduled_time"]
             if payload.get("assigned_to"):
@@ -662,15 +660,25 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                 kw["attachment_id"] = await store_task_photo(payload["attachment"])
             if payload.get("visibility") in ("all", "private"):
                 kw["visibility"] = payload["visibility"]
-        if kw.get("date") and kw["date"] != task["date"]:
-            if not await db.move_task_with_limit(task_id, task["date"], **kw):
-                raise HTTPException(409, "Перенос уже выполнен или лимит переносов исчерпан")
+        assignee = kw.get("assigned_to", task["assigned_to"])
+        if target_date:
+            owner = await db.get_user_by_id(task["assigned_to"]) if task["assigned_to"] else None
+            office = owner and (owner["role"] == "director" or staff_name(owner["name"]) == "Арсен")
+            if office or payload.get("assigned_to"):
+                recipient = assignee
+            else:
+                staff = await db.get_scheduled_florists(target_date)
+                recipient = staff[0]["id"] if staff else assignee
+            if kw:
+                await db.update_task(task_id, **kw)
+            if not await db.move_task_approved(task_id, target_date, kw.get("scheduled_time"), recipient):
+                raise HTTPException(409, "Перенос уже выполнен или задача изменилась")
+            assignee = recipient
         elif kw:
             await db.update_task(task_id, **kw)
         if "recurrence" in payload:
             updated = await db.get_task(task_id)
             await edit_task_recurrence(updated, recurrence)
-        assignee = kw.get("assigned_to", task["assigned_to"])
         if assignee and assignee != task["assigned_to"] and assignee != u["id"]:
             await db.queue_task_assignment(task_id, assignee)
         elif any(key in kw and kw[key] != task.get(key) for key in
@@ -693,7 +701,15 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         if kind == "interval":
             config["days"] = recurrence["days"]
         if kind == "weekdays":
-            config["weekdays"] = list(range(5))
+            days = recurrence.get("weekdays") or list(range(5))
+            if not days or not set(days) <= set(range(7)):
+                raise HTTPException(400, "Проверьте дни недели")
+            config["weekdays"] = sorted(set(days))
+        if kind == "monthdays":
+            nums = recurrence.get("monthdays") or [1]
+            if not all(1 <= int(n) <= 31 for n in nums):
+                raise HTTPException(400, "Проверьте числа месяца")
+            config["monthdays"] = sorted({int(n) for n in nums})
         config["task"] = {key: task.get(key) for key in (
             "kind", "created_by", "duration_min", "duration_scored", "visibility", "difficulty", "reminder_minutes",
             "urgency", "card_color", "attachment_id", "comment")}
@@ -799,9 +815,11 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         if status not in ORDER_STATUSES:
             raise HTTPException(400, "Выберите статус заказа")
         if not await is_manager(employee):
-            if status != "confirmed" or await approval_assignee(order) != employee["id"]:
-                raise HTTPException(403, "Статус доступен директору")
-            changed = await db.confirm_new_order(order_id)
+            flow = list(ORDER_STATUSES)
+            current_status = order_status(order.get("status"))
+            if flow.index(status) <= flow.index(current_status):
+                raise HTTPException(409, "Статус заказа уже изменился")
+            changed = await db.update_order(order_id, status=status)
             if not changed:
                 raise HTTPException(409, "Статус заказа уже изменился")
         else:
@@ -859,7 +877,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             return None
         details = {**saved, **{key: payload[key] for key in fields if key in payload}}
         try:
-            if "end_time" in payload or "time" in payload:
+            if clock and ("end_time" in payload or "time" in payload) and details.get("end_time"):
                 start = datetime.strptime(clock, "%H:%M")
                 end = datetime.strptime(details["end_time"], "%H:%M")
                 if (end - start).total_seconds() < 3600:
@@ -928,7 +946,8 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
     @routes.put("/api/orders/{order_id}")
     async def edit_order(order_id: int, payload: dict, user: WebAppUser = Depends(current_user)):
         u = await _registered_user(user)
-        if not await is_manager(u):
+        manager = await is_manager(u)
+        if not manager and not set(payload) <= {"balance", "balance_paid"}:
             raise HTTPException(status_code=403, detail="Только директор")
         order = await db.get_order(order_id)
         if not order:
@@ -1043,6 +1062,8 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             if not await task_completion.complete(task, u, notify=not test_mode):
                 raise HTTPException(409, "Задача уже изменилась. Откройте её заново.")
         elif action == "snooze":
+            if task["status"] in DONE_STATUSES:
+                raise HTTPException(status_code=409, detail="Задача уже выполнена")
             minutes = int(payload.get("minutes") or 30)
             snooze_str = (datetime.now(MSK) + timedelta(minutes=minutes)).strftime("%H:%M")
             await db.update_task(task_id, snoozed_until=snooze_str, sent_at=None)

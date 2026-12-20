@@ -8,7 +8,7 @@ from app.utils import fmt_money, today
 
 
 def calculate(scheduled_days, receipts):
-    light_count = heavy_count = streak_count = 0
+    light_count = heavy_count = streak_count = total_count = 0
     previous_day = None
     block_late = False
     events = {}
@@ -30,16 +30,19 @@ def calculate(scheduled_days, receipts):
             block_late = True
         light_count += category == "light"
         heavy_count += category == "heavy"
+        total_count += 1
         fine = max(
-            1500 if category == "light" and light_count == 5 else 0,
+            1500 if total_count == 4 else 0,
+            5000 if total_count >= 6 and not any(e["fine_rub"] >= 5000 for e in events.values()) else 0,
             3000 if category == "heavy" and heavy_count == 4 else 0,
-            1500 if first_in_block and streak_count == 3 else 0,
+            1500 if first_in_block and streak_count in (3, 4) else 0,
         )
         events[day] = {"category": category, "fine_rub": fine}
     if not block_late:
         streak_count = 0
     return dict(light_count=light_count, heavy_count=heavy_count, streak_count=streak_count,
-                fine_rub=sum(event["fine_rub"] for event in events.values()), events=events)
+                total_count=total_count, fine_rub=sum(event["fine_rub"] for event in events.values()),
+                events=events)
 
 
 async def monthly(employee, month, *, through=None):

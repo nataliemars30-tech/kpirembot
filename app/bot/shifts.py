@@ -216,7 +216,9 @@ async def photo(update, context, worker):
             elif step in ("fridge", "display", "done"):
                 is_receipt = msg.message_id == shift["close_receipt_message_id"] or (
                     msg.media_group_id and msg.media_group_id == shift["close_receipt_album"])
-                if is_receipt or (step == "done" and shift["fridge_album"] != msg.media_group_id):
+                recent_close = bool(shift["close_received_at"] and
+                    (received - shift["close_received_at"].astimezone(MSK)).total_seconds() <= 3600)
+                if is_receipt or (step == "done" and shift["fridge_album"] != msg.media_group_id and not recent_close):
                     return True
                 inserted = await conn.fetchval("""
                     INSERT INTO shift_report_photos(user_id,date,stage,message_id,file_id)

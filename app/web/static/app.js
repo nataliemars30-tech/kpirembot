@@ -242,7 +242,7 @@ async function renderDay(version = state.viewVersion) {
   const container = document.getElementById("viewContainer");
   const ds = state.selectedDay;
   const fid = roleFloristId();
-  const isFlorist = (ME.role !== "director" && ["Аня", "Кристина"].includes(ME.name)) || (fid && ME.florists.find(f => f.id === fid)?.shift_staff !== false);
+  const isFlorist = (ME.role !== "director" && ["Аня", "Кристина"].includes(ME.name)) || Boolean(fid && ME.florists.find(f => f.id === fid)?.shift_staff);
 
   const data = await loadDayData(ds, fid);
   if (version !== state.viewVersion) return;
@@ -264,11 +264,11 @@ async function renderDay(version = state.viewVersion) {
   const notDone = taskCount ? Math.round((taskCount - doneCount) * 100 / taskCount) : 0;
   const tiles = `
     <div class="day-metrics" aria-label="Показатели дня">
-      <button type="button" class="day-metric metric-tasks" data-day-filter="tasks" aria-pressed="${state.dayFilter === "tasks"}" data-flower="✳">
+      <button type="button" class="day-metric metric-tasks" data-day-filter="tasks" aria-pressed="${state.dayFilter !== "open"}" data-flower="✳">
         <span>Задачи</span><strong>${doneCount} из ${taskCount}</strong><small>выполнено за день</small>
       </button>
       <button type="button" class="day-metric metric-sales" data-day-filter="open" aria-pressed="${state.dayFilter === "open"}" data-flower="✿">
-        <span>Не выполнено</span><strong>${notDone}%</strong><small>задач за день</small>
+        <span>Не выполнено</span><strong>${notDone}%</strong><small>не выполнено за день</small>
       </button>
       <button type="button" class="day-metric metric-points" data-day-filter="orders" aria-pressed="${state.dayFilter === "orders"}" data-flower="✦">
         <span>Заказы</span><strong>${completedOrders} из ${daysOrders.length}</strong><small>выполнено за день</small>
@@ -309,12 +309,20 @@ async function renderDay(version = state.viewVersion) {
     </div>
     <div id="dayTaskRows">${dayTaskRows(tasks, approvals, isOff)}</div>
     ${!testMode ? `
-      <section class="card" id="shipmentPanel" aria-label="Отгрузки МойСклад">
-        <strong>Отгрузки МойСклад</strong>
-        <div class="summary-stat-label">Загрузка…</div>
-      </section>` : ""}`;
+      <details class="card" id="shipmentPanel" aria-label="Отгрузки МойСклад">
+        <summary><strong>Отгрузки МойСклад</strong> <span class="summary-stat-label">нажмите, чтобы загрузить</span></summary>
+        <div id="shipmentBody"></div>
+      </details>` : ""}`;
 
-  if (container.querySelector("#shipmentPanel")) loadShipments(ds, null, data.allSales);
+  const shipmentPanel = container.querySelector("#shipmentPanel");
+  if (shipmentPanel) {
+    shipmentPanel.ontoggle = () => {
+      if (shipmentPanel.open && !shipmentPanel.dataset.loaded) {
+        shipmentPanel.dataset.loaded = "1";
+        loadShipments(ds, null, data.allSales);
+      }
+    };
+  }
   container.querySelectorAll("[data-day-filter]").forEach(button => button.onclick = () => {
     const filter = button.dataset.dayFilter;
     if (filter === "orders") {
@@ -327,7 +335,8 @@ async function renderDay(version = state.viewVersion) {
     const rows = document.getElementById("dayTaskRows");
     rows.innerHTML = dayTaskRows(state.tasks, approvals, isOff);
     container.querySelector('[data-day-filter="open"]').setAttribute("aria-pressed", state.dayFilter === "open");
-    rows.scrollIntoView({block:"start", behavior:"smooth"});
+    container.querySelector('[data-day-filter="tasks"]').setAttribute("aria-pressed", state.dayFilter !== "open");
+    if (state.dayFilter === "open") rows.scrollIntoView({block:"start", behavior:"smooth"});
   });
   const testButton = container.querySelector("[data-complete-notification-test]");
   if (testButton) testButton.onclick = () => completeNotificationTest(notificationTest, testButton);
@@ -382,7 +391,7 @@ function showActionError(error) {
   else window.alert(error.message);
 }
 
-async function saveTask(task, request) {
+async function saveTask(task, request, { refresh = true } = {}) {
   if (pendingTasks.has(task.id)) return;
   pendingTasks.add(task.id);
   const control = document.querySelector(`[data-toggle="${task.id}"]`);
@@ -398,9 +407,15 @@ async function saveTask(task, request) {
       control.disabled = false;
       control.removeAttribute("aria-busy");
     }
-    // Refresh even after an error: another actor may have changed the task.
-    render();
+    if (refresh) render();
   }
+}
+
+function refreshDayListOnly() {
+  if (state.tab !== "day" || !state.dayProjection) return;
+  const rows = document.getElementById("dayTaskRows");
+  if (!rows) return;
+  rows.innerHTML = dayTaskRows(state.tasks, state.dayProjection.approvals, state.dayProjection.isOff);
 }
 
 function renderShiftTime(taskMins, salesMins, isOff) {
@@ -456,7 +471,7 @@ function approvalCard(order) {
 }
 
 async function loadShipments(day, fid, accounted, offset = 0) {
-  const panel = document.getElementById("shipmentPanel");
+  const panel = document.getElementById("shipmentBody");
   if (!panel) return;
   const title = "<strong>Отгрузки МойСклад</strong>";
   const expanded = offset > 0 || Boolean(panel.querySelector("details[open]"));
@@ -591,7 +606,7 @@ function taskCardHtml(t) {
         <span class="card-tail">${[transfer, t.require_photo ? "📷 Фото" : ""].filter(Boolean).join(" · ")}</span>
       </div>
       ${t.from_yesterday || t.needs_assignee ? `<div class="day-task-notes">
-        ${t.from_yesterday ? "Вчерашняя задача" : ""}${t.from_yesterday && t.needs_assignee ? " · " : ""}
+        ${t.from_yesterday ? "Просрочено · не выполнено вчера" : ""}${t.from_yesterday && t.needs_assignee ? " · " : ""}
         ${t.needs_assignee ? "Нужен исполнитель" : ""}
       </div>` : ""}
     </div>`;
@@ -655,25 +670,51 @@ async function completeTask(task) {
     };
     return;
   }
+  const wasDone = task.done;
+  task.done = true;
+  task.status = "done";
+  task.can_complete = false;
+  refreshDayListOnly();
   try {
     await saveTask(task, async () => {
       await api(`/api/tasks/${task.id}/status`, { method: "POST", body: JSON.stringify({ action: "done" }) });
       if (state.openTask === task) closeModal();
-    });
+    }, { refresh: false });
     tg?.HapticFeedback?.notificationOccurred("success");
-  } catch (error) { showActionError(error); }
+    const metric = document.querySelector('[data-day-filter="tasks"] strong');
+    if (metric) {
+      const done = state.tasks.filter(item => item.done).length + (state.dayProjection?.approvals || []).filter(o => o.done).length;
+      const total = state.tasks.length + (state.dayProjection?.approvals || []).length;
+      metric.textContent = `${done} из ${total}`;
+    }
+  } catch (error) {
+    task.done = wasDone;
+    task.status = "pending";
+    showActionError(error);
+    render();
+  }
 }
 
 // ── ВИД: Заказы ───────────────────────────────────────────
 
-async function renderOrders(version) {
+async function renderOrders(version, forceRefresh = false) {
   const container = document.getElementById("viewContainer");
   const day = state.ordersDay;
-  const from = addDays(day, -1), to = addDays(day, 1);
-  const data = await api(`/api/orders?date_from=${from}&date_to=${to}`);
+  const from = addDays(day, -7), to = addDays(day, 7);
+  const cached = !forceRefresh && state.ordersCache && state.ordersCache.day === day && state.ordersCache.data;
+  let data;
+  if (cached) {
+    data = state.ordersCache.data;
+  } else {
+    data = await api(`/api/orders?date_from=${from}&date_to=${to}`);
+    state.ordersCache = { day, data, at: Date.now() };
+    prefetchOrderDay(addDays(day, 1));
+    prefetchOrderDay(addDays(day, -1));
+  }
   if (version !== state.viewVersion) return;
   const byDay = {};
   data.orders.forEach(o => (byDay[o.date] = byDay[o.date] || []).push(o));
+  const visibleFrom = addDays(day, -1), visibleTo = addDays(day, 1);
 
   container.innerHTML = `
     <div class="section-head">
@@ -682,7 +723,7 @@ async function renderOrders(version) {
     </div>
     <label class="order-date-jump">Перейти к дате <input id="ordersDateJump" type="date" value="${esc(day)}"></label>
     <div class="kanban-track" tabindex="0" aria-label="Заказы по дням">
-      ${[from, day, to].map(ds => {
+      ${[visibleFrom, day, visibleTo].map(ds => {
         const list = byDay[ds] || [];
         return `
         <div class="kanban-col">
@@ -698,6 +739,7 @@ async function renderOrders(version) {
   container.querySelector("#ordersDateJump").onchange = event => {
     if (!event.target.value) return;
     state.ordersDay = event.target.value;
+    state.ordersCache = null;
     render();
   };
   const track = container.querySelector(".kanban-track");
@@ -715,7 +757,7 @@ async function renderOrders(version) {
       if (version !== state.viewVersion || !stride) return;
       const step = Math.round(track.scrollLeft / stride) - 1;
       if (step) shiftOrderDay(step);
-    }, 140);
+    }, 120);
   }, {passive: true});
 
   container.querySelectorAll("[data-order]").forEach(elm => elm.onclick = () => openEditOrderModal(elm.dataset.order));
@@ -726,6 +768,10 @@ async function renderOrders(version) {
       <img src="${esc(elm.dataset.ref)}" style="width:100%;max-height:60vh;object-fit:contain;border-radius:12px;background:#f6f4f1;" />
       <div class="modal-actions"><button class="btn-primary" onclick="closeModal()">Закрыть</button></div>`);
   });
+}
+
+function prefetchOrderDay(day) {
+  api(`/api/orders?date_from=${addDays(day, -1)}&date_to=${addDays(day, 1)}`).catch(() => {});
 }
 
 function shiftOrderDay(step) {
@@ -781,10 +827,14 @@ function orderCardHtml(o) {
         o.has_card ? `<div class="order-field order-card-note"><strong>Открытка</strong><br>${esc(o.card_text)}</div>` : ""}
       ${o.comment ? `<div class="order-field"><strong>Комментарий:</strong> ${esc(o.comment)}</div>` : ""}
       <div class="order-workflow">
-        ${ME.role === "director" ? `<div class="order-status-buttons" aria-label="Статус заказа" onclick="event.stopPropagation()">
-          ${Object.entries(ORDER_STATES).map(([id,label]) => `<button type="button" class="order-status-chip" data-status="${id}"
-            aria-pressed="${(o.status || "new") === id}" onclick="changeOrderStatus(${o.id},'${id}',this)">${label}</button>`).join("")}</div>` :
-          `<span class="task-pill order-status">${ORDER_STATES[o.status] || "Новый"}</span>`}
+        <div class="order-status-buttons" aria-label="Статус заказа" onclick="event.stopPropagation()">
+          ${Object.entries(ORDER_STATES).map(([id,label], idx, arr) => {
+            const currentIdx = arr.findIndex(([k]) => k === (o.status || "new"));
+            const disabled = idx < currentIdx;
+            return `<button type="button" class="order-status-chip" data-status="${id}" ${disabled ? "disabled" : ""}
+              aria-pressed="${(o.status || "new") === id}" onclick="changeOrderStatus(${o.id},'${id}',this)">${label}</button>`;
+          }).join("")}
+        </div>
       </div>
       ${!(o.refs || []).length ? '<div class="order-field order-photo-empty">Фото пока нет</div>' : ""}
       <div class="order-fin">
@@ -792,9 +842,43 @@ function orderCardHtml(o) {
         <div class="fin-cell fin-prepaid"><span>Предоплата</span><strong>${fmt(o.prepaid)} ₽</strong></div>
         <div class="fin-cell"><span>Остаток</span><strong>${o.balance_paid ? "Оплачен" : o.balance != null ? fmt(o.balance) + " ₽" : formatReminder(o)}</strong></div>
       </div>
-      ${ME.role === "director" && !o.balance_paid ? `<button type="button" class="btn-secondary order-pay"
-        onclick="event.stopPropagation(); settleOrder(${o.id}, this)">Отметить остаток оплаченным</button>` : ""}
+      ${!o.balance_paid ? `<button type="button" class="btn-secondary order-pay"
+        onclick="event.stopPropagation(); openBalanceModal(${o.id})">Указать остаток / оплатить</button>` : ""}
     </div>`;
+}
+
+function openBalanceModal(id) {
+  api(`/api/orders/${id}`).then(o => {
+    const calculated = o.balance != null ? o.balance : Math.max(0, (o.amount || 0) - (o.prepaid || 0));
+    openModal(`
+      <div class="section-title">Остаток по заказу · ${esc(o.client)}</div>
+      <form id="balanceForm">
+        <div class="field"><label for="actualBalance">Фактический остаток (₽)</label>
+          <input id="actualBalance" type="number" min="0" step="1" value="${calculated}"></div>
+        <label class="flag"><input id="balancePaidFlag" type="checkbox" ${o.balance_paid ? "checked" : ""}> Остаток оплачен</label>
+        <p role="status"></p>
+        <div class="modal-actions">
+          <button type="button" class="btn-secondary" onclick="closeModal()">Отмена</button>
+          <button type="submit" class="btn-primary">Сохранить</button>
+        </div>
+      </form>`);
+    document.getElementById("balanceForm").onsubmit = async e => {
+      e.preventDefault();
+      const button = e.target.querySelector('[type="submit"]');
+      button.disabled = true;
+      try {
+        await api(`/api/orders/${id}`, { method: "PUT", body: JSON.stringify({
+          balance: Number(document.getElementById("actualBalance").value) || 0,
+          balance_paid: document.getElementById("balancePaidFlag").checked,
+        })});
+        state.ordersCache = null;
+        closeModal();
+        render();
+      } catch (error) {
+        showActionError(error);
+      } finally { button.disabled = false; }
+    };
+  }).catch(showActionError);
 }
 
 async function settleOrder(id, button) {
@@ -931,7 +1015,7 @@ async function renderCalendar(version) {
         const score = dayTasks.length + dayOrders.length * 2;
         const load = score >= 4 ? "high" : score >= 2 ? "mid" : "low";
         const pills = [];
-        dayOrders.forEach(o => pills.push(`<div class="cal-pill order-pill">${esc((o.type === "wedding" ? "Свад. " : "") + (o.last_name || o.client?.trim().split(/\s+/)[0] || "Заказ"))}</div>`));
+        dayOrders.forEach(o => pills.push(`<div class="cal-pill order-pill">${esc((o.type === "wedding" ? "Свад. " : "") + (o.last_name || o.client?.trim().split(/\s+/).pop() || "Заказ"))}</div>`));
         dayTasks.filter(t => !t.done).slice(0, 3).forEach(t => {
           pills.push(`<div class="cal-pill task-tone-${taskCardColor(t)} ${t.future_occurrence ? "future-occurrence" : ""}" data-calendar-task="${t.id}" title="${esc(t.title)}">${esc(t.title.split(" · ", 1)[0])}</div>`);
         });
@@ -948,7 +1032,6 @@ async function renderCalendar(version) {
     </div>
     <div class="section-head">
       <div class="section-title">${esc(shortDay(ds))}</div>
-      ${ME.role === "director" ? `<button class="btn-primary" onclick="openNewTaskModal('${ds}')">+ Задача на день</button>` : ""}
     </div>
     ${renderDayEventsList(ds, data, ordersByDay)}`;
 
@@ -1075,9 +1158,27 @@ async function renderProgress(version) {
   if (ME.role === "director" && !shiftStaff.some(f => f.id === fid)) fid = shiftStaff[0]?.id;
   if (!fid) { container.innerHTML = `<div class="empty-state">Нет флористов</div>`; return; }
 
-  const [stats, day] = await Promise.all([loadStats(fid), api(`/api/tasks?date=${encodeURIComponent(state.selectedDay || ME.today)}`)]);
+  const isManager = ME.role === "director";
+  const showTeamSummary = isManager && (state.role === "all" || state.role === "my");
+  const [stats, day, teamStats] = await Promise.all([
+    loadStats(fid),
+    api(`/api/tasks?date=${encodeURIComponent(ME.today)}`),
+    showTeamSummary ? Promise.all(shiftStaff.map(f => loadStats(f.id))) : Promise.resolve([]),
+  ]);
   if (version !== state.viewVersion) return;
   const p = stats.points, base = stats.base;
+  const teamSummaryHtml = showTeamSummary && teamStats.length ? `
+    <div class="card">
+      <div style="font-size:13px;font-weight:700;margin-bottom:8px;">Прогресс команды за месяц</div>
+      ${teamStats.map(ts => {
+        const tp = ts.points, tb = ts.base;
+        const pct = tb.total ? (tb.done / tb.total) * 100 : 100;
+        return `<div class="shipment-row">
+          <span><strong>${esc(ts.florist)}</strong><br><small>${tb.done}/${tb.total} базы · ${pct.toFixed(0)}%</small></span>
+          <span style="text-align:right"><strong>${fmt(tp.total)} б.</strong><br><small>премия ${fmt(ts.bonus)} ₽</small></span>
+        </div>`;
+      }).join("")}
+    </div>` : "";
   const basePct = base.total ? (base.done / base.total) * 100 : 100;
   const cap = getBaseCap(basePct);
   const rawBonus = rawBonusByPoints(p.total);
@@ -1100,6 +1201,7 @@ async function renderProgress(version) {
     <label class="progress-month">Месяц <input type="month" id="progressMonth" value="${esc(stats.month || ME.today.slice(0, 7))}"></label>
     ${attendanceCard(stats.lateness)}
     ${salesSyncNotice(stats.sales_sync)}
+    ${teamSummaryHtml}
     <div class="hero-bonus">
       <div>
         <div class="summary-stat-label">Премия за месяц · ${esc(stats.florist)}</div>
@@ -1132,7 +1234,7 @@ async function renderProgress(version) {
         <div style="font-size:12px;font-weight:700;margin-bottom:6px;">Баллы по источникам</div>
         ${[
           ["Продажи · МойСклад", p.sales],
-          ["Обязательная база", p.standard],
+          ["База", p.standard],
           ["Дополнительные дела", p.custom + p.adhoc + p.kaizen],
         ].map(([label, points]) => {
           const earned = p.total + p.penalty;
@@ -1191,7 +1293,7 @@ async function renderProgress(version) {
         <tr><td>От 10 000 до 19 999,99 ₽</td><td>2</td></tr>
         <tr><td>От 20 000 ₽</td><td>1 за каждые полные 10 000 ₽</td></tr>
       </tbody></table>
-      <h3>Обязательная база</h3>
+      <h3>База</h3>
       <p>Сюда входят назначенные обязательные задачи, например ТОП‑18, витрина с фотоотчётом, смена воды, приёмка поставки и выкладка Flowwow. До получения обязательного фото задача остаётся открытой. Отменённые и неназначенные задачи исключаются.</p>
       <p>Процент базы — число выполненных обязательных задач, делённое на число назначенных. Пропущенная задача остаётся в статистике исходного дня, а её карточка появляется на следующий день. Для потолка используется точный процент. При 94,6% потолок составляет 3 500 ₽.</p>
       <table><thead><tr><th>Выполнение базы</th><th>Потолок</th></tr></thead><tbody>
@@ -1296,14 +1398,14 @@ function openTaskModal(id) {
     </div>
     <label class="flag task-form-flag"><input id="edTBase" type="checkbox" ${t.mandatory?"checked":""}> База</label>
     <label class="flag task-form-flag"><input id="edTRequirePhoto" type="checkbox" ${t.require_photo?"checked":""}> Обязательное фото</label>
-    <div class="field"><label for="edTRepeat">Повтор</label><select id="edTRepeat"
-      onchange="document.getElementById('edTIntervalField').hidden = this.value !== 'interval'">
+    <div class="field"><label for="edTRepeat">Повтор</label><select id="edTRepeat">
       ${t.template_id ? '<option value="keep" selected>Сохранить текущий повтор</option>' : ""}
       <option value="">Без повтора</option><option value="daily">Каждый день</option>
-      <option value="weekdays">Каждый будний день</option><option value="interval">Каждые N дней</option>
+      <option value="weekdays">По дням недели</option>
+      <option value="monthdays">По числам месяца</option>
+      <option value="interval">Каждые N дней</option>
     </select></div>
-    <div class="field" id="edTIntervalField" hidden><label for="edTInterval">Каждые сколько дней</label>
-      <input id="edTInterval" type="number" min="1" max="365" value="${t.repeat_days || 2}"></div>
+    ${repeatExtraFields("edT")}
     <div class="field"><label for="edTComment">Комментарий</label><textarea id="edTComment" maxlength="2000">${esc(t.comment || "")}</textarea></div>
     ${reminderFields("edT", t.reminder_minutes)}
     <div class="field"><label for="edTPhoto">${t.has_attachment ? "Заменить фото" : "Прикрепить фото"}</label>
@@ -1318,6 +1420,7 @@ function openTaskModal(id) {
       <button class="btn-primary" onclick="saveTaskEdit(${t.id}, ${t.reminder_minutes !== null})">Сохранить</button>
     </div>`);
     document.getElementById("deleteTaskButton").onclick = () => confirmTaskDeletion(t);
+    bindRepeatToggle("edT");
   };
   if (t) return build();
   openModal('<div class="summary-stat-label" role="status">Загрузка задачи…</div>');
@@ -1435,6 +1538,7 @@ function confirmTaskDeletion(task) {
 async function saveTaskEdit(id, explicitReminders) {
   try {
     const repeat = document.getElementById("edTRepeat").value;
+    const recurrence = repeat === "keep" ? undefined : readRepeatConfig("edT", repeat);
     const payload = {
       title: document.getElementById("edTTitle").value,
       date: document.getElementById("edTDate").value,
@@ -1445,9 +1549,7 @@ async function saveTaskEdit(id, explicitReminders) {
       comment: document.getElementById("edTComment").value,
       mandatory: document.getElementById("edTBase").checked,
       require_photo: document.getElementById("edTRequirePhoto").checked,
-      ...(repeat === "keep" ? {} : {recurrence: repeat ? {
-        type: repeat, ...(repeat === "interval" ? {days:Number(document.getElementById("edTInterval").value)} : {})
-      } : null}),
+      ...(repeat === "keep" ? {} : {recurrence}),
       ...(readReminders("edT").length || explicitReminders
         ? {reminder_minutes: readReminders("edT")} : {}),
       attachment: await readTaskPhoto("edTPhoto"),
@@ -1515,8 +1617,54 @@ function readTaskPhoto(id) {
   });
 }
 
+function repeatExtraFields(prefix) {
+  return `
+    <div class="shift-top-grid">
+      <div class="field" id="${prefix}WeekdaysField" hidden><label for="${prefix}Weekdays">Дни недели</label>
+        <input id="${prefix}Weekdays" type="text" placeholder="0,3 (пн=0 … вс=6) или пн,ср,вс"></div>
+      <div class="field" id="${prefix}MonthdaysField" hidden><label for="${prefix}Monthdays">Числа месяца</label>
+        <input id="${prefix}Monthdays" type="text" placeholder="Например: 1,15"></div>
+    </div>
+    <div class="field" id="${prefix}IntervalField" hidden><label for="${prefix}Interval">Каждые сколько дней</label>
+      <input id="${prefix}Interval" type="number" min="1" max="365" value="2"></div>`;
+}
+
+function bindRepeatToggle(prefix) {
+  const select = document.getElementById(prefix + "Repeat");
+  const update = () => {
+    document.getElementById(prefix + "IntervalField").hidden = select.value !== "interval";
+    document.getElementById(prefix + "WeekdaysField").hidden = select.value !== "weekdays";
+    document.getElementById(prefix + "MonthdaysField").hidden = select.value !== "monthdays";
+  };
+  select.onchange = update;
+  update();
+}
+
+function readRepeatConfig(prefix, repeat) {
+  if (!repeat || repeat === "keep") return null;
+  const cfg = { type: repeat };
+  if (repeat === "interval") cfg.days = Number(document.getElementById(prefix + "Interval").value);
+  if (repeat === "weekdays") {
+    const names = { "пн": 0, "вт": 1, "ср": 2, "чт": 3, "пт": 4, "сб": 5, "вс": 6 };
+    const raw = document.getElementById(prefix + "Weekdays").value.trim().toLowerCase();
+    const days = raw ? raw.split(",").map(s => {
+      s = s.trim();
+      return s in names ? names[s] : Number(s);
+    }).filter(n => Number.isInteger(n) && n >= 0 && n <= 6) : [0, 1, 2, 3, 4];
+    if (!days.length) throw new Error("Укажите дни недели (например: пн,ср,вс)");
+    cfg.weekdays = [...new Set(days)];
+  }
+  if (repeat === "monthdays") {
+    const nums = document.getElementById(prefix + "Monthdays").value.split(",")
+      .map(s => parseInt(s.trim(), 10)).filter(n => n >= 1 && n <= 31);
+    if (!nums.length) throw new Error("Укажите числа месяца (например: 1,15)");
+    cfg.monthdays = [...new Set(nums)];
+  }
+  return cfg;
+}
+
 function openNewTaskModal(ds) {
-  if (ME.role !== "director") return;
+  const isManager = ME.role === "director";
   openModal(`
     <div class="form-hero task-form-head">${taskCloseButton}<h2>Новая задача</h2></div>
     <div class="field"><label>Название задачи</label><input id="nwTTitle" placeholder="Например: Проверить остатки ленты" /></div>
@@ -1535,7 +1683,7 @@ function openNewTaskModal(ds) {
       </div>
     </div>
     <div class="shift-top-grid">
-      <div class="field"><label>Кому</label><select id="nwTAssignee">${assigneeOptions("my") + '<option value="shift">Флорист на смене</option>'}</select></div>
+      ${isManager ? `<div class="field"><label>Кому</label><select id="nwTAssignee">${assigneeOptions("my") + '<option value="shift">Флорист на смене</option>'}</select></div>` : ""}
       <div class="field"><label>Видимость</label>
         <select id="nwTVis">
           <option value="all">Видно всем</option>
@@ -1548,14 +1696,14 @@ function openNewTaskModal(ds) {
         <option value="">Автоматически</option><option value="yellow">Жёлтый</option><option value="blue">Голубой</option><option value="green">Зелёный</option><option value="neutral">Нейтральный</option>
       </select></div>
     </div>
-    <div class="field"><label for="nwTRepeat">Повтор</label><select id="nwTRepeat" onchange="document.getElementById('nwTIntervalField').hidden = this.value !== 'interval'">
+    <div class="field"><label for="nwTRepeat">Повтор</label><select id="nwTRepeat">
       <option value="">Без повтора</option>
       <option value="daily">Каждый день</option>
-      <option value="weekdays">Каждый будний день</option>
+      <option value="weekdays">По дням недели</option>
+      <option value="monthdays">По числам месяца</option>
       <option value="interval">Каждые N дней</option>
     </select></div>
-    <div class="field" id="nwTIntervalField" hidden><label for="nwTInterval">Каждые сколько дней</label>
-      <input id="nwTInterval" type="number" min="1" max="365" value="2"></div>
+    ${repeatExtraFields("nwT")}
     <div class="field"><label for="nwTComment">Комментарий</label><textarea id="nwTComment" maxlength="2000"></textarea></div>
     <label class="flag task-form-flag"><input id="nwTRequirePhoto" type="checkbox"> Обязательное фото</label>
     ${reminderFields("nwT")}
@@ -1565,6 +1713,7 @@ function openNewTaskModal(ds) {
       <button class="btn-secondary" onclick="closeModal()">Отмена</button>
       <button class="btn-primary" onclick="createTask(this)">Добавить</button>
     </div>`);
+  bindRepeatToggle("nwT");
 }
 
 async function createTask(button) {
@@ -1585,13 +1734,14 @@ async function createTask(button) {
     card_color: document.getElementById("nwTColor").value || null,
     difficulty: urg === "win" ? "light" : urg === "today" ? "hard" : "normal",
   };
-  const asg = document.getElementById("nwTAssignee").value;
+  const asgEl = document.getElementById("nwTAssignee");
+  const asg = asgEl ? asgEl.value : String(ME.id);
   body.assigned_to = asg === "my" ? ME.id : asg;
   button.disabled = true;
   try {
     body.reminder_minutes = readReminders("nwT");
-    const repeat = document.getElementById("nwTRepeat").value;
-    if (repeat) body.recurrence = { type: repeat, days: Number(document.getElementById("nwTInterval").value) };
+    const recurrence = readRepeatConfig("nwT", document.getElementById("nwTRepeat").value);
+    if (recurrence) body.recurrence = recurrence;
     body.attachment = await readTaskPhoto("nwTPhoto");
     await api("/api/tasks", { method: "POST", body: JSON.stringify(body) });
     closeModal(); render();
@@ -1607,6 +1757,7 @@ async function changeOrderStatus(id, status, button) {
   if (button) button.disabled = true;
   try {
     await api(`/api/orders/${id}/status`, {method:"POST",body:JSON.stringify({status})});
+    state.ordersCache = null;
     render();
   } catch (error) { tg?.showAlert?.(error.message); }
   finally { if (button) button.disabled = false; }
@@ -1798,6 +1949,10 @@ async function saveOrder(form, order) {
   payload.balance_paid = form.elements.balance_paid.checked;
   payload.amount = Number(payload.amount);
   payload.amount_max = payload.budget_mode === "range" ? Number(payload.amount_max) : 0;
+  if (!payload.time) payload.end_time = "";
+  else if (payload.end_time && (new Date("2000-01-01T" + payload.end_time) - new Date("2000-01-01T" + payload.time)) < 3600000) {
+    return tg?.showAlert?.("Интервал заказа должен быть не меньше часа (или оставьте время пустым)");
+  }
   payload.prepaid = Number(payload.prepaid);
   if (!payload.client) return tg?.showAlert?.("Укажите клиента");
   if (payload.budget_mode === "range" && payload.amount_max < payload.amount) {
@@ -1821,6 +1976,7 @@ async function saveOrder(form, order) {
     await api(id ? `/api/orders/${id}` : "/api/orders", {
       method: id ? "PUT" : "POST", body: JSON.stringify(payload),
     });
+    state.ordersCache = null;
     closeModal();
     render();
   } catch (e) {
@@ -1864,7 +2020,7 @@ async function showcaseAction(row, action, reason = "") {
     });
     closeModal();
     render();
-  } catch (error) { window.alert(error.message); }
+  } catch (error) { showActionError(error); }
 }
 
 function openShowcaseItem(row) {
@@ -1886,9 +2042,7 @@ function openShowcaseItem(row) {
   modal.querySelectorAll("button[data-action]").forEach(button => button.onclick = () => {
     const action = button.dataset.action;
     if (action === "rebuild" || action === "dismantle") {
-      const reason = window.prompt("Причина непродажи");
-      if (!reason?.trim()) return;
-      showcaseAction(row, action, reason.trim());
+      openShowcaseReason(row, action);
     } else {
       showcaseAction(row, action);
     }
@@ -1900,7 +2054,27 @@ function openShowcaseItem(row) {
       const link = Object.assign(document.createElement("a"), {href:url,download:`REN-${row.number}.zip`});
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 30000);
-    } catch (error) { window.alert(error.message); }
+    } catch (error) { showActionError(error); }
+  };
+}
+
+function openShowcaseReason(row, action) {
+  const title = action === "rebuild" ? "Пересобрать позицию" : "Разобрать позицию";
+  openModal(`
+    <div class="section-title">${title} · №${esc(row.number)}</div>
+    <form id="showcaseReasonForm">
+      <div class="field"><label for="showcaseReason">Причина непродажи</label>
+        <textarea id="showcaseReason" required maxlength="500" placeholder="Например: завяли розы / изменился состав"></textarea></div>
+      <div class="modal-actions">
+        <button type="button" class="btn-secondary" id="showcaseReasonBack">Назад</button>
+        <button type="submit" class="btn-primary">Подтвердить</button>
+      </div>
+    </form>`);
+  document.getElementById("showcaseReasonBack").onclick = () => openShowcaseItem(row);
+  document.getElementById("showcaseReasonForm").onsubmit = e => {
+    e.preventDefault();
+    const reason = document.getElementById("showcaseReason").value.trim();
+    if (reason) showcaseAction(row, action, reason);
   };
 }
 
@@ -1943,7 +2117,14 @@ async function renderShowcase(version) {
   root.querySelectorAll("[data-showcase-open]").forEach(button => button.onclick = () => openShowcaseItem(lookup.get(button.dataset.showcaseOpen)));
   root.querySelectorAll("[data-showcase-sold]").forEach(button => button.onclick = () => {
     const row = lookup.get(button.dataset.showcaseSold);
-    if (window.confirm(`Отметить отгрузку №${row.number} проданной?`)) showcaseAction(row,"sold");
+    openModal(`
+      <div class="section-title">Отметить продажу?</div>
+      <p>Отгрузка №${esc(row.number)} будет отмечена как проданная.</p>
+      <div class="modal-actions">
+        <button class="btn-secondary" onclick="closeModal()">Отмена</button>
+        <button class="btn-primary" id="confirmShowcaseSold">Подтвердить</button>
+      </div>`);
+    document.getElementById("confirmShowcaseSold").onclick = () => showcaseAction(row, "sold");
   });
   loadShowcasePhotos(root);
   if (state.openShowcaseId) {
@@ -1973,7 +2154,7 @@ async function openShiftJournal() {
       target.innerHTML = rows.length ? `<div class="journal-table"><table>
         <thead><tr><th>Дата</th><th>Сотрудник</th><th>Начало</th><th>Окончание</th>
         <th>Категория</th><th>Опоздание, мин</th><th>Переработка</th></tr></thead>
-        <tbody>${rows.map(row => `<tr><td>${esc(row.date)}</td><td>${esc(row.name)}</td>
+        <tbody>${rows.map(row => `<tr><td>${esc(shortDay(row.date))}</td><td>${esc(row.name)}</td>
           <td>${esc(row.receipt_time || "—")}</td><td>${esc(row.closed_at || "—")}</td>
           <td>${esc(late[row.late_type] || "—")}</td><td>${esc(shiftLateMinutes(row) ?? "—")}</td>
           <td>${row.closed_at ? fmt(row.overtime_minutes || 0) + " мин" : "—"}</td>
@@ -1988,7 +2169,7 @@ async function openShiftJournal() {
 
 function render() {
   const addButton = document.getElementById("navAdd");
-  addButton.hidden = ME.role !== "director" || ["inventory", "showcase"].includes(state.tab);
+  addButton.hidden = ["inventory", "showcase"].includes(state.tab);
   addButton.setAttribute("aria-label", state.tab === "orders" ? "Добавить заказ" : "Добавить задачу");
   const version = ++state.viewVersion;
   cardRequest++;
@@ -2028,7 +2209,6 @@ document.getElementById("bottomNav").addEventListener("click", e => {
   const nextTab = btn.dataset.tab;
   if (nextTab !== state.tab) {
     resetTaskView();
-    state.role = "all";
   } else if (nextTab === "day") state.selectedDay = ME.today;
   state.tab = nextTab;
   render();

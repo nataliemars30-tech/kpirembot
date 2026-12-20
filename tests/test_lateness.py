@@ -6,13 +6,14 @@ from app import lateness, shift_sheet
 
 
 @pytest.mark.parametrize(("categories", "expected"), [
-    (["light", "light", None, "light", "light", None, "light", "light"],
-     [0, 0, 0, 0, 0, 0, 1500, 0]),
+    (["light", "light", None, "light", "light", None, "light", None, "light", "light"],
+     [0, 0, 0, 0, 1500, 0, 0, 0, 5000, 0]),
     (["heavy", "heavy", None, "heavy", "heavy", None, "heavy"],
      [0, 0, 0, 0, 3000, 0, 0]),
-    (["light", "heavy", "light", "heavy"], [0, 0, 1500, 0]),
+    (["light", "heavy", "light", "heavy"], [0, 0, 1500, 1500]),
     (["heavy", None, "heavy", "heavy", "heavy"], [0, 0, 0, 0, 3000]),
     (["heavy", None, "light", "light", "heavy"], [0, 0, 0, 0, 1500]),
+    (["light", "light", "light", "light"], [0, 0, 1500, 1500]),
 ])
 def test_thresholds(categories, expected):
     days = [f"2026-12-{day:02d}" for day in range(1, len(categories) * 2, 2)]

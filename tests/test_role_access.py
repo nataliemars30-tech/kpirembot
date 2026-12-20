@@ -211,6 +211,49 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("2026-12-10", response.json()["days"])
 
 
+    async def test_director_approved_move_keeps_counter_and_reassigns_by_schedule(self):
+        self.task.update(template_id=5, carried=0)
+        move_mock = AsyncMock(return_value={"moved": True})
+        with patch.object(api.db, "move_task_approved", move_mock), \
+             patch.object(api.db, "update_task", AsyncMock(return_value=17)) as update_mock, \
+             patch.object(api.db, "get_user_by_id", AsyncMock(return_value=EMPLOYEES[103])), \
+             patch.object(api.db, "get_scheduled_florists", AsyncMock(return_value=[EMPLOYEES[104]])), \
+             patch.object(api.db, "queue_task_assignment", AsyncMock()):
+            response = await self.client.put("/api/tasks/17", json={"action": "move_tomorrow"})
+            self.assertEqual(response.status_code, 200, response.text)
+            move_mock.assert_awaited_once()
+            self.assertEqual(move_mock.await_args.args[0], 17)
+            self.assertEqual(move_mock.await_args.args[3], 4)
+            for call in update_mock.await_args_list:
+                self.assertNotIn("carried", call.kwargs)
+
+    async def test_order_without_time_can_be_saved(self):
+        create_mock = AsyncMock(return_value=25)
+        with patch.object(api.db, "create_order", create_mock):
+            response = await self.client.post("/api/orders", json={
+                "client": "Иванов Иван", "date": DAY, "time": "", "end_time": "",
+                "delivery_mode": "pickup", "amount": 4000, "prepaid": 1000,
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(create_mock.await_args.kwargs["time"], "")
+
+    async def test_florist_can_move_order_forward_and_update_balance(self):
+        self.actor = 103
+        order = {"id": 19, "type": "regular", "date": DAY, "time": "", "status": "confirmed",
+                 "client": "Тест", "prepaid": 1000, "amount": 4000}
+        with patch.object(api.db, "get_order", AsyncMock(return_value=order)), \
+             patch.object(api.db, "update_order", AsyncMock(return_value=19)) as update_order:
+            self.assertEqual((await self.client.post("/api/orders/19/status", json={"status": "assembled"})).status_code, 200)
+            self.assertEqual((await self.client.post("/api/orders/19/status", json={"status": "new"})).status_code, 409)
+            self.assertEqual((await self.client.put("/api/orders/19", json={"balance": 2500, "balance_paid": True})).status_code, 200)
+            self.assertEqual((await self.client.put("/api/orders/19", json={"client": "Чужое"})).status_code, 403)
+            self.assertEqual(update_order.await_count, 2)
+
+    async def test_snooze_completed_task_rejected(self):
+        self.task["status"] = "done"
+        response = await self.client.post("/api/tasks/17/status", json={"action": "snooze", "minutes": 30})
+        self.assertEqual(response.status_code, 409)
+
 class BotRoleAccessTest(unittest.IsolatedAsyncioTestCase):
     async def test_old_admin_task_buttons_check_current_role(self):
         from app.bot import handlers

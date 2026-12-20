@@ -211,7 +211,7 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
                 repair = len(old_positions) == 1 and old_positions[0].get("assortment", {}).get("name") == "Заказ Flowwow"
                 finance = order.get("settlement")
                 amount_changed = finance and current.get("sum") != finance["net_kopecks"]
-                if not repair and amount_changed and "Оплачено клиентом" in (current.get("description") or ""):
+                if not repair and amount_changed:
                     repair = True
                 if not repair:
                     return current["id"]

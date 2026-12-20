@@ -103,23 +103,30 @@ async def _get_json(client: httpx.AsyncClient, path: str, params: dict, retries:
             retry_after = float(response.headers.get("Retry-After") or 2 ** attempt)
             await asyncio.sleep(min(retry_after, 30))
             continue
-        response.raise_for_status()
+        if response.status_code >= 400:
+            raise RuntimeError(f"Flowwow {response.status_code}: {response.text[:400]}")
         return response.json()
     return {}
 
 
 async def fetch_orders(client: httpx.AsyncClient, date_from: date, date_to: date) -> list[dict]:
+    """Список последних заказов (проверенные shopId+limit); фильтр по дате доставки — локально."""
     items, page = [], 0
-    while True:
+    while page < 4:
         payload = await _get_json(client, "/orders/list", {
             "shopId": _shop_id(), "limit": 100, "page": page,
-            "deliveryDateFrom": date_from.isoformat(), "deliveryDateTo": date_to.isoformat(),
         })
         batch = payload.get("items") or []
         items.extend(batch)
         if len(batch) < 100:
-            return items
+            break
         page += 1
+    result = []
+    for raw in items:
+        when = _ts(raw.get("deliveryDateFrom")) or _ts(raw.get("createdDate"))
+        if when and date_from <= when.date() <= date_to:
+            result.append(raw)
+    return result
 
 
 async def _moysklad_defaults(client: httpx.AsyncClient) -> dict:

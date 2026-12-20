@@ -589,7 +589,7 @@ function taskCardHtml(t) {
   return `
     <div class="task-item day-task-card task-tone-${taskCardColor(t)} ${t.done ? "done" : ""}" data-taskmodal="${t.id}">
       <div class="task-row-1">
-        <time class="task-time">${esc(t.scheduled_time || "В течение дня")}</time>
+        <time class="task-time ${t.scheduled_time ? "" : "task-time-window"}" title="${t.scheduled_time ? "" : "В течение дня"}">${esc(t.scheduled_time || "В течение дня")}</time>
         <div class="task-name">${esc(t.title)}${t.mandatory ? ' <span class="card-base">БАЗА</span>' : ""}</div>
         <span class="card-points" title="Длительность задачи">${esc(duration)}</span>
         <button type="button" class="check-btn ${t.done ? "checked" : ""} ${!t.can_complete ? "check-unavailable" : ""}" data-toggle="${t.id}"

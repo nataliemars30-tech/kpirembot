@@ -385,6 +385,7 @@ button.shipment-row { cursor: pointer; }
 
 .day-task-card .task-row-1 { grid-template-columns:auto minmax(0,1fr) max-content 24px; align-items:center; gap:10px; }
 .day-task-card .task-time { font-size:16px; font-weight:600; letter-spacing:0; }
+.day-task-card .task-time-window { font-size:11px; font-weight:500; color:var(--muted); white-space:normal; line-height:1.15; }
 .day-task-card .task-name { font-size:15px; font-weight:500; line-height:1.35; letter-spacing:0; }
 .day-task-card .card-base {
   display:inline-grid; place-items:center; vertical-align:1px; white-space:nowrap; margin-left:4px;

@@ -147,34 +147,29 @@ async def test_unmatched_component_never_creates_any_catalogue_entry():
 
 
 @pytest.mark.asyncio
-async def test_today_placeholder_repair_updates_same_id_preserving_amount(monkeypatch):
-    writes = []
-
+async def test_existing_today_document_is_never_repaired(monkeypatch):
+    requests = []
     def handler(request):
-        if request.method == "PUT":
-            writes.append(request)
-            body = json.loads(request.content)
-            assert sum(p["quantity"] * p["price"] for p in body["positions"]) == 1770400
-            return httpx.Response(200, json={"id": "existing"})
-        if request.url.path.endswith("/positions"):
-            return httpx.Response(200, json={"rows": [{"assortment": {"name": "Заказ Flowwow"}}]})
-        return httpx.Response(200, json={"rows": [{"id": "existing", "name": "FW-27491773", "sum": 1770400}]})
-
+        requests.append(request)
+        assert request.method == "GET"
+        assert request.url.path.endswith("/entity/demand")
+        return httpx.Response(200, json={"rows": [{
+            "id": "existing", "name": "Моя ручная правка", "sum": 123,
+            "description": "Неполный состав: мой комментарий", "applicable": False,
+        }]})
     factory = httpx.AsyncClient
-    monkeypatch.setattr(flowwow, "today", lambda: "2026-12-20")
     monkeypatch.setattr(flowwow, "_configured_token", lambda: "ms")
-    monkeypatch.setattr(flowwow, "demand_positions", AsyncMock(return_value=[
-        {"quantity": 1, "price": 1770400, "assortment": {"meta": product()["meta"]}},
-    ]))
+    resolver = AsyncMock()
+    monkeypatch.setattr(flowwow, "demand_positions", resolver)
     with patch.object(flowwow.httpx, "AsyncClient", side_effect=lambda **kwargs: factory(
             transport=httpx.MockTransport(handler), **kwargs)):
         result = await flowwow.ensure_moysklad_demand({
-            "id": 27491773, "status": 3, "delivery_date": "2026-12-20", "time_from": "11:44",
-            "price_kopecks": 3150000, "client_name": "Тест", "delivery_type": "Самовывоз",
+            "id": 27491773, "status": 3, "delivery_date": "2026-12-20",
+            "settlement": {"net_kopecks": 1770400},
         })
     assert result == "existing"
-    assert len(writes) == 1
-    assert writes[0].url.path.endswith("/demand/existing")
+    assert len(requests) == 1
+    resolver.assert_not_awaited()
 
 
 def test_settlement_matches_order_27491773_without_double_counting():
@@ -256,47 +251,43 @@ async def test_catalogue_http_error_never_becomes_skipped_component():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("matched", [False, True])
-async def test_partial_today_repair_records_payout_and_is_idempotent(monkeypatch, matched):
-    current = {"id": "existing", "name": "FW-27491773", "sum": 1770400}
-    old = [{"assortment": {"name": "Сопоставить: Роза"}}]
+async def test_partial_document_created_once_with_payout_and_preserved_afterward(monkeypatch, matched):
+    current = None
     writes = []
     positions = [{"quantity": 8, "price": 30000, "discount": 0,
                   "assortment": {"meta": product()["meta"]}}] if matched else []
-
     def handler(request):
-        nonlocal old
-        if request.method == "PUT":
+        nonlocal current
+        if request.method == "POST":
             body = json.loads(request.content)
             writes.append(body)
-            old = body["positions"]
-            current["description"] = body["description"]
-            current["sum"] = 240000 if matched else 0
+            current = {"id": "existing", **body}
             return httpx.Response(200, json=current)
         assert request.method == "GET"
-        if request.url.path.endswith("/positions"):
-            return httpx.Response(200, json={"rows": old})
-        return httpx.Response(200, json={"rows": [current]})
-
+        return httpx.Response(200, json={"rows": [current] if current else []})
     async def resolve(client, order, **kwargs):
         kwargs["unresolved"].append("Гиперикум × 4 шт.")
         return positions
-
     factory = httpx.AsyncClient
-    monkeypatch.setattr(flowwow, "today", lambda: "2026-12-20")
     monkeypatch.setattr(flowwow, "_configured_token", lambda: "ms")
     monkeypatch.setattr(flowwow, "demand_positions", resolve)
+    monkeypatch.setattr(flowwow, "_moysklad_defaults", AsyncMock(return_value={
+        "organization": {}, "agent": {}, "store": {}, "sales_channel": None,
+    }))
     order = {"id": 27491773, "status": 3, "delivery_date": "2026-12-20", "time_from": "11:44",
              "price_kopecks": 3150000, "client_name": "Тест", "delivery_type": "Самовывоз",
              "settlement": {"paid_kopecks": 3150000, "deductions_kopecks": 1379600, "net_kopecks": 1770400}}
     with patch.object(flowwow.httpx, "AsyncClient", side_effect=lambda **kwargs: factory(
             transport=httpx.MockTransport(handler), **kwargs)):
         assert await flowwow.ensure_moysklad_demand(order) == "existing"
+        current["positions"] = []
+        current["description"] = "Ручной комментарий владельца"
         assert await flowwow.ensure_moysklad_demand(order) == "existing"
     assert len(writes) == 1
     assert writes[0]["positions"] == positions
     assert "к выплате 17704.00 ₽" in writes[0]["description"]
     assert "Гиперикум × 4 шт." in writes[0]["description"]
-    assert "Неполный состав:" in writes[0]["description"]
+    assert current["description"] == "Ручной комментарий владельца"
 
 
 @pytest.mark.asyncio

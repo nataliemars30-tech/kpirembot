@@ -200,30 +200,15 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
             current = existing_rows[0] if existing_rows else None
             if len(existing_rows) > 1:
                 raise RuntimeError("Несколько отгрузок для одного заказа Flowwow")
-            repair = False
             if current:
-                if order["delivery_date"] != today() or current.get("name") != f"FW-{order['id']}":
-                    return current["id"]
-                response = await client.get(f"{API_ROOT}entity/demand/{current['id']}/positions",
-                                            params={"expand": "assortment", "limit": 1000}, headers=headers)
-                response.raise_for_status()
-                old_positions = response.json().get("rows") or []
-                old_names = [p.get("assortment", {}).get("name", "") for p in old_positions]
-                old_hrefs = [p.get("assortment", {}).get("meta", {}).get("href") for p in old_positions]
-                repair = (any(name == "Заказ Flowwow" or name.startswith("Сопоставить:") for name in old_names)
-                          or len(old_hrefs) != len(set(old_hrefs))
-                          or "Неполный состав:" in (current.get("description") or ""))
-                finance = order.get("settlement")
-                amount_changed = finance and current.get("sum") != finance["net_kopecks"]
-                if not repair and amount_changed:
-                    repair = True
-                if not repair:
-                    return current["id"]
-            defaults = None if repair else await _moysklad_defaults(client, headers)
+                # Manual edits and deletion are owned by the user. Never repair
+                # an existing document during background order synchronization.
+                return current["id"]
+            defaults = await _moysklad_defaults(client, headers)
             moment = f"{order['delivery_date']} {order['time_from'] or '12:00'}:00"
             unresolved = []
             document_amount = (order["settlement"]["net_kopecks"] if order.get("settlement")
-                               else current["sum"] if repair else order["price_kopecks"])
+                               else order["price_kopecks"])
             priced_order = {**order, "price_kopecks": int(document_amount)}
             positions = await demand_positions(client, priced_order, shop_id=_shop_id(),
                                                flowwow_headers=_headers(), moysklad_headers=headers,
@@ -241,18 +226,6 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
             if unresolved:
                 description += "\nНеполный состав: не сопоставлены и не списаны: " + ", ".join(unresolved)
                 description += "\nСумма отгрузки отражает только найденные товары по исходным ценам; выплата Flowwow указана отдельно."
-            if repair:
-                def signature(rows):
-                    return sorted((p.get("assortment", {}).get("meta", {}).get("href", ""),
-                                   p.get("quantity"), p.get("price"), p.get("discount", 0)) for p in rows)
-                if current.get("description") == description and signature(old_positions) == signature(positions):
-                    return current["id"]
-                response = await client.put(f"{API_ROOT}entity/demand/{current['id']}",
-                                            json={"positions": positions, "description": description}, headers=headers)
-                response.raise_for_status()
-                log.info("Flowwow order %s demand %s recipe repaired; unmatched=%s rows=%s sum=%s",
-                         order["id"], current["id"], len(unresolved), len(positions), response.json().get("sum"))
-                return current["id"]
             body = {
                 "externalCode": external_code,
                 "name": f"FW-{order['id']}",
@@ -301,6 +274,11 @@ async def sync_flowwow_orders(days_back: int = 2, days_ahead: int = 14) -> int:
         except Exception:
             log.exception("Flowwow orders fetch failed")
             return 0
+        # normalize_order does not contain local integration state. Restore
+        # durable links before deciding whether creation is allowed. Keep links
+        # even when the user has deleted the corresponding MoySklad document.
+        demand_links = await db.get_flowwow_demand_ids([int(raw["id"]) for raw in raw_orders])
+        log.info("Flowwow sync retained %s existing demand links; automatic repair disabled", len(demand_links))
         saved = 0
         for raw in raw_orders:
             finance = None
@@ -316,6 +294,7 @@ async def sync_flowwow_orders(days_back: int = 2, days_ahead: int = 14) -> int:
                 except Exception:
                     log.warning("Flowwow order %s settlement could not be verified", raw["id"])
             order = normalize_order(raw)
+            order["ms_demand_id"] = demand_links.get(order["id"])
             order["settlement"] = finance
             scheduled = await db.get_scheduled_florists(order["delivery_date"])
             order["assigned_to"] = scheduled[0]["id"] if scheduled else None

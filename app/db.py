@@ -1457,6 +1457,17 @@ async def upsert_flowwow_order(order: dict) -> bool:
     return previous is None or previous["status"] != order["status"]
 
 
+async def get_flowwow_demand_ids(order_ids: list[int]) -> dict[int, str]:
+    """Persistent creation history; deleted remote documents keep their links."""
+    if not order_ids:
+        return {}
+    async with pool().acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id, ms_demand_id FROM flowwow_orders WHERE id = ANY($1::integer[]) AND ms_demand_id IS NOT NULL",
+            order_ids)
+    return {row["id"]: row["ms_demand_id"] for row in rows if row["ms_demand_id"]}
+
+
 async def set_flowwow_demand_id(order_id: int, demand_id: str):
     async with pool().acquire() as conn:
         await conn.execute("UPDATE flowwow_orders SET ms_demand_id=$2 WHERE id=$1", order_id, demand_id)

@@ -536,3 +536,24 @@ button.day-metric[aria-pressed="true"] { outline: 2px solid var(--ink); outline-
 .task-button-grid button { width:100%; min-height:48px; font-size:14px; font-weight:500; }
 .actual-time-control { display:flex; justify-content:space-between; width:100%; min-height:48px; }
 .task-form-actions { border-top:1px solid var(--line); padding-top:18px; }
+
+.calendar-scroll { height: min(62vh,680px); overflow-y:auto; overscroll-behavior-y:contain; overflow-anchor:none; position:relative; }
+.calendar-scroll-month h3 { text-align:center; font-size:17px; font-weight:500; margin:18px 0 12px; }
+.calendar-scroll .cal-grid { border-radius:0; }
+.calendar-scroll .cal-cell { display:flex; flex-direction:column; justify-content:flex-start; align-items:stretch; text-align:left; }
+.calendar-scroll .cal-cell-top { display:flex; justify-content:center; align-items:center; gap:5px; width:100%; min-height:26px; margin-bottom:4px; }
+.calendar-scroll .cal-pill { text-align:left; flex-shrink:0; }
+.calendar-scroll .cal-cell.selected { box-shadow:none; }
+.calendar-scroll .cal-cell .cal-day-num { opacity:1; }
+.cal-pill.wedding-pill,.week-row.wedding-order { background:#f9e1ef; color:#8d2d62; }
+.cal-pill.regular-order-pill,.week-row.regular-order { background:#fbe5e5; color:#9d3438; }
+.calendar-controls-row.calendar-period-row { display:flex; justify-content:center; align-items:center; gap:12px; }
+.calendar-period { flex:1; text-align:center; font-size:20px; font-weight:600; }
+.calendar-controls>.seg-switch { display:grid; grid-template-columns:repeat(3,1fr); width:100%; }
+.calendar-controls .seg-btn { min-height:38px; }
+
+.scrolling-month-controls [aria-label="Предыдущий период"], .scrolling-month-controls [aria-label="Следующий период"] { display:none; }
+
+.scrolling-month-controls .calendar-period-row { display:grid; grid-template-columns:64px minmax(0,1fr) 64px; }
+.scrolling-month-controls .calendar-period { grid-column:2; font-size:clamp(14px,3.8vw,18px); }
+.scrolling-month-controls .calendar-today { grid-column:3; padding:8px; min-width:0; font-size:12px; }

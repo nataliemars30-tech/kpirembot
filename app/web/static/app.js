@@ -1027,7 +1027,7 @@ async function renderCalendar(version) {
       </div>
       ${days.map(day => {
         const off = shiftStaff && !(week.shift_days[day] || []).includes(calendarPerson);
-        return `<section class="card calendar-week-card">
+        return `<section class="card calendar-week-card ${off ? "off-shift" : ""}">
           <div class="calendar-date">${esc(shortDay(day))}${day === ME.today ? " · сегодня" : ""}
             ${off ? '<span class="calendar-shift-label">Выходной</span>' : ""}
           </div>
@@ -1045,69 +1045,107 @@ async function renderCalendar(version) {
     return;
   }
 
-  // Месяц
-  const [y, m] = ds.slice(0, 7).split("-").map(Number);
-  const first = new Date(y, m - 1, 1);
-  const offset = (first.getDay() + 6) % 7;
-  const dim = new Date(y, m, 0).getDate();
+  return renderScrollingCalendar(version, calendarPerson, shiftStaff);
+}
 
-  const month = ds.slice(0, 7);
-  const [data, odata] = await Promise.all([
+function calendarMonthOffset(month, offset) {
+  const [year, number] = month.split("-").map(Number);
+  const date = new Date(year, number - 1 + offset, 1);
+  return date.getFullYear() + "-" + String(date.getMonth()+1).padStart(2,"0");
+}
+
+async function calendarMonthSection(month, calendarPerson, shiftStaff) {
+  const [y,m] = month.split("-").map(Number);
+  const first = new Date(y,m-1,1);
+  const dim = new Date(y,m,0).getDate();
+  const offset = (first.getDay()+6)%7;
+  const [data,odata] = await Promise.all([
     api(`/api/month?month=${month}`),
-    api(`/api/orders?date_from=${month}-01&date_to=${month}-${String(dim).padStart(2, "0")}`),
+    api(`/api/orders?date_from=${month}-01&date_to=${month}-${String(dim).padStart(2,"0")}`),
   ]);
-  if (version !== state.viewVersion) return;
   const ordersByDay = {};
-  odata.orders.filter(order => order.status !== "done").forEach(o => (ordersByDay[o.date] = ordersByDay[o.date] || []).push(o));
-
-  let cells = [];
-  for (let i = 0; i < offset; i++) cells.push(null);
-  for (let d = 1; d <= dim; d++) cells.push(d);
-
-  while (cells.length % 7) cells.push(null);
-
-
-  container.innerHTML = `
-    ${calendarNavigation(first.toLocaleDateString("ru-RU", {month: "long", year: "numeric"}))}
-    <div class="legend-inline" style="margin-bottom:8px;">
-      <span class="legend-item"><span class="load-dot load-low"></span>Свободно</span>
-      <span class="legend-item"><span class="load-dot load-mid"></span>Средне</span>
-      <span class="legend-item"><span class="load-dot load-high"></span>Плотно</span>
-    </div>
-    <div class="cal-weekdays"><span>Пн</span><span>Вт</span><span>Ср</span><span>Чт</span><span>Пт</span><span>Сб</span><span>Вс</span></div>
-    <div class="cal-grid" id="monthGrid">
-      ${cells.map(d => {
+  odata.orders.filter(order => order.status !== "done").forEach(order => (ordersByDay[order.date] ||= []).push(order));
+  const cells = Array(offset).fill(null);
+  for(let day=1;day<=dim;day++) cells.push(day);
+  while(cells.length%7) cells.push(null);
+  return `<section class="calendar-scroll-month" data-month="${month}">
+    <h3>${esc(first.toLocaleDateString("ru-RU",{month:"long",year:"numeric"}))}</h3>
+    <div class="cal-grid">${cells.map(d => {
         if (!d) return `<div class="cal-cell" style="background:#faf8f5;cursor:default;"></div>`;
-        const dstr = `${ds.slice(0, 7)}-${String(d).padStart(2, "0")}`;
+        const dstr = `${month}-${String(d).padStart(2, "0")}`;
         const off = shiftStaff && !(data.shift_days[dstr] || []).includes(calendarPerson);
         const dayTasks = (data.days[dstr] || []).filter(calendarTaskVisible);
         const dayOrders = ordersByDay[dstr] || [];
         const score = dayTasks.length + dayOrders.length * 2;
         const load = score >= 4 ? "high" : score >= 2 ? "mid" : "low";
         const pills = [];
-        dayOrders.forEach(o => pills.push(`<div class="cal-pill ${o.source === "flowwow" ? "flowwow-pill" : "order-pill"}">${esc(o.source === "flowwow" ? "FW · " : o.type === "wedding" ? "Свад. " : "") + (o.last_name || o.client?.trim().split(/\s+/).pop() || "Заказ")}</div>`));
+        dayOrders.forEach(o => pills.push(`<div class="cal-pill ${o.type === "wedding" ? "wedding-pill" : "regular-order-pill"}">${esc(o.source === "flowwow" ? "FW · " : o.type === "wedding" ? "Свад. " : "") + (o.last_name || o.client?.trim().split(/\s+/).pop() || "Заказ")}</div>`));
         dayTasks.filter(t => !t.done).slice(0, 3).forEach(t => {
           pills.push(`<div class="cal-pill task-tone-${taskCardColor(t)} ${t.future_occurrence ? "future-occurrence" : ""}" data-calendar-task="${t.id}" title="${esc(t.title)}">${esc(t.title.split(" · ", 1)[0])}</div>`);
         });
         return `
-          <button type="button" class="cal-cell ${off ? "off-shift" : ""} ${ds === dstr ? "selected" : ""}" data-calday="${dstr}"
+          <button type="button" class="cal-cell ${off ? "off-shift" : ""} ${""}" data-calday="${dstr}"
             aria-label="${esc(shortDay(dstr) + (off ? " · выходной" : ""))}">
             <div class="cal-cell-top">
-              <span class="cal-day-num ${dstr === ME.today ? "today-circle" : ""}">${d}</span>
               <span class="load-dot load-${load}"></span>
+              <span class="cal-day-num ${dstr === ME.today ? "today-circle" : ""}">${d}</span>
             </div>
             ${pills.slice(0, 3).join("")}
           </button>`;
       }).join("")}
-    </div>
-    <div class="section-head">
-      <div class="section-title">${esc(shortDay(ds))}</div>
-    </div>
-    ${renderDayEventsList(ds, data, ordersByDay)}`;
+    </div></section>`;
+}
 
-  container.querySelectorAll("[data-calday]").forEach(elm => elm.onclick = () => { state.calendarDay = elm.dataset.calday; render(); });
-  container.querySelectorAll("[data-orderid]").forEach(elm => elm.onclick = () => String(elm.dataset.orderid).startsWith("fw-") ? openFlowwowInfo(String(elm.dataset.orderid).slice(3)) : openEditOrderModal(elm.dataset.orderid));
-  container.querySelectorAll("[data-taskid]").forEach(elm => elm.onclick = () => openTaskModal(elm.dataset.taskid));
+async function renderScrollingCalendar(version, person, shiftStaff) {
+  const container = document.getElementById("viewContainer");
+  const center = state.calendarDay.slice(0,7);
+  const months = [-1,0,1].map(offset => calendarMonthOffset(center,offset));
+  const sections = await Promise.all(months.map(month => calendarMonthSection(month,person,shiftStaff)));
+  if(version !== state.viewVersion) return;
+  container.innerHTML = `${calendarNavigation(new Date(center+"-01T12:00:00").toLocaleDateString("ru-RU",{month:"long",year:"numeric"}))}
+    <div class="legend-inline"><span class="legend-item"><span class="load-dot load-low"></span>Свободно</span>
+      <span class="legend-item"><span class="load-dot load-mid"></span>Средне</span>
+      <span class="legend-item"><span class="load-dot load-high"></span>Плотно</span></div>
+    <div class="cal-weekdays"><span>Пн</span><span>Вт</span><span>Ср</span><span>Чт</span><span>Пт</span><span>Сб</span><span>Вс</span></div>
+    <div class="calendar-scroll" id="calendarScroll">${sections.join("")}</div>
+    <div id="calendarSelectedEvents"></div>`;
+  const scroll = container.querySelector("#calendarScroll");
+  const target = scroll.querySelector(`[data-calday="${state.calendarDay}"]`);
+  if(target) scroll.scrollTop = target.getBoundingClientRect().top-scroll.getBoundingClientRect().top+scroll.scrollTop-scroll.clientHeight/2+target.clientHeight/2;
+  let loading = false;
+  scroll.onscroll = async () => {
+    const visible = [...scroll.children].find(section => section.getBoundingClientRect().bottom > scroll.getBoundingClientRect().top+scroll.clientHeight/2);
+    if(visible) container.querySelector(".calendar-period").textContent = visible.querySelector("h3").textContent;
+    const before = scroll.scrollTop < 160;
+    const after = scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight < 160;
+    if(loading || (!before && !after)) return;
+    loading = true;
+    const month = calendarMonthOffset(before ? scroll.firstElementChild.dataset.month : scroll.lastElementChild.dataset.month,before ? -1 : 1);
+    try {
+      const html = await calendarMonthSection(month,person,shiftStaff);
+      if(version !== state.viewVersion || !scroll.isConnected) return;
+      const height = scroll.scrollHeight, top = scroll.scrollTop;
+      scroll.insertAdjacentHTML(before ? "afterbegin" : "beforeend",html);
+      if(before) scroll.scrollTop = top + scroll.scrollHeight-height;
+    } catch(error) { showActionError(error); }
+    finally { loading = false; }
+  };
+  scroll.onclick = async event => {
+    const cell = event.target.closest("[data-calday]");
+    if(!cell) return;
+    state.calendarDay = cell.dataset.calday;
+    const day = state.calendarDay;
+    const [data,orders] = await Promise.all([api(`/api/month?month=${day.slice(0,7)}`),api(`/api/orders?date_from=${day}&date_to=${day}`)]);
+    if(version !== state.viewVersion || state.calendarDay !== day) return;
+    const detail = container.querySelector("#calendarSelectedEvents");
+    detail.innerHTML = `<div class="section-title">${esc(shortDay(day))}</div>${renderDayEventsList(day,data,{[day]:orders.orders})}`;
+    detail.querySelectorAll("[data-taskid]").forEach(button => button.onclick=()=>openTaskModal(button.dataset.taskid));
+    detail.querySelectorAll("[data-orderid]").forEach(button => button.onclick=()=>{
+      const order=orders.orders.find(order=>String(order.id)===button.dataset.orderid);
+      if(order?.source==="flowwow") openFlowwowInfo(order.flowwow_id,order);
+      else openEditOrderModal(button.dataset.orderid);
+    });
+  };
 }
 
 function calendarTaskVisible(task) {
@@ -1115,7 +1153,7 @@ function calendarTaskVisible(task) {
 }
 
 function calendarNavigation(label) {
-  return `<div class="calendar-controls">
+  return `<div class="calendar-controls ${state.calendarMode === "month" ? "scrolling-month-controls" : ""}">
     <div class="calendar-controls-row calendar-period-row">
       <button class="btn-secondary" onclick="shiftCalendar(-1)" aria-label="Предыдущий период">‹</button>
       <strong class="calendar-period">${esc(label)}</strong>
@@ -1157,7 +1195,7 @@ function calendarPhoto(ref) {
 
 function renderDayEventsList(ds, monthData, ordersByDay, timeline = false) {
   const items = (ordersByDay[ds] || []).filter(order => order.status !== "done").map(order => ({
-    kind:"order", id:order.id, time:order.time, title:`${order.type_label} · ${order.client}`,
+    kind:"order", wedding:order.type==="wedding", id:order.id, time:order.time, title:`${order.type_label} · ${order.client}`,
     subtitle:order.delivery, photo:order.refs?.[0] ? calendarPhoto(order.refs[0]) : "", done:order.status === "done",
   }));
   (monthData.days[ds] || []).filter(calendarTaskVisible).forEach(task => items.push({
@@ -1169,7 +1207,7 @@ function renderDayEventsList(ds, monthData, ordersByDay, timeline = false) {
   if (!items.length && !(timeline && ds === ME.today)) return '<div class="empty-state">Событий нет</div>';
   return `<div class="${timeline ? "calendar-time-axis" : "calendar-event-list"}" data-event-day="${esc(ds)}">
     ${items.map(item => `
-      <button type="button" class="week-row ${item.kind === "order" ? "is-order" : `task-tone-${item.tone}`} ${item.done ? "is-done" : ""} ${item.future ? "future-occurrence" : ""}"
+      <button type="button" class="week-row ${item.kind === "order" ? (item.wedding ? "is-order wedding-order" : "is-order regular-order") : `task-tone-${item.tone}`} ${item.done ? "is-done" : ""} ${item.future ? "future-occurrence" : ""}"
         data-event-time="${esc(item.time || "")}" data-${item.kind}id="${item.id}">
         <time class="week-time">${esc(item.time || (item.kind === "task" ? "днём" : "—"))}</time>
         ${item.photo ? `<img class="calendar-order-photo" src="${esc(item.photo)}" alt="" loading="lazy">` : ""}
@@ -2395,6 +2433,7 @@ document.getElementById("bottomNav").addEventListener("click", e => {
   const btn = e.target.closest(".nav-btn");
   if (!btn) return;
   const nextTab = btn.dataset.tab;
+  if (nextTab === "calendar" && state.tab !== "calendar") state.calendarDay = ME.today;
   if (nextTab !== state.tab) {
     resetTaskView();
   } else if (nextTab === "day") state.selectedDay = ME.today;

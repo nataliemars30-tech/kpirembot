@@ -72,6 +72,7 @@ class MoySkladAPITest(unittest.TestCase):
             response = self.client.get(f"{PREFIX}/shipments?day=2026-12-14&limit=1", headers=self.director)
         self.assertEqual(response.status_code, 200)
         row = response.json()["rows"][0]
+        self.assertEqual(row["minutes"], 45)  # Actual shipment sum after discounts: 9,000 RUB.
         self.assertEqual(row["owner_id"], OWNER_ID)
         self.assertNotEqual(row["document_time"], row["created_at"])
         self.assertNotIn("agent", row)
@@ -86,8 +87,10 @@ class MoySkladAPITest(unittest.TestCase):
         for price, score in [(199999, .25), (200000, .5), (400000, 1),
                              (1000000, 2), (2000000, 2), (3700000, 3)]:
             self.assertEqual(moysklad.shipment_points(price), score)
-        for price, minutes in [(199999, 15), (200000, 30), (400000, 60),
-                               (1000000, 120), (2000000, 120), (3000000, 180)]:
+        for price, minutes in [(199999, 15), (200000, 15), (200001, 30), (650000, 30), (650001, 45),
+                               (1000000, 45), (1000001, 60), (2000000, 60), (2000001, 60),
+                               (2500000, 60), (2999999, 60), (3000000, 90), (3150000, 90),
+                               (4000000, 120)]:
             self.assertEqual(moysklad.estimated_minutes(price), minutes)
         self.assertEqual(moysklad.channel_name({"attributes": [
             {"name": "Канал продаж", "value": {"name": "Студия"}}
@@ -116,3 +119,24 @@ class MoySkladAPITest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ShipmentMinutesCacheTest(unittest.IsolatedAsyncioTestCase):
+    async def test_sales_recomputes_new_norm_from_discounted_total_even_with_old_cache(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from app.web import api
+        from app.web.auth import WebAppUser
+        app = api.create_app(SimpleNamespace(bot_data={}))
+        app.dependency_overrides[api.current_user] = lambda: WebAppUser(id=101)
+        employee = {"id": 1, "telegram_id": 101, "role": "director", "name": "Директор", "active": 1}
+        cached = {"id": SHIPMENT_ID, "number": "00001", "florist_id": 3, "florist_name": "Аня",
+                  "amount_kopecks": 900000, "points": 1, "minutes": 60, "channel": "Flowwow"}
+        with patch.object(api.db, 'get_user', AsyncMock(return_value=employee)), \
+             patch.object(api.db, 'get_moysklad_sales_for_day', AsyncMock(return_value=[cached])):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+                response = await client.get('/api/sales?date=2026-12-20')
+        self.assertEqual(response.status_code, 200)
+        sale = response.json()['sales'][0]
+        self.assertEqual((sale['price'], sale['minutes'], sale['points']), (9000, 45, 1))
+        self.assertEqual(cached['minutes'], 60)  # Reading does not mutate stored source data.

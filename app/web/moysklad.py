@@ -118,15 +118,16 @@ def shipment_points(kopecks: int | float) -> float:
 
 
 def estimated_minutes(kopecks: int) -> int:
-    if kopecks < 200_000:
+    """Assembly norm from the whole shipment total after discounts."""
+    if kopecks <= 200_000:
         return 15
-    if kopecks < 400_000:
+    if kopecks <= 650_000:
         return 30
-    if kopecks < 1_000_000:
+    if kopecks <= 1_000_000:
+        return 45
+    if kopecks <= 2_000_000:
         return 60
-    if kopecks < 2_000_000:
-        return 120
-    return (kopecks // 1_000_000) * 60
+    return (kopecks // 1_000_000) * 30
 
 
 def channel_name(item: dict) -> str | None:

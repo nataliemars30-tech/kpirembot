@@ -1028,7 +1028,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                 "id": str(row["id"]), "kind": "Отгрузка", "number": row["number"],
                 "florist_id": row["florist_id"], "florist_name": staff_name(row["florist_name"] or ""),
                 "price": row["amount_kopecks"] / 100, "points": float(row["points"]),
-                "minutes": row["minutes"], "channel": row["channel"], "source": "moysklad",
+                "minutes": estimated_minutes(row["amount_kopecks"]), "channel": row["channel"], "source": "moysklad",
             } for row in rows]
         else:
             rows = await db.get_sales_for_date(date.isoformat())

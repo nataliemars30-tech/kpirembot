@@ -281,6 +281,15 @@ async def sync_flowwow_orders(days_back: int = 2, days_ahead: int = 14) -> int:
         except Exception:
             log.exception("Flowwow orders fetch failed")
             return 0
+        if os.environ.get("MOYSKLAD_FLOWWOW_AUTO_DEMAND") == "0":
+            async with httpx.AsyncClient(timeout=15) as audit:
+                for word in ("гиперикум", "эустома", "вегги", "аспарагус", "тренсеттер", "nina", "лента"):
+                    response = await audit.get(f"{API_ROOT}entity/product", params={"search": word, "limit": 100},
+                                               headers={"Authorization": f"Bearer {_configured_token()}"})
+                    response.raise_for_status()
+                    log.info("Flowwow catalogue audit %s: %s", word, json.dumps([{
+                        "id": row["id"], "name": row["name"], "salePrices": row.get("salePrices"), "archived": row.get("archived")
+                    } for row in response.json().get("rows", [])], ensure_ascii=False))
         saved = 0
         for raw in raw_orders:
             finance = None

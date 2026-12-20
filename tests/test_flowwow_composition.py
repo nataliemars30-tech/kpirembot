@@ -1,0 +1,124 @@
+import json
+from decimal import Decimal
+from unittest.mock import patch, AsyncMock
+
+import httpx
+import pytest
+
+from app import flowwow
+from app.flowwow_composition import demand_positions, priced_positions
+
+
+def product(name="Роза", number="rose"):
+    return {"name": name, "meta": {"type": "product", "href": f"{flowwow.API_ROOT}entity/product/{number}"},
+            "salePrices": [{"value": 50000}]}
+
+
+@pytest.mark.asyncio
+async def test_recipe_stock_quantities_total_and_distinct_tokens():
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if request.url.host == "apis.flowwow.com":
+            assert request.headers["Authorization"] == "Bearer fw"
+            return httpx.Response(200, json={"items": [{
+                "offerId": "REN-1", "consist": [
+                    {"name": "Роза", "val": 5, "measure": 1},
+                    {"name": "Лента", "val": 1, "measure": 1},
+                    {"name": "роза", "val": 2, "measure": 1},
+                ],
+            }]})
+        assert request.headers["Authorization"] == "Bearer ms"
+        name = request.url.params["search"]
+        return httpx.Response(200, json={"rows": [product(name, name)], "meta": {"size": 1}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        positions = await demand_positions(client, {
+            "items_json": json.dumps([{"offer_id": "REN-1", "count": 2}]), "price_kopecks": 3150000,
+        }, shop_id=260, flowwow_headers={"Authorization": "Bearer fw"},
+            moysklad_headers={"Authorization": "Bearer ms"})
+    quantities = {}
+    for position in positions:
+        href = position["assortment"]["meta"]["href"]
+        quantities[href] = quantities.get(href, 0) + position["quantity"]
+    assert sorted(quantities.values()) == [2, 14]
+    assert sum(Decimal(str(p["price"])) * p["quantity"] for p in positions) == 3150000
+    assert len(requests) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stock", [[], [product(), product(number="another")]])
+async def test_missing_or_ambiguous_stock_fails_without_writes(stock):
+    def handler(request):
+        if request.url.host == "apis.flowwow.com":
+            return httpx.Response(200, json={"items": [{"productId": 10, "consist": [
+                {"name": "Роза", "val": 5, "measure": 1},
+            ]}]})
+        assert request.method == "GET"
+        return httpx.Response(200, json={"rows": stock})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(RuntimeError, match="точных совпадений"):
+            await demand_positions(client, {
+                "items_json": json.dumps([{"product_id": 10, "count": 1}]), "price_kopecks": 100,
+            }, shop_id=260, flowwow_headers={}, moysklad_headers={})
+
+
+def test_price_rounding_keeps_every_unit_and_kopeck():
+    positions = priced_positions([(product(), 7), (product("Лента", "ribbon"), 2)], 1770400)
+    assert sum(p["quantity"] for p in positions) == 9
+    assert sum(p["price"] * p["quantity"] for p in positions) == 1770400
+    assert all(type(p["quantity"]) is int for p in positions)
+
+
+@pytest.mark.asyncio
+async def test_failed_duplicate_check_never_creates_document(monkeypatch):
+    client = AsyncMock()
+    client.get.return_value = httpx.Response(503, request=httpx.Request("GET", "https://api.moysklad.ru"))
+    client.__aenter__.return_value = client
+    monkeypatch.setattr(flowwow, "_configured_token", lambda: "ms")
+    with patch.object(flowwow.httpx, "AsyncClient", return_value=client):
+        result = await flowwow.ensure_moysklad_demand({"id": 27491773, "status": 3})
+    assert result is None
+    client.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_real_entry_point_posts_recipe_and_preserves_existing_document(monkeypatch):
+    transport_requests = []
+    reference = {"meta": {"href": flowwow.API_ROOT + "entity/organization/org"}}
+
+    def handler(request):
+        transport_requests.append(request)
+        path = request.url.path
+        if path.endswith("/entity/demand") and request.method == "GET":
+            return httpx.Response(200, json={"rows": []})
+        if request.url.host == "apis.flowwow.com":
+            return httpx.Response(200, json={"items": [{"offerId": "REN-1", "consist": [
+                {"name": "Роза", "val": 7, "measure": 1},
+            ]}]})
+        if path.endswith("/entity/product"):
+            return httpx.Response(200, json={"rows": [product()]})
+        if path.endswith("/entity/demand") and request.method == "POST":
+            body = json.loads(request.content)
+            assert body["positions"] == [{"quantity": 7, "price": 10000,
+                                          "assortment": {"meta": product()["meta"]}}]
+            assert body["applicable"] is True
+            return httpx.Response(200, json={"id": "demand-id"})
+        raise AssertionError(str(request.url))
+
+    factory = httpx.AsyncClient
+    monkeypatch.setattr(flowwow, "_configured_token", lambda: "ms")
+    monkeypatch.setattr(flowwow, "_moysklad_defaults", AsyncMock(return_value={
+        "organization": reference, "agent": reference, "store": reference, "sales_channel": None,
+    }))
+    with patch.object(flowwow.httpx, "AsyncClient", side_effect=lambda **kwargs: factory(
+            transport=httpx.MockTransport(handler), **kwargs)):
+        result = await flowwow.ensure_moysklad_demand({
+            "id": 27491773, "status": 3, "delivery_date": "2026-12-20", "time_from": "11:44",
+            "price_kopecks": 70000, "client_name": "Тест", "delivery_type": "Самовывоз",
+            "items_json": json.dumps([{"offer_id": "REN-1", "count": 1}]),
+        })
+    assert result == "demand-id"
+    assert not any("entity/service" in str(request.url) for request in transport_requests)

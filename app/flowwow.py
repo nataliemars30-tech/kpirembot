@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 import httpx
 
 from app import db
+from app.flowwow_composition import demand_positions
 from app.utils import MSK, today
 from app.web.moysklad import API_ROOT, _configured_token
 
@@ -73,6 +74,7 @@ def normalize_order(raw: dict) -> dict:
     products = [{
         "name": p.get("name", "Товар"),
         "offer_id": p.get("offerId"),
+        "product_id": p.get("productId"),
         "count": p.get("count", 1),
         "price": float(p.get("price") or 0) * (1 - float(p.get("discount") or 0) / 100),
         "image": (p.get("images") or [None])[0],
@@ -150,11 +152,9 @@ async def _moysklad_defaults(client: httpx.AsyncClient, headers: dict) -> dict:
     org_id = os.environ.get("MOYSKLAD_ORGANIZATION_ID", "").strip()
     agent_id = os.environ.get("MOYSKLAD_AGENT_ID", "").strip()
     store_id = os.environ.get("MOYSKLAD_STORE_ID", "").strip()
-    product_id = os.environ.get("MOYSKLAD_FLOWWOW_PRODUCT_ID", "").strip()
     org_ref = _ref_meta(org_id and {"meta": {"href": f"{API_ROOT}entity/organization/{org_id}"}})
     agent_ref = _ref_meta(agent_id and {"meta": {"href": f"{API_ROOT}entity/counterparty/{agent_id}"}})
     store_ref = _ref_meta(store_id and {"meta": {"href": f"{API_ROOT}entity/store/{store_id}"}})
-    product_ref = _ref_meta(product_id and {"meta": {"href": f"{API_ROOT}entity/product/{product_id}"}})
 
     if not (org_ref and agent_ref and store_ref):
         recent = await _ms_get(client, "entity/demand", {"limit": 1, "order": "created,desc"}, headers)
@@ -162,18 +162,6 @@ async def _moysklad_defaults(client: httpx.AsyncClient, headers: dict) -> dict:
         org_ref = org_ref or _ref_meta(sample.get("organization"))
         agent_ref = agent_ref or _ref_meta(sample.get("agent"))
         store_ref = store_ref or _ref_meta(sample.get("store"))
-
-    if not product_ref:
-        data = await client.get(f"{API_ROOT}entity/assortment",
-                                params={"filter": "name=Заказ Flowwow", "limit": 1}, headers=headers)
-        rows = data.json().get("rows") or [] if data.status_code == 200 else []
-        if rows:
-            product_ref = _ref_meta(rows[0])
-        else:
-            created = await client.post(f"{API_ROOT}entity/service", json={"name": "Заказ Flowwow"}, headers=headers)
-            if created.status_code not in (200, 201):
-                raise RuntimeError(f"MoySklad service create failed: {created.status_code} {created.text[:200]}")
-            product_ref = _ref_meta(created.json())
 
     channel_ref = _ref_meta(None)
     channel_id = os.environ.get("MOYSKLAD_FLOWWOW_CHANNEL_ID", "").strip()
@@ -185,10 +173,10 @@ async def _moysklad_defaults(client: httpx.AsyncClient, headers: dict) -> dict:
         rows = data.json().get("rows") or [] if data.status_code == 200 else []
         if rows:
             channel_ref = _ref_meta(rows[0])
-    if not (org_ref and agent_ref and store_ref and product_ref):
+    if not (org_ref and agent_ref and store_ref):
         raise RuntimeError("MoySklad: не удалось определить организацию, склад или контрагента из существующих документов")
     return dict(organization=org_ref, agent=agent_ref, store=store_ref,
-                product=product_ref, sales_channel=channel_ref)
+                sales_channel=channel_ref)
 
 
 def _meta(collection: str, obj_id: str) -> dict:
@@ -207,15 +195,13 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
         async with httpx.AsyncClient(timeout=httpx.Timeout(12, connect=4)) as client:
             existing = await client.get(f"{API_ROOT}entity/demand",
                                         params={"filter": f"externalCode={external_code}", "limit": 1}, headers=headers)
-            if existing.status_code == 200 and existing.json().get("rows"):
+            existing.raise_for_status()
+            if existing.json().get("rows"):
                 return existing.json()["rows"][0]["id"]
             defaults = await _moysklad_defaults(client, headers)
             moment = f"{order['delivery_date']} {order['time_from'] or '12:00'}:00"
-            positions = [{
-                "quantity": 1,
-                "price": order["price_kopecks"],
-                "assortment": defaults["product"],
-            }]
+            positions = await demand_positions(client, order, shop_id=_shop_id(),
+                                               flowwow_headers=_headers(), moysklad_headers=headers)
             body = {
                 "externalCode": external_code,
                 "name": f"FW-{order['id']}",

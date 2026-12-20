@@ -329,3 +329,17 @@ async def test_stock_catalogue_reads_all_pages_and_reuses_client_cache():
         assert len(await stock_catalogue(client, {})) == 2
         assert len(await stock_catalogue(client, {})) == 2
     assert offsets == [0, 1]
+
+
+@pytest.mark.parametrize("source,target", [
+    ("Гиперикум", "Гиперекум"),
+    ("вегги роза пионовидная", "роза однг Вегги"),
+    ("роза ред тренсеттер", "роза куст РЕД ТРЕНСЕТТЕР"),
+    ("роза французская красная nina", "Роза Франц Нина"),
+])
+def test_verified_marketplace_same_cultivar_names(source, target):
+    from app.flowwow_composition import stock_name_key
+    assert stock_name_key(source) == stock_name_key(target)
+    assert stock_name_key(source) != stock_name_key("Роза Франц Мондиаль")
+    assert stock_name_key("Эустома зеленая") != stock_name_key("Эустома белая")
+    assert stock_name_key("Аспарагус бордовый") != stock_name_key("Аспарагус крашеный")

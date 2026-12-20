@@ -86,8 +86,20 @@ _STOCK_TOKENS = {
 }
 
 
+# Same-cultivar spelling/name variants from the marketplace catalogue, verified
+# against existing MoySklad names. Never map a whole Eda flower group to stock.
+_STOCK_NAME_ALIASES = {
+    "гиперикум": "гиперекум",
+    "вегги роза пионовидная": "роза однг вегги",
+    "роза ред тренсеттер": "роза куст ред тренсеттер",
+    "роза французская красная nina": "роза франц нина",
+}
+
+
 def stock_name_key(value):
-    words = re.findall(r"[\w]+", normalized_name(value).replace("ё", "е"))
+    name = normalized_name(value).replace("ё", "е")
+    name = _STOCK_NAME_ALIASES.get(name, name)
+    words = re.findall(r"[\w]+", name)
     return tuple(sorted(_STOCK_TOKENS.get(word, word) for word in words))
 
 
@@ -126,6 +138,8 @@ async def stocked_product(client, name, headers):
     if len(matches) != 1:
         roots = {word[:3] for word in stock_name_key(name) if len(word) >= 4}
         candidates = [row for row in rows if any(word[:3] in roots for word in stock_name_key(row.get("name", "")))]
+        key_words = set(stock_name_key(name))
+        candidates.sort(key=lambda row: -len(key_words & set(stock_name_key(row.get("name", "")))))
         log.info("Flowwow stock name candidates %s: %s", name, json.dumps([{
             "id": row.get("id"), "name": row.get("name"),
             "prices": [price.get("value") for price in row.get("salePrices", [])],

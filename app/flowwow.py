@@ -272,6 +272,15 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
                 return None
             log.info("Flowwow order %s demand created; unmatched=%s", order["id"], len(unresolved))
             return created.json().get("id")
+    except httpx.HTTPStatusError as error:
+        try:
+            errors = [{"code": entry.get("code"), "error": entry.get("error")}
+                      for entry in error.response.json().get("errors", [])]
+        except (ValueError, AttributeError, TypeError):
+            errors = []
+        log.warning("MoySklad document update for Flowwow %s rejected: status=%s errors=%s",
+                    order["id"], error.response.status_code, errors)
+        return None
     except RuntimeError as error:
         log.warning("MoySklad sync for Flowwow %s: %s", order["id"], error)
         return None

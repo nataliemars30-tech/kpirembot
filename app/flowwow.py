@@ -1,0 +1,264 @@
+"""Синхронизация заказов Flowwow в Mini App и автоматическая отгрузка в МойСклад."""
+import asyncio
+import json
+import logging
+import os
+from datetime import date, datetime, timedelta, timezone
+
+import httpx
+
+from app import db
+from app.utils import MSK, today
+from app.web.moysklad import API_ROOT, _configured_token
+
+log = logging.getLogger(__name__)
+
+FLOWWOW_BASE = "https://apis.flowwow.com/apiseller"
+
+ORDER_STATUSES = {
+    1: "Новый",
+    2: "Принят",
+    3: "Выполнен",
+    4: "На доставке",
+    5: "Собран (фото загружено)",
+    6: "Отменён",
+    7: "Ожидает самовывоза",
+    9: "Отменён",
+    10: "Собран",
+    11: "В пути (почта)",
+    12: "В почтовом отделении",
+}
+CANCELLED_STATUSES = {6, 9}
+SCORED_STATUSES = {3, 4, 5, 7, 10}
+DELIVERY_TYPES = {
+    0: "Способ не выбран", 1: "Курьер продавца", 2: "Доставка продавца",
+    4: "Самовывоз", 5: "Доставка Flowwow", 20: "Флорист пешком", 21: "Флорист на авто",
+    23: "Яндекс Доставка", 26: "Gett", 32: "Сбермаркет", 33: "Магнит",
+}
+
+_sync_lock = asyncio.Lock()
+
+
+def configured() -> bool:
+    return bool(os.environ.get("FLOWWOW_TOKEN", "").strip() and os.environ.get("FLOWWOW_SHOP_ID", "").strip())
+
+
+def _headers() -> dict:
+    return {"Authorization": f"Bearer {os.environ.get('FLOWWOW_TOKEN', '').strip()}"}
+
+
+def _shop_id() -> int:
+    return int(os.environ.get("FLOWWOW_SHOP_ID", "0"))
+
+
+def map_status(code) -> str:
+    return ORDER_STATUSES.get(code, f"Статус {code}")
+
+
+def _ts(value) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromtimestamp(int(value), timezone.utc).astimezone(MSK)
+    except (ValueError, TypeError, OSError):
+        return None
+
+
+def normalize_order(raw: dict) -> dict:
+    start = _ts(raw.get("deliveryDateFrom")) or _ts(raw.get("createdDate")) or datetime.now(MSK)
+    end = _ts(raw.get("deliveryDateTo"))
+    client = (raw.get("user") or {}).get("name") or (raw.get("recipient") or {}).get("name") or "Покупатель Flowwow"
+    phone = (raw.get("user") or {}).get("phone") or (raw.get("recipient") or {}).get("phone") or ""
+    price_rub = float(raw.get("price") or 0)
+    products = [{
+        "name": p.get("name", "Товар"),
+        "offer_id": p.get("offerId"),
+        "count": p.get("count", 1),
+        "price": float(p.get("price") or 0) * (1 - float(p.get("discount") or 0) / 100),
+        "image": (p.get("images") or [None])[0],
+    } for p in (raw.get("products") or [])]
+    return {
+        "id": int(raw["id"]),
+        "shop_id": raw.get("shopId"),
+        "status": int(raw.get("status") or 1),
+        "delivery_date": start.date().isoformat(),
+        "time_from": start.strftime("%H:%M") if raw.get("deliveryDateFrom") else "",
+        "time_to": end.strftime("%H:%M") if end else "",
+        "delivery_type": DELIVERY_TYPES.get(raw.get("deliveryType"), "Доставка Flowwow"),
+        "address": (raw.get("address") or "").split(";")[0],
+        "client_name": client,
+        "phone": phone,
+        "comment": raw.get("shopAdditionalInfo") or raw.get("comment") or "",
+        "card_text": raw.get("message") or "",
+        "photo_url": raw.get("photoBeforeUrl") or None,
+        "price_kopecks": int(round(price_rub * 100)),
+        "items_json": json.dumps(products, ensure_ascii=False),
+    }
+
+
+async def _get_json(client: httpx.AsyncClient, path: str, params: dict, retries: int = 3) -> dict:
+    for attempt in range(retries + 1):
+        response = await client.get(path, params=params)
+        if response.status_code in (429, 423) and attempt < retries:
+            retry_after = float(response.headers.get("Retry-After") or 2 ** attempt)
+            await asyncio.sleep(min(retry_after, 30))
+            continue
+        response.raise_for_status()
+        return response.json()
+    return {}
+
+
+async def fetch_orders(client: httpx.AsyncClient, date_from: date, date_to: date) -> list[dict]:
+    items, page = [], 0
+    while True:
+        payload = await _get_json(client, "/orders/list", {
+            "shopId": _shop_id(), "limit": 100, "page": page,
+            "deliveryDateFrom": date_from.isoformat(), "deliveryDateTo": date_to.isoformat(),
+        })
+        batch = payload.get("items") or []
+        items.extend(batch)
+        if len(batch) < 100:
+            return items
+        page += 1
+
+
+async def _moysklad_defaults(client: httpx.AsyncClient) -> dict:
+    org_id = os.environ.get("MOYSKLAD_ORGANIZATION_ID", "").strip()
+    agent_id = os.environ.get("MOYSKLAD_AGENT_ID", "").strip()
+    store_id = os.environ.get("MOYSKLAD_STORE_ID", "").strip()
+    product_id = os.environ.get("MOYSKLAD_FLOWWOW_PRODUCT_ID", "").strip()
+    if not org_id:
+        data = (await client.get(f"{API_ROOT}entity/organization", params={"limit": 1})).json()
+        org_id = data["rows"][0]["id"]
+    if not agent_id:
+        data = (await client.get(f"{API_ROOT}entity/counterparty", params={"limit": 1})).json()
+        agent_id = data["rows"][0]["id"]
+    if not store_id:
+        data = (await client.get(f"{API_ROOT}entity/store", params={"limit": 1})).json()
+        store_id = data["rows"][0]["id"]
+    if not product_id:
+        data = (await client.get(f"{API_ROOT}entity/assortment", params={"filter": "name=Заказ Flowwow", "limit": 1})).json()
+        rows = data.get("rows") or []
+        if not rows:
+            created = (await client.post(f"{API_ROOT}entity/service", json={
+                "name": "Заказ Flowwow",
+                "meta": {"href": f"{API_ROOT}entity/service/new", "type": "service", "mediaType": "application/json"},
+            })).json()
+            product_id = created["id"]
+        else:
+            product_id = rows[0]["id"]
+    channel_id = os.environ.get("MOYSKLAD_FLOWWOW_CHANNEL_ID", "").strip()
+    if not channel_id:
+        data = (await client.get(f"{API_ROOT}entity/saleschannel", params={"filter": "name=Flowwow", "limit": 1})).json()
+        rows = data.get("rows") or []
+        if rows:
+            channel_id = rows[0]["id"]
+    return dict(org_id=org_id, agent_id=agent_id, store_id=store_id,
+                product_id=product_id, channel_id=channel_id)
+
+
+def _meta(collection: str, obj_id: str) -> dict:
+    return {"meta": {"href": f"{API_ROOT}entity/{collection}/{obj_id}", "mediaType": "application/json"}}
+
+
+async def ensure_moysklad_demand(order: dict) -> str | None:
+    """Создаёт проведённую отгрузку Flowwow в МойСклад один раз (idempotent по externalCode)."""
+    if order.get("ms_demand_id") or order["status"] not in SCORED_STATUSES or not _configured_token():
+        return None
+    if os.environ.get("MOYSKLAD_FLOWWOW_AUTO_DEMAND", "1") != "1":
+        return None
+    headers = {"Authorization": f"Bearer {_configured_token()}", "Content-Type": "application/json"}
+    external_code = f"flowwow:{order['id']}"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(12, connect=4)) as client:
+            existing = await client.get(f"{API_ROOT}entity/demand",
+                                        params={"filter": f"externalCode={external_code}", "limit": 1}, headers=headers)
+            if existing.status_code == 200 and existing.json().get("rows"):
+                return existing.json()["rows"][0]["id"]
+            defaults = await _moysklad_defaults(client)
+            moment = f"{order['delivery_date']} {order['time_from'] or '12:00'}:00"
+            positions = [{
+                "quantity": 1,
+                "price": order["price_kopecks"],
+                "assortment": _meta("product" if os.environ.get("MOYSKLAD_FLOWWOW_PRODUCT_ID") else "service",
+                                    defaults["product_id"]),
+            }]
+            body = {
+                "externalCode": external_code,
+                "name": f"FW-{order['id']}",
+                "moment": moment,
+                "applicable": True,
+                "organization": _meta("organization", defaults["org_id"]),
+                "agent": _meta("counterparty", defaults["agent_id"]),
+                "store": _meta("store", defaults["store_id"]),
+                "positions": positions,
+                "description": f"Заказ Flowwow №{order['id']} · {order['client_name']} · {order['delivery_type']}",
+            }
+            if defaults["channel_id"]:
+                body["salesChannel"] = _meta("saleschannel", defaults["channel_id"])
+            created = await client.post(f"{API_ROOT}entity/demand", json=body, headers=headers)
+            if created.status_code not in (200, 201):
+                log.warning("MoySklad demand for Flowwow %s failed: %s %s", order["id"], created.status_code, created.text[:300])
+                return None
+            return created.json().get("id")
+    except Exception:
+        log.exception("Could not create MoySklad demand for Flowwow %s", order["id"])
+        return None
+
+
+async def sync_flowwow_orders(days_back: int = 2, days_ahead: int = 14) -> int:
+    if not configured():
+        return 0
+    async with _sync_lock:
+        base = date.fromisoformat(today())
+        try:
+            async with httpx.AsyncClient(base_url=FLOWWOW_BASE, headers=_headers(),
+                                         timeout=httpx.Timeout(15, connect=5)) as client:
+                raw_orders = await fetch_orders(client, base - timedelta(days=days_back), base + timedelta(days=days_ahead))
+        except Exception:
+            log.exception("Flowwow orders fetch failed")
+            return 0
+        saved = 0
+        for raw in raw_orders:
+            order = normalize_order(raw)
+            scheduled = await db.get_scheduled_florists(order["delivery_date"])
+            order["assigned_to"] = scheduled[0]["id"] if scheduled else None
+            is_new_or_changed = await db.upsert_flowwow_order(order)
+            saved += int(is_new_or_changed)
+            if order["status"] in SCORED_STATUSES and not order.get("ms_demand_id"):
+                demand_id = await ensure_moysklad_demand(order)
+                if demand_id:
+                    await db.set_flowwow_demand_id(order["id"], demand_id)
+        return saved
+
+
+def to_api_order(row: dict) -> dict:
+    items = json.loads(row.get("items_json") or "[]")
+    photos = [row["photo_url"]] if row.get("photo_url") else []
+    composition = ", ".join(f"{p['name']} ×{p['count']}" for p in items)
+    return {
+        "id": f"fw-{row['id']}",
+        "flowwow_id": row["id"],
+        "source": "flowwow",
+        "date": row["delivery_date"],
+        "time": row.get("time_from") or "",
+        "end_time": row.get("time_to") or "",
+        "type": "flowwow",
+        "type_label": "Flowwow",
+        "status": "done" if row["status"] in (3, 4, 7) else "assembled" if row["status"] in (5, 10) else "confirmed" if row["status"] == 2 else "new",
+        "flowwow_status": row["status"],
+        "flowwow_status_label": map_status(row["status"]),
+        "client": row["client_name"],
+        "phone": row.get("phone") or "",
+        "delivery": row.get("delivery_type") or "",
+        "address": row.get("address") or "",
+        "composition": composition,
+        "refs": photos,
+        "comment": row.get("comment") or "",
+        "card_text": row.get("card_text") or "",
+        "has_card": bool(row.get("card_text")),
+        "amount": row["price_kopecks"] // 100,
+        "prepaid": row["price_kopecks"] // 100,
+        "ms_demand_id": row.get("ms_demand_id"),
+        "assigned_to": row.get("assigned_to"),
+    }

@@ -66,6 +66,14 @@ async def job_generate_standards(app):
         log.info(f"[standards] создано {n} задач-стандартов на {today_msk()}")
 
 
+async def job_flowwow_sync(app):
+    """Опрос заказов Flowwow каждые 3 минуты: статусы и автосоздание отгрузки в МойСклад."""
+    from app.flowwow import sync_flowwow_orders
+    n = await sync_flowwow_orders()
+    if n:
+        log.info(f"[flowwow] обновлено {n} заказов")
+
+
 # ── Смена ──────────────────────────────────────────────────
 
 async def job_shift_prompt(app):
@@ -316,11 +324,11 @@ async def job_composition_check_4day(app):
 # ── Разовые задачи ─────────────────────────────────────────
 
 async def can_notify_worker(employee):
-    """Назначения и напоминания по задачам — только сменному флористу."""
+    """Флорист — только в свою смену; Директор и Арсен — по своим задачам."""
     if not employee or not employee.get("active"):
         return False
     if employee["role"] != "florist" or name_key(employee["name"]) == "арсен":
-        return False
+        return True
     return await shifts.on_duty(employee, today_msk())
 
 
@@ -667,6 +675,9 @@ def setup_scheduler(app) -> AsyncIOScheduler:
                           misfire_grace_time=3600)
         scheduler.add_job(wrapn(job_generate_standards), CronTrigger(hour=14, minute=10, timezone=tz),
                           misfire_grace_time=3600)
+        from app.flowwow import configured as flowwow_configured, sync_flowwow_orders
+        if flowwow_configured():
+            scheduler.add_job(wrapn(job_flowwow_sync), "interval", minutes=3)
 
         scheduler.add_job(wrapn(job_vitrina_bouquets), CronTrigger(hour=vh, minute=vm, timezone=tz))
         scheduler.add_job(wrapn(job_vitrina_compositions), CronTrigger(hour=ch, minute=cm, timezone=tz))

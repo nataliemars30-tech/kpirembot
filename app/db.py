@@ -200,6 +200,28 @@ async def init_db():
                 created_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS'))
             )""")
 
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS flowwow_orders (
+                id INTEGER PRIMARY KEY,
+                shop_id INTEGER,
+                status INTEGER NOT NULL,
+                delivery_date TEXT NOT NULL,
+                time_from TEXT DEFAULT '',
+                time_to TEXT DEFAULT '',
+                delivery_type TEXT DEFAULT '',
+                address TEXT DEFAULT '',
+                client_name TEXT NOT NULL,
+                phone TEXT DEFAULT '',
+                comment TEXT DEFAULT '',
+                card_text TEXT DEFAULT '',
+                photo_url TEXT,
+                price_kopecks INTEGER DEFAULT 0,
+                items_json TEXT DEFAULT '[]',
+                assigned_to INTEGER REFERENCES users(id),
+                ms_demand_id TEXT,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            )""")
+
         # Заказы (канбан): свадебные/обычные, бюджет, предоплата, референсы
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS orders (
@@ -1411,6 +1433,41 @@ async def get_order(order_id: int) -> dict | None:
         except Exception:
             d["refs"] = []
     return d
+
+
+async def upsert_flowwow_order(order: dict) -> bool:
+    async with pool().acquire() as conn:
+        previous = await conn.fetchrow("SELECT status, price_kopecks FROM flowwow_orders WHERE id=$1", order["id"])
+        await conn.execute("""
+            INSERT INTO flowwow_orders (
+                id, shop_id, status, delivery_date, time_from, time_to, delivery_type, address,
+                client_name, phone, comment, card_text, photo_url, price_kopecks, items_json, assigned_to
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+            ON CONFLICT (id) DO UPDATE SET status=excluded.status, delivery_date=excluded.delivery_date,
+                time_from=excluded.time_from, time_to=excluded.time_to, delivery_type=excluded.delivery_type,
+                address=excluded.address, client_name=excluded.client_name, phone=excluded.phone,
+                comment=excluded.comment, card_text=excluded.card_text, photo_url=excluded.photo_url,
+                price_kopecks=excluded.price_kopecks, items_json=excluded.items_json,
+                assigned_to=excluded.assigned_to, updated_at=now()
+        """, order["id"], order.get("shop_id"), order["status"], order["delivery_date"],
+            order.get("time_from") or "", order.get("time_to") or "", order.get("delivery_type") or "",
+            order.get("address") or "", order["client_name"], order.get("phone") or "",
+            order.get("comment") or "", order.get("card_text") or "", order.get("photo_url"),
+            order.get("price_kopecks") or 0, order.get("items_json") or "[]", order.get("assigned_to"))
+    return previous is None or previous["status"] != order["status"]
+
+
+async def set_flowwow_demand_id(order_id: int, demand_id: str):
+    async with pool().acquire() as conn:
+        await conn.execute("UPDATE flowwow_orders SET ms_demand_id=$2 WHERE id=$1", order_id, demand_id)
+
+
+async def get_flowwow_orders(date_from: str, date_to: str) -> list[dict]:
+    async with pool().acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT * FROM flowwow_orders WHERE delivery_date >= $1 AND delivery_date <= $2 ORDER BY delivery_date, time_from",
+            date_from, date_to)
+    return [dict(r) for r in rows]
 
 
 async def delete_order(order_id: int) -> bool:

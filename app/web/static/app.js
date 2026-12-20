@@ -766,6 +766,7 @@ async function renderOrders(version, forceRefresh = false) {
   }, {passive: true});
 
   container.querySelectorAll("[data-order]").forEach(elm => elm.onclick = () => openEditOrderModal(elm.dataset.order));
+  container.querySelectorAll("[data-fworder]").forEach(elm => elm.onclick = () => openFlowwowInfo(elm.dataset.fworder));
   container.querySelectorAll("[data-ref]").forEach(elm => elm.onclick = (e) => {
     e.stopPropagation();
     openModal(`
@@ -801,6 +802,7 @@ function formatReminder(o) {
 }
 
 function orderCardHtml(o) {
+  if (o.source === "flowwow") return flowwowCardHtml(o);
   const phone = String(o.phone || "").trim();
   const dial = phone.replace(/[^+\d]/g, "");
   const address = o.address || (o.delivery_mode === "delivery" ? o.delivery : "");
@@ -850,6 +852,42 @@ function orderCardHtml(o) {
       ${!o.balance_paid ? `<button type="button" class="btn-secondary order-pay"
         onclick="event.stopPropagation(); openBalanceModal(${o.id})">Указать остаток / оплатить</button>` : ""}
     </div>`;
+}
+
+function flowwowCardHtml(o) {
+  const phone = String(o.phone || "").trim();
+  const dial = phone.replace(/[^+\d]/g, "");
+  return `
+    <div class="order-card order-flowwow" data-fworder="${o.flowwow_id}">
+      <div class="order-top">
+        <div class="order-type">
+          <span class="type-dot flowwow"></span>
+          <span>${esc(o.time ? o.time + (o.end_time ? "–" + o.end_time : "") : "Время уточняется")} · Flowwow</span>
+        </div>
+        <span class="task-pill fw-pill">${esc(o.flowwow_status_label)}</span>
+      </div>
+      <div class="order-client">№${o.flowwow_id} · ${esc(o.client)}${phone ? ` · <a href="tel:${esc(dial)}" onclick="event.stopPropagation()">${esc(phone)}</a>` : ""}</div>
+      <div class="order-delivery">${esc(o.delivery)}${o.address ? " · " + esc(o.address) : ""}</div>
+      ${o.refs?.length ? `<div class="ref-strip">${o.refs.map((url, i) => `
+        <div class="ref-thumb" data-ref="${esc(url)}" data-cap="Фото заказа Flowwow №${o.flowwow_id}">
+          <img src="${esc(url)}" alt="Фото ${i + 1}" /></div>`).join("")}</div>` : ""}
+      ${o.composition ? `<div class="order-field"><strong>Состав:</strong> ${esc(o.composition)}</div>` : ""}
+      ${o.has_card ? `<div class="order-field order-card-note"><strong>Открытка</strong><br>${esc(o.card_text)}</div>` : ""}
+      ${o.comment ? `<div class="order-field"><strong>Комментарий:</strong> ${esc(o.comment)}</div>` : ""}
+      <div class="order-fin">
+        <div class="fin-cell"><span>Сумма заказа</span><strong>${fmt(o.amount)} ₽</strong></div>
+        <div class="fin-cell"><span>МойСклад</span><strong>${o.ms_demand_id ? "Отгружен ✓" : o.flowwow_status === 6 || o.flowwow_status === 9 ? "Отменён" : "Синхронизация…"}</strong></div>
+        <div class="fin-cell"><span>Источник</span><strong>Flowwow</strong></div>
+      </div>
+    </div>`;
+}
+
+function openFlowwowInfo(id) {
+  const card = document.querySelector(`[data-fworder="${id}"]`);
+  if (!card) return;
+  openModal(`<div class="section-title">Заказ Flowwow №${id}</div>
+    <p class="summary-stat-label">Статус и состав синхронизируются из Flowwow автоматически. Изменения вносятся в кабинете Flowwow.</p>
+    <div class="modal-actions"><button class="btn-primary" onclick="closeModal()">Закрыть</button></div>`);
 }
 
 function openBalanceModal(id) {
@@ -975,7 +1013,7 @@ async function renderCalendar(version) {
       render();
     });
     updateCalendarNow();
-    container.querySelectorAll("[data-orderid]").forEach(elm => elm.onclick = () => openEditOrderModal(elm.dataset.orderid));
+    container.querySelectorAll("[data-orderid]").forEach(elm => elm.onclick = () => String(elm.dataset.orderid).startsWith("fw-") ? openFlowwowInfo(String(elm.dataset.orderid).slice(3)) : openEditOrderModal(elm.dataset.orderid));
     container.querySelectorAll("[data-taskid]").forEach(elm => elm.onclick = () => openTaskModal(elm.dataset.taskid));
     return;
   }
@@ -1020,7 +1058,7 @@ async function renderCalendar(version) {
         const score = dayTasks.length + dayOrders.length * 2;
         const load = score >= 4 ? "high" : score >= 2 ? "mid" : "low";
         const pills = [];
-        dayOrders.forEach(o => pills.push(`<div class="cal-pill order-pill">${esc((o.type === "wedding" ? "Свад. " : "") + (o.last_name || o.client?.trim().split(/\s+/).pop() || "Заказ"))}</div>`));
+        dayOrders.forEach(o => pills.push(`<div class="cal-pill ${o.source === "flowwow" ? "flowwow-pill" : "order-pill"}">${esc(o.source === "flowwow" ? "FW · " : o.type === "wedding" ? "Свад. " : "") + (o.last_name || o.client?.trim().split(/\s+/).pop() || "Заказ")}</div>`));
         dayTasks.filter(t => !t.done).slice(0, 3).forEach(t => {
           pills.push(`<div class="cal-pill task-tone-${taskCardColor(t)} ${t.future_occurrence ? "future-occurrence" : ""}" data-calendar-task="${t.id}" title="${esc(t.title)}">${esc(t.title.split(" · ", 1)[0])}</div>`);
         });
@@ -1041,7 +1079,7 @@ async function renderCalendar(version) {
     ${renderDayEventsList(ds, data, ordersByDay)}`;
 
   container.querySelectorAll("[data-calday]").forEach(elm => elm.onclick = () => { state.calendarDay = elm.dataset.calday; render(); });
-  container.querySelectorAll("[data-orderid]").forEach(elm => elm.onclick = () => openEditOrderModal(elm.dataset.orderid));
+  container.querySelectorAll("[data-orderid]").forEach(elm => elm.onclick = () => String(elm.dataset.orderid).startsWith("fw-") ? openFlowwowInfo(String(elm.dataset.orderid).slice(3)) : openEditOrderModal(elm.dataset.orderid));
   container.querySelectorAll("[data-taskid]").forEach(elm => elm.onclick = () => openTaskModal(elm.dataset.taskid));
 }
 

@@ -164,6 +164,10 @@ body {
 .type-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
 .type-dot.wedding { background: var(--ord-wedding); }
 .type-dot.regular { background: var(--ord-regular); }
+.type-dot.flowwow { background: #ea580c; }
+.order-card.order-flowwow { background: #fff7ed; border-color: #fdba74; }
+.fw-pill { background: #ffedd5; color: #9a3412; }
+.flowwow-pill { background: #ffedd5; color: #9a3412; font-weight: 600; }
 .order-client { font-weight: 600; font-size: 13px; margin-bottom: 2px; }
 .order-delivery { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
 .ref-strip { display: flex; gap: 8px; overflow-x: auto; margin-bottom: 8px; padding-bottom: 2px; scrollbar-width: none; }

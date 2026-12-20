@@ -745,7 +745,21 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         date_from = date_from or today()
         date_to = date_to or (_date.fromisoformat(date_from) + timedelta(days=7)).isoformat()
         rows = await db.get_orders(date_from, date_to)
-        return {"orders": [_order_json(o) for o in rows]}
+        from app.flowwow import to_api_order
+        fw_rows = await db.get_flowwow_orders(date_from, date_to)
+        combined = [_order_json(o) for o in rows] + [to_api_order(o) for o in fw_rows]
+        combined.sort(key=lambda o: (o["date"], o.get("time") or "99:99"))
+        return {"orders": combined}
+
+    @routes.post("/api/flowwow/sync")
+    async def flowwow_sync_now(user: WebAppUser = Depends(current_user)):
+        from app.flowwow import configured, sync_flowwow_orders
+        if not await is_manager(await _registered_user(user)):
+            raise HTTPException(status_code=403, detail="Только руководитель")
+        if not configured():
+            return {"ok": False, "detail": "Flowwow ещё не подключён (нет FLOWWOW_TOKEN/SHOP_ID)"}
+        count = await sync_flowwow_orders()
+        return {"ok": True, "updated": count}
 
     @routes.get("/api/orders/{order_id}")
     async def order_by_id(order_id: int, user: WebAppUser = Depends(current_user)):

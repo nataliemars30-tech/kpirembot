@@ -46,7 +46,14 @@ async def recipe(client, item, shop_id, flowwow_headers):
                (product.get("offerId") == offer_id if offer_id else product.get("productId") == product_id)]
     if len(matches) != 1:
         raise RuntimeError("Flowwow не вернул однозначную карточку заказанного товара")
-    components = matches[0].get("consist")
+    product = matches[0]
+    components = product.get("consist")
+    if not components:
+        log.info("Flowwow recipe diagnostic product=%s fields=%s", product.get("productId"), sorted(product))
+        log.info("Flowwow recipe diagnostic recipe_fields=%s", json.dumps({
+            key: value for key, value in product.items() if any(part in key.casefold()
+            for part in ("consist", "compos", "propert", "content"))
+        }, ensure_ascii=False))
     if not isinstance(components, list) or not components:
         raise RuntimeError("В карточке Flowwow не заполнен состав")
     result = []

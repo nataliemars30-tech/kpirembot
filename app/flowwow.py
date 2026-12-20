@@ -129,23 +129,32 @@ async def fetch_orders(client: httpx.AsyncClient, date_from: date, date_to: date
     return result
 
 
+async def _ms_get(client: httpx.AsyncClient, path: str, params: dict) -> dict:
+    response = await client.get(f"{API_ROOT}{path}", params=params)
+    if response.status_code in (401, 403):
+        raise RuntimeError("MoySklad 401: обновите MOYSKLAD_TOKEN в переменных сервиса")
+    if response.status_code >= 400:
+        raise RuntimeError(f"MoySklad {response.status_code}: {response.text[:200]}")
+    data = response.json()
+    if not data.get("rows"):
+        raise RuntimeError(f"MoySklad: пустой список для {path}")
+    return data
+
+
 async def _moysklad_defaults(client: httpx.AsyncClient) -> dict:
     org_id = os.environ.get("MOYSKLAD_ORGANIZATION_ID", "").strip()
     agent_id = os.environ.get("MOYSKLAD_AGENT_ID", "").strip()
     store_id = os.environ.get("MOYSKLAD_STORE_ID", "").strip()
     product_id = os.environ.get("MOYSKLAD_FLOWWOW_PRODUCT_ID", "").strip()
     if not org_id:
-        data = (await client.get(f"{API_ROOT}entity/organization", params={"limit": 1})).json()
-        org_id = data["rows"][0]["id"]
+        org_id = (await _ms_get(client, "entity/organization", {"limit": 1}))["rows"][0]["id"]
     if not agent_id:
-        data = (await client.get(f"{API_ROOT}entity/counterparty", params={"limit": 1})).json()
-        agent_id = data["rows"][0]["id"]
+        agent_id = (await _ms_get(client, "entity/counterparty", {"limit": 1}))["rows"][0]["id"]
     if not store_id:
-        data = (await client.get(f"{API_ROOT}entity/store", params={"limit": 1})).json()
-        store_id = data["rows"][0]["id"]
+        store_id = (await _ms_get(client, "entity/store", {"limit": 1}))["rows"][0]["id"]
     if not product_id:
-        data = (await client.get(f"{API_ROOT}entity/assortment", params={"filter": "name=Заказ Flowwow", "limit": 1})).json()
-        rows = data.get("rows") or []
+        data = await client.get(f"{API_ROOT}entity/assortment", params={"filter": "name=Заказ Flowwow", "limit": 1})
+        rows = data.json().get("rows") or [] if data.status_code == 200 else []
         if not rows:
             created = (await client.post(f"{API_ROOT}entity/service", json={
                 "name": "Заказ Flowwow",

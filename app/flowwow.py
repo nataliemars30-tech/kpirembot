@@ -217,6 +217,9 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
                 log.warning("MoySklad demand for Flowwow %s failed: %s %s", order["id"], created.status_code, created.text[:300])
                 return None
             return created.json().get("id")
+    except RuntimeError as error:
+        log.warning("MoySklad sync for Flowwow %s: %s", order["id"], error)
+        return None
     except Exception:
         log.exception("Could not create MoySklad demand for Flowwow %s", order["id"])
         return None

@@ -496,9 +496,19 @@ async def dispatch_callback(update, ctx):
         return
 
     if data.startswith("assignment_ack:"):
-        task_id = int(data.split(":")[1])
+        parts = data.split(":")
+        task_id = int(parts[1])
         task = await db.get_task(task_id)
+        from app.bot.task_assignments import is_transferred, transfer_ready
+        if task and is_transferred(task):
+            if (not user or len(parts) != 3 or parts[2] != task["date"]
+                    or not await transfer_ready(task, user)
+                    or not await db.assignment_delivered_for_day(task_id, user["id"], task["date"])):
+                return await unavailable_callback(q)
         if user and task and task["assigned_to"] == user["id"] and task["status"] == "pending" and not task.get("rollover_missed"):
+            if task.get("ack_at"):
+                await safe_edit(q, "Задача уже принята.")
+                return
             await db.update_task(task_id, ack_at=now_iso())
             await safe_edit(q, f"Принято · {task['title']}")
             if user["role"] != "director":

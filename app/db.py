@@ -311,6 +311,8 @@ async def init_db():
                 requested_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                 delivered_at TIMESTAMPTZ
             );
+            ALTER TABLE task_assignment_delivery ADD COLUMN IF NOT EXISTS task_date TEXT;
+            ALTER TABLE task_assignment_delivery ADD COLUMN IF NOT EXISTS delivery_kind TEXT NOT NULL DEFAULT 'new';
             CREATE TABLE IF NOT EXISTS task_reminder_delivery (
                 task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
                 scheduled TEXT NOT NULL, offset_minutes INTEGER NOT NULL,
@@ -1628,10 +1630,60 @@ async def get_moysklad_sales_for_day(day: date, florist_id: int | None = None) -
 async def queue_task_assignment(task_id, employee_id):
     async with pool().acquire() as conn:
         await conn.execute("""
-            INSERT INTO task_assignment_delivery(task_id, employee_id) VALUES($1,$2)
+            INSERT INTO task_assignment_delivery(task_id, employee_id, task_date, delivery_kind)
+            SELECT id,$2,date,CASE WHEN rollover_from IS NOT NULL OR first_transfer_from IS NOT NULL OR COALESCE(carried,0)>0
+                THEN 'transfer' ELSE 'new' END FROM tasks WHERE id=$1
             ON CONFLICT(task_id) DO UPDATE SET employee_id=excluded.employee_id,
+                task_date=excluded.task_date, delivery_kind=excluded.delivery_kind,
                 requested_at=now(), delivered_at=NULL
         """, task_id, employee_id)
+
+
+async def prepare_transferred_assignments(day):
+    """Recover every transfer path, including recurrence merges and restarts."""
+    staff = await get_scheduled_florists(day)
+    ids = [worker["id"] for worker in staff]
+    if not ids:
+        return 0
+    sole = ids[0] if len(ids) == 1 else None
+    async with pool().acquire() as conn, conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock(1598794302)")
+        rows = await conn.fetch("""
+            WITH targets AS (
+                UPDATE tasks t SET assigned_to=CASE WHEN t.assigned_to=ANY($2::integer[])
+                    THEN t.assigned_to ELSE $3 END
+                WHERE (t.assigned_to IS NULL OR EXISTS (
+                    SELECT 1 FROM users u WHERE u.id=t.assigned_to AND u.role='florist'
+                    AND lower(trim(u.name))<>'арсен')) AND t.date=$1 AND t.status='pending'
+                    AND NOT t.rollover_missed
+                    AND (t.rollover_from IS NOT NULL OR t.first_transfer_from IS NOT NULL OR COALESCE(t.carried,0)>0)
+                    AND (t.assigned_to=ANY($2::integer[]) OR $3::integer IS NOT NULL)
+                RETURNING t.id,t.assigned_to,t.date
+            )
+            INSERT INTO task_assignment_delivery(task_id,employee_id,task_date,delivery_kind)
+            SELECT id,assigned_to,date,'transfer' FROM targets WHERE true
+            ON CONFLICT(task_id) DO UPDATE SET employee_id=excluded.employee_id,
+                task_date=excluded.task_date, delivery_kind='transfer', requested_at=now(), delivered_at=NULL
+            WHERE task_assignment_delivery.task_date IS DISTINCT FROM excluded.task_date
+                OR task_assignment_delivery.employee_id<>excluded.employee_id
+                OR task_assignment_delivery.delivery_kind<>'transfer'
+            RETURNING task_id
+        """, day, ids, sole)
+        changed = [row["task_id"] for row in rows]
+        if changed:
+            await conn.execute("""
+                UPDATE tasks SET ack_at=NULL,sent_at=NULL,snoozed_until=NULL
+                WHERE id=ANY($1::integer[]) AND date=$2 AND status='pending'
+            """, changed, day)
+        return len(changed)
+
+
+async def assignment_delivered_for_day(task_id, employee_id, day):
+    async with pool().acquire() as conn:
+        return bool(await conn.fetchval("""
+            SELECT 1 FROM task_assignment_delivery WHERE task_id=$1 AND employee_id=$2
+                AND task_date=$3 AND delivery_kind='transfer' AND delivered_at IS NOT NULL
+        """, task_id, employee_id, day))
 
 
 async def get_unacknowledged_task_alerts(date_str):
@@ -1640,7 +1692,8 @@ async def get_unacknowledged_task_alerts(date_str):
             SELECT t.*, q.delivered_at AS assignment_delivered_at
             FROM tasks t LEFT JOIN task_assignment_delivery q
                 ON q.task_id=t.id AND q.employee_id=t.assigned_to
-            WHERE t.type IN ('custom','standard') AND t.status='pending'
+                    AND (q.task_date IS NULL OR q.task_date=t.date)
+            WHERE (t.type IN ('custom','standard') OR q.delivery_kind='transfer') AND t.status='pending'
               AND NOT t.rollover_missed AND t.ack_at IS NULL AND t.snoozed_until IS NULL
               AND (t.date=$1 AND t.sent_at IS NOT NULL OR t.date >= $1 AND q.delivered_at IS NOT NULL)
         """, date_str)]

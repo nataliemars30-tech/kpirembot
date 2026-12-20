@@ -30,15 +30,15 @@ class AssignmentRepeatTest(unittest.IsolatedAsyncioTestCase):
                                                 FIRST + timedelta(minutes=minute))
 
     async def test_first_repeat_starts_from_assignment_delivery_before_task_time(self):
-        await self.tick(4)
+        await self.tick(14)
         self.send.assert_not_awaited()
-        await self.tick(5)
+        await self.tick(15)
         self.send.assert_awaited_once()
         self.assertEqual(self.send.await_args.args[4], 102)
         self.assertTrue(self.send.await_args.args[3].endswith("repeat:1"))
 
     async def test_tenth_alert_escalates_and_mirrors(self):
-        await self.tick(45, 8, FIRST + timedelta(minutes=40))
+        await self.tick(135, 8, FIRST + timedelta(minutes=120))
         self.assertEqual([call.args[4] for call in self.send.await_args_list], [102, 101, 102])
         self.assertTrue(self.send.await_args_list[1].args[3].endswith(":director"))
         self.assertTrue(self.send.await_args_list[2].args[3].endswith(":mirror"))
@@ -52,6 +52,6 @@ class AssignmentRepeatTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_tenth_does_not_escalate(self):
         self.send.return_value = False
-        await self.tick(45, 8, FIRST + timedelta(minutes=40))
+        await self.tick(135, 8, FIRST + timedelta(minutes=120))
         self.send.assert_awaited_once()
         self.assertEqual(self.send.await_args.args[4], 102)

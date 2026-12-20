@@ -15,7 +15,8 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from app.bot.message_style import notification, when
 from app.bot import keyboards as kb
 from app.bot.handlers import resend_task_kb, send_task
-from app.bot import shifts, order_approvals
+from app.bot import shifts, order_approvals, task_assignments
+from app.bot.task_reminders import REMINDER_INTERVAL
 from app.task_rollover import roll_unfinished_tasks
 from app.config import TIMEZONE
 from app.utils import MSK, now_iso, now_time, today, year_month
@@ -162,7 +163,7 @@ async def job_flowwow_copy(app):
 # ── Напоминания и таймауты ─────────────────────────────────
 
 async def job_all_task_reminders(app):
-    """Каждые 5 минут — повтор задач без ответа; директору каждые 15 минут."""
+    """Повтор регламентных задач без ответа с интервалом 15 минут."""
     now = now_msk()
     today_s = today_msk()
     t = now.hour * 60 + now.minute
@@ -183,12 +184,12 @@ async def job_all_task_reminders(app):
     ]
 
     for task_type, start_min, task_time in tasks_config:
-        if t < start_min + 5:
+        if t < start_min + 15:
             continue
         elapsed = t - start_min
         for f in workers:
             task = await db.get_pending_task(f["id"], task_type, today_s)
-            if not task:
+            if not task or not await task_assignments.regular_reminder_ready(task, f):
                 continue
             try:
                 await resend_task_kb(app.bot, f, task_type, task["id"])
@@ -379,12 +380,16 @@ async def job_task_completions(app):
 
 
 async def job_task_assignments(app):
+    prepared = await db.prepare_transferred_assignments(today_msk())
+    if prepared:
+        log.info("Prepared %s transferred task acceptance notices for %s", prepared, today_msk())
     async with db.pool().acquire() as conn:
         rows = await conn.fetch("""
-            SELECT q.task_id, q.employee_id, q.requested_at, t.title, t.date, t.scheduled_time
+            SELECT q.task_id, q.employee_id, q.requested_at,q.delivery_kind,t.title,t.date,t.scheduled_time,t.rollover_from,t.first_transfer_from,t.carried
             FROM task_assignment_delivery q JOIN tasks t ON t.id=q.task_id
             WHERE q.delivered_at IS NULL AND t.assigned_to=q.employee_id AND t.status='pending'
               AND t.date >= $1 AND NOT t.rollover_missed
+              AND (q.task_date IS NULL OR q.task_date=t.date)
             ORDER BY q.requested_at LIMIT 100
         """, today_msk())
     for row in rows:
@@ -392,14 +397,18 @@ async def job_task_assignments(app):
             employee = await db.get_user_by_id(row["employee_id"])
             if not await can_notify_worker(employee) or not employee.get("telegram_id"):
                 continue
+            if not await task_assignments.transfer_ready(row, employee):
+                continue
+            transferred = row["delivery_kind"] == "transfer"
+            callback = f"assignment_ack:{row['task_id']}" + (f":{row['date']}" if transferred else "")
             delivered = await shifts._send_once(
                 app.bot, employee["id"], today_msk(),
                 f"assignment:{row['task_id']}:{row['requested_at'].isoformat()}",
                 employee["telegram_id"],
-                notification("📌 Новая задача", row["title"], when(row["date"], row["scheduled_time"])),
+                notification("↪️ Перенесённая задача" if transferred else "📌 Новая задача", row["title"], when(row["date"], row["scheduled_time"])),
                 parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("Принять", callback_data=f"assignment_ack:{row['task_id']}")
+                    InlineKeyboardButton("Принять", callback_data=callback)
                 ]]),
             )
             if delivered:
@@ -414,7 +423,10 @@ async def job_task_assignments(app):
 
 async def job_explicit_task_reminders(app):
     for task in await db.get_explicit_task_reminders(now_msk()):
-        if not await can_notify_worker(await db.get_user_by_id(task["assigned_to"])) or not await db.claim_task_reminder(task):
+        worker = await db.get_user_by_id(task["assigned_to"])
+        if (not await can_notify_worker(worker)
+                or not await task_assignments.regular_reminder_ready(task, worker)
+                or not await db.claim_task_reminder(task)):
             continue
         try:
             await app.bot.send_message(
@@ -446,6 +458,11 @@ async def job_unacknowledged_task_alerts(app):
 async def repeat_without_response(bot, task, worker, director, now):
     if task.get("ack_at") or task.get("snoozed_until") or task["status"] != "pending":
         return
+    if not await task_assignments.transfer_ready(task, worker):
+        return
+    if (task_assignments.is_transferred(task) and task_assignments.is_shift_employee(worker)
+            and not await db.assignment_delivered_for_day(task["id"], worker["id"], task["date"])):
+        return
     first = task.get("assignment_delivered_at") or task.get("sent_at")
     if not first:
         return
@@ -456,7 +473,7 @@ async def repeat_without_response(bot, task, worker, director, now):
     progress = await db.task_repeat_progress(worker["id"], task["date"], prefix + "repeat:")
     count, previous = progress["repeats"], progress["last_repeat"] or first
     if count < 9:
-        if now - previous < timedelta(minutes=5):
+        if now - previous < REMINDER_INTERVAL:
             return
         current = await db.get_task(task["id"])
         if not current or current.get("ack_at") or current.get("snoozed_until") or current["status"] != "pending" or (
@@ -465,9 +482,9 @@ async def repeat_without_response(bot, task, worker, director, now):
             return
         markup = kb.custom_task_kb(task["id"], bool(task.get("require_photo")),
                                    long_task=(task.get("duration_min") or 0) >= 120)
-        if task["date"] > today_msk():
+        if task["date"] > today_msk() or task_assignments.is_transferred(task):
             markup = InlineKeyboardMarkup([[
-                InlineKeyboardButton("Принять", callback_data=f"assignment_ack:{task['id']}")
+                InlineKeyboardButton("Принять", callback_data=f"assignment_ack:{task['id']}" + (f":{task['date']}" if task_assignments.is_transferred(task) else ""))
             ]])
         delivered = await shifts._send_once(
             bot, worker["id"], task["date"], f"{prefix}repeat:{count + 1}", worker["telegram_id"],
@@ -502,7 +519,7 @@ async def job_custom_tasks(app):
     for t in due:
         try:
             fl = await db.get_user_by_id(t["assigned_to"])
-            if not await can_notify_worker(fl):
+            if not await can_notify_worker(fl) or not await task_assignments.regular_reminder_ready(t, fl):
                 continue
             async with db.pool().acquire() as conn, conn.transaction():
                 locked = await conn.fetchval("""
@@ -531,7 +548,7 @@ async def job_custom_tasks(app):
             continue
         try:
             worker = await db.get_user_by_id(task["assigned_to"])
-            if not await can_notify_worker(worker):
+            if not await can_notify_worker(worker) or not await task_assignments.regular_reminder_ready(task, worker):
                 continue
             minutes = task.get("duration_min") or 30
             scheduled = task.get("scheduled_time")
@@ -684,7 +701,7 @@ def setup_scheduler(app) -> AsyncIOScheduler:
         scheduler.add_job(wrapn(job_flowwow), CronTrigger(hour=fh, minute=fm, timezone=tz))
         scheduler.add_job(wrapn(job_flowwow_copy), CronTrigger(hour=11, minute=0, timezone=tz))
 
-        scheduler.add_job(wrapn(job_all_task_reminders), "interval", minutes=5)
+        scheduler.add_job(wrapn(job_all_task_reminders), "interval", minutes=15)
         scheduler.add_job(wrapn(job_timeout_check), "interval", minutes=5)
         scheduler.add_job(wrapn(job_autorating), "interval", hours=1)
         scheduler.add_job(wrapn(job_bouquet_check_4day), CronTrigger(hour=12, minute=0, timezone=tz),

@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from app.utils import MSK
 
 LIMIT = 10
-REMINDER_INTERVAL = timedelta(minutes=5)
+REMINDER_INTERVAL = timedelta(minutes=15)
 
 
 def reminder_state(task):

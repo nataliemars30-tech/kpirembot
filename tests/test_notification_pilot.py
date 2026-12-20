@@ -47,12 +47,12 @@ class NotificationPilotTest(unittest.IsolatedAsyncioTestCase):
             pilot.asyncio, "get_running_loop", return_value=self.clock):
             await pilot.start(self.update, self.context)
             session = self.app.bot_data[pilot.SESSIONS][70]
-            for step in range(5, 56, 5):
+            for step in range(15, 166, 15):
                 self.elapsed = 100 + step
                 await pilot._deliver(self.app, 70, session)
             messages = [call.args[1] for call in self.app.bot.send_message.await_args_list]
             self.assertEqual(len(messages), 12)
-            self.assertIn("11:45", messages[-2])
+            self.assertIn("13:15", messages[-2])
             self.assertIn("Алерт директору", messages[-2])
             self.assertIn("Директор уведомлён", messages[-1])
             self.assertTrue(all(call.kwargs["parse_mode"] == "HTML" for call in self.app.bot.send_message.await_args_list))

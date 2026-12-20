@@ -527,3 +527,6 @@ button.day-metric[aria-pressed="true"] { outline: 2px solid var(--ink); outline-
 .completed-order-row time { font-size:12px; }
 
 .completed-order-row s { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
+.cal-cell.off-shift, .calendar-week-card.off-shift { background:#e8f1e8; opacity:1; color:var(--ink); }
+.cal-cell.off-shift .cal-day-num { opacity:1; }

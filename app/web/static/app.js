@@ -1446,6 +1446,7 @@ function openTaskModal(id) {
       <div class="field"><label>Дата</label><input id="edTDate" type="date" value="${t.date}" /></div>
       <div class="field"><label>Время</label><input id="edTTime" type="time" value="${t.scheduled_time}" /></div>
     </div>
+    ${!ME.assistant_manager && t.can_complete && t.date === ME.today ? `<button type="button" class="btn-secondary" onclick="moveTaskTomorrow(${t.id})">На завтра</button>` : ""}
     ${noTimeToggle("edT", t.scheduled_time)}
     ${taskDuration("edT", t.duration_min)}
     <div class="shift-top-grid">
@@ -1482,7 +1483,6 @@ function openTaskModal(id) {
     <div class="field"><label for="edTPhoto">${t.has_attachment ? "Заменить фото" : "Прикрепить фото"}</label>
       <input id="edTPhoto" type="file" accept="image/jpeg,image/png,image/webp"></div>
     <div class="task-detail-links">
-      ${t.move_limit === null || (t.carried || 0) < t.move_limit ? `<button class="btn-secondary" onclick="moveTaskTomorrow(${t.id})">На завтра</button>` : ""}
       <button class="btn-danger" id="deleteTaskButton">Удалить задачу</button>
     </div>
     ${taskDetailsButtons(t)}

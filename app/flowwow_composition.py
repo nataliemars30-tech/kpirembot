@@ -13,6 +13,10 @@ from app.web.moysklad import API_ROOT
 log = logging.getLogger(__name__)
 
 
+class MissingRecipe(RuntimeError):
+    pass
+
+
 class UnmatchedComponent(RuntimeError):
     pass
 
@@ -37,7 +41,7 @@ def normalized_name(value):
 async def recipe(client, item, shop_id, flowwow_headers):
     offer_id, product_id = item.get("offer_id"), item.get("product_id")
     if not offer_id and not product_id:
-        raise RuntimeError("У товара заказа нет offerId/productId для получения состава")
+        raise MissingRecipe("У товара заказа нет offerId/productId для получения состава")
     query = {"shopId": shop_id}
     query.update({"offerIds": [offer_id]} if offer_id else {"productIds": [product_id]})
     response = await client.post(FLOWWOW_PRODUCTS, json=query, headers=flowwow_headers)
@@ -46,16 +50,17 @@ async def recipe(client, item, shop_id, flowwow_headers):
     matches = [product for product in items if
                (product.get("offerId") == offer_id if offer_id else product.get("productId") == product_id)]
     if len(matches) != 1:
-        raise RuntimeError("Flowwow не вернул однозначную карточку заказанного товара")
+        raise MissingRecipe("Flowwow не вернул однозначную карточку заказанного товара")
     product = matches[0]
     components = product.get("consist") or (product.get("properties") or {}).get("consist")
     if not components:
         snapshots = json.loads(Path(__file__).with_name("flowwow_recipes.json").read_text())
         components = snapshots.get(str(product.get("productId")))
         if components:
+            item["_saved_recipe"] = True
             log.info("Flowwow product %s uses saved mini-bot recipe", product.get("productId"))
     if not isinstance(components, list) or not components:
-        raise RuntimeError("В карточке Flowwow не заполнен состав")
+        raise MissingRecipe("В карточке Flowwow не заполнен состав")
     result = []
     for component in components:
         name = str(component.get("name") or "").strip()
@@ -136,9 +141,19 @@ async def demand_positions(client: httpx.AsyncClient, order, *, shop_id, flowwow
         raise RuntimeError("В заказе Flowwow отсутствуют товары")
     counts = {}
     names = {}
+    missing_recipes = []
     for item in items:
         multiplier = positive_count(item.get("count"))
-        for name, quantity in await recipe(client, item, shop_id, flowwow_headers):
+        try:
+            components = await recipe(client, item, shop_id, flowwow_headers)
+        except MissingRecipe:
+            if unresolved is None:
+                raise
+            missing_recipes.append((item.get("name") or "Товар Flowwow", multiplier))
+            continue
+        if item.get("_saved_recipe"):
+            order["saved_recipe"] = True
+        for name, quantity in components:
             key = normalized_name(name)
             counts[key] = counts.get(key, 0) + quantity * multiplier
             names[key] = name
@@ -152,4 +167,9 @@ async def demand_positions(client: httpx.AsyncClient, order, *, shop_id, flowwow
             product = await unresolved_service(client, names[key], moysklad_headers)
             unresolved.append(names[key])
         components.append((product, quantity))
+    for name, quantity in missing_recipes:
+        label = f"Нет состава: {name}"
+        service = await unresolved_service(client, label, moysklad_headers)
+        unresolved.append(label)
+        components.append((service, quantity))
     return priced_positions(components, order["price_kopecks"])

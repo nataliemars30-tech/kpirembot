@@ -221,6 +221,8 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
                                                flowwow_headers=_headers(), moysklad_headers=headers,
                                                unresolved=unresolved)
             description = f"Заказ Flowwow №{order['id']} · {order['client_name']} · {order['delivery_type']}"
+            if priced_order.get("saved_recipe"):
+                description += "\nСостав из сохранённого каталога мини-бота; актуальность требует сверки."
             if order.get("settlement"):
                 finance = order["settlement"]
                 description += (f"\nОплачено клиентом {finance['paid_kopecks']/100:.2f} ₽; "

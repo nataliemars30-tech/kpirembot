@@ -262,6 +262,31 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
         return None
 
 
+_audited_past_demands = set()
+
+
+async def audit_past_demand(order):
+    """Read-only creation/date audit, once per linked historical order per start."""
+    demand_id = order.get("ms_demand_id")
+    if not demand_id or order["delivery_date"] >= today() or demand_id in _audited_past_demands or not _configured_token():
+        return
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.get(f"{API_ROOT}entity/demand/{demand_id}",
+                                        headers={"Authorization": f"Bearer {_configured_token()}"})
+            if response.status_code == 404:
+                log.info("Flowwow historical demand audit order=%s delivery=%s demand=%s deleted=true",
+                         order["id"], order["delivery_date"], demand_id)
+            else:
+                response.raise_for_status()
+                document = response.json()
+                log.info("Flowwow historical demand audit order=%s delivery=%s demand=%s name=%s moment=%s created=%s",
+                         order["id"], order["delivery_date"], demand_id, document.get("name"), document.get("moment"), document.get("created"))
+            _audited_past_demands.add(demand_id)
+    except Exception:
+        log.warning("Flowwow historical demand audit unavailable for order %s", order["id"])
+
+
 async def sync_flowwow_orders(days_back: int = 2, days_ahead: int = 14) -> int:
     if not configured():
         return 0
@@ -296,6 +321,7 @@ async def sync_flowwow_orders(days_back: int = 2, days_ahead: int = 14) -> int:
             order = normalize_order(raw)
             order["ms_demand_id"] = demand_links.get(order["id"])
             order["settlement"] = finance
+            await audit_past_demand(order)
             scheduled = await db.get_scheduled_florists(order["delivery_date"])
             order["assigned_to"] = scheduled[0]["id"] if scheduled else None
             is_new_or_changed = await db.upsert_flowwow_order(order)

@@ -512,3 +512,13 @@ button.day-metric[aria-pressed="true"] { outline: 2px solid var(--ink); outline-
 .bonus-flowers span { color: #b6b7b2; font-size: 20px; }
 .bonus-flowers .reached { color: #916221; }
 .cal-pill.future-occurrence, .week-row.future-occurrence { opacity: .58; }
+
+/* Flowwow orders on Day are order cards, never task/KPI controls. */
+.day-order-card { width:100%; display:flex; align-items:center; gap:12px; padding:12px; margin:7px 0; border:1px solid #edc6d5; border-radius:14px; background:var(--ord-wedding-bg); color:var(--ink); text-align:left; font:inherit; cursor:pointer; }
+.day-order-card time { flex:0 0 94px; font-size:14px; font-weight:500; }
+.day-order-card img { width:44px; height:48px; object-fit:cover; border-radius:8px; flex-shrink:0; }
+.day-order-copy { flex:1; min-width:0; display:grid; gap:4px; }
+.day-order-name { font-size:15px; font-weight:500; overflow-wrap:anywhere; }
+.day-order-copy small { color:var(--muted); font-size:11px; line-height:1.35; }
+.day-order-card.is-done { opacity:.62; }
+@media (max-width:360px) { .day-order-card { gap:8px; padding:10px; } .day-order-card time { flex-basis:80px; font-size:12px; } }

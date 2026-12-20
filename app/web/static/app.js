@@ -308,6 +308,13 @@ async function renderDay(version = state.viewVersion) {
       <div class="section-title">${state.dayFilter === "open" ? "Не выполнено" : "Задачи"}</div>
     </div>
     <div id="dayTaskRows">${dayTaskRows(tasks, approvals, isOff)}</div>
+    ${daysOrders.some(order => order.source === "flowwow") ? `
+      <section id="dayFlowwowOrders" aria-label="Заказы Flowwow">
+        <div class="section-title task-group">Заказы Flowwow</div>
+        ${daysOrders.filter(order => order.source === "flowwow")
+          .sort((a, b) => Number(a.status === "done") - Number(b.status === "done") || (a.time || "99:99").localeCompare(b.time || "99:99"))
+          .map(flowwowDayCardHtml).join("")}
+      </section>` : ""}
     ${!testMode ? `
       <section class="card" id="shipmentPanel" aria-label="Отгрузки МойСклад">
         <strong>Отгрузки МойСклад</strong>
@@ -315,6 +322,11 @@ async function renderDay(version = state.viewVersion) {
         <div id="shipmentBody"></div>
       </section>` : ""}`;
 
+  const dayOrders = container.querySelector("#dayFlowwowOrders");
+  if (dayOrders) dayOrders.onclick = event => {
+    const card = event.target.closest("[data-fworder]");
+    if (card) openFlowwowInfo(card.dataset.fworder, daysOrders.find(order => String(order.flowwow_id) === card.dataset.fworder));
+  };
   const shipmentPanel = container.querySelector("#shipmentPanel");
   if (shipmentPanel) loadShipments(ds, null, data.allSales);
   container.querySelectorAll("[data-day-filter]").forEach(button => button.onclick = () => {
@@ -370,6 +382,18 @@ function dayTaskRows(tasks, approvals, isOff) {
   if (!tasksHtml) tasksHtml = `<div class="empty-state">${isOff ? "Выходной день — задач нет" : "На этот день задач нет"}</div>`;
 
   return tasksHtml;
+}
+
+function flowwowDayCardHtml(order) {
+  const clock = order.time ? order.time + (order.end_time ? "–" + order.end_time : "") : "Время уточняется";
+  return `<button type="button" class="day-order-card ${order.status === "done" ? "is-done" : ""}" data-fworder="${esc(order.flowwow_id)}">
+    <time>${esc(clock)}</time>
+    ${order.refs?.[0] ? `<img src="${esc(order.refs[0])}" alt="" loading="lazy">` : ""}
+    <span class="day-order-copy"><span class="day-order-name">${esc(order.client || "Клиент не указан")}</span>
+      <small>💐 Заказ Flowwow №${esc(order.flowwow_id)} · ${esc(order.flowwow_status_label)}</small>
+      ${order.delivery ? `<small>${esc(order.delivery)}</small>` : ""}</span>
+    <span aria-hidden="true">›</span>
+  </button>`;
 }
 
 function completedTaskRow(task) {
@@ -874,10 +898,11 @@ function flowwowCardHtml(o) {
     </div>`;
 }
 
-function openFlowwowInfo(id) {
+function openFlowwowInfo(id, order = null) {
   const card = document.querySelector(`[data-fworder="${id}"]`);
-  if (!card) return;
-  openModal(`<div class="section-title">Заказ Flowwow №${id}</div>
+  if (!card && !order) return;
+  openModal(`<div class="section-title">Заказ Flowwow №${esc(id)}</div>
+    ${order ? flowwowCardHtml(order) : ""}
     <p class="summary-stat-label">Статус и состав синхронизируются из Flowwow автоматически. Изменения вносятся в кабинете Flowwow.</p>
     <div class="modal-actions"><button class="btn-primary" onclick="closeModal()">Закрыть</button></div>`);
 }

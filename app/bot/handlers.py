@@ -2393,10 +2393,11 @@ async def cmd_view_orders(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     day = today()
     orders = await db.get_orders(day, day)
-    if not orders:
+    fw_orders = await db.get_flowwow_orders(day, day)
+    if not orders and not fw_orders:
         await update.message.reply_text("📦 На сегодня заказов нет.", parse_mode="HTML")
         return
-    lines = []
+    entries = []
     import json
     for order in sorted(orders, key=lambda row: (row.get("time") or "99:99", row["id"])):
         details = order.get("details") or {}
@@ -2409,9 +2410,20 @@ async def cmd_view_orders(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             clock += "–" + details["end_time"]
         status = ORDER_STATUSES.get(order_status(order.get("status")), "Статус уточняется")
         comment = order.get("comment") or ""
-        lines.append(f"<b>{escape(clock)} · {escape(client[:250])}</b>\n💐 Букеты · {status}"
-                     + (f" · {escape(comment[:350])}" if comment else ""))
-    await send_menu_lines(update.message, "📦 Заказы на сегодня:", lines)
+        line = f"<b>{escape(clock)} · {escape(client[:250])}</b>\n💐 Букеты · {status}" + (f" · {escape(comment[:350])}" if comment else "")
+        entries.append((order.get("time") or "99:99", str(order["id"]), line))
+    from app.flowwow import to_api_order
+    for row in fw_orders:
+        order = to_api_order(row)
+        clock = order["time"] or "Время уточняется"
+        if order["time"] and order["end_time"]:
+            clock += "–" + order["end_time"]
+        line = (f"<b>{escape(clock)} · {escape(order['client'] or 'Клиент не указан')}</b>\n"
+                f"💐 Заказ Flowwow №{order['flowwow_id']} · {escape(order['flowwow_status_label'])}")
+        if order["comment"]:
+            line += " · " + escape(order["comment"][:350])
+        entries.append((order["time"] or "99:99", str(order["id"]), line))
+    await send_menu_lines(update.message, "📦 Заказы на сегодня:", [entry[2] for entry in sorted(entries)])
 
 
 async def send_menu_lines(message, heading, lines):

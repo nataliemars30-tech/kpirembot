@@ -69,6 +69,7 @@ async def test_list_visibility_and_empty_states(monkeypatch):
         10: {"original_day": "2026-12-18", "created_day": date(2026, 12, 17)},
     }))
     monkeypatch.setattr(handlers.db, "get_orders", orders)
+    monkeypatch.setattr(handlers.db, "get_flowwow_orders", AsyncMock(return_value=[]))
     await handlers.cmd_view_tasks(update, ctx)
     header, shared, personal = update.message.reply_text.await_args_list
     assert header.args == ("<b>Задачи на сегодня (2)</b>",)
@@ -178,3 +179,26 @@ async def test_transfer_approval_applies_once_and_retains_counter(monkeypatch):
     assert changes[0].args[1:] == (10, "2026-12-20", 4)
     assert "carried=" not in changes[0].args[0]
     assert conn.fetchval.await_args_list[0].args[5:8] == (1, 4, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,role", [("Директор", "director"), ("Арсен", "manager"), ("Аня", "florist"), ("Кристина", "florist")])
+async def test_bot_orders_include_flowwow_for_every_registered_role(monkeypatch, name, role):
+    update, ctx = interaction()
+    monkeypatch.setattr(handlers, "menu_employee", AsyncMock(return_value={"id": 3, "name": name, "role": role}))
+    monkeypatch.setattr(handlers, "today", lambda: DAY)
+    monkeypatch.setattr(handlers.db, "get_orders", AsyncMock(return_value=[
+        {"id": 12, "status": "new", "client": "Обычный", "time": "17:00"},
+    ]))
+    monkeypatch.setattr(handlers.db, "get_flowwow_orders", AsyncMock(return_value=[{
+        "id": 1234, "date": DAY, "delivery_date": DAY, "client_name": "Анна <тест>", "status": 2,
+        "time_from": "10:00", "time_to": "11:00", "comment": "Без <ленты>",
+        "price_kopecks": 150000, "items_json": "[]",
+    }]))
+    await handlers.cmd_view_orders(update, ctx)
+    text = update.message.reply_text.await_args.args[0]
+    assert "10:00–11:00" in text and "Заказ Flowwow №1234" in text
+    assert "Анна &lt;тест&gt;" in text and "Без &lt;ленты&gt;" in text
+    assert text.index("Flowwow") < text.index("Обычный")
+    assert DAY not in text
+    assert update.message.reply_text.await_args.kwargs["parse_mode"] == "HTML"

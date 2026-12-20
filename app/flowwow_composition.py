@@ -1,6 +1,7 @@
 """Resolve Flowwow recipes to stocked MoySklad products before creating a demand."""
 import json
 import logging
+import re
 from pathlib import Path
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import unicodedata
@@ -69,6 +70,46 @@ async def recipe(client, item, shop_id, flowwow_headers):
     return result
 
 
+# Technical name expansions from markeplace_bot/platform_rules.py TOKEN_MAP.
+# Keep cultivar, colour and size: generic Eda groups are not stock identities.
+_STOCK_TOKENS = {
+    "хрз": "хризантема", "гвзд": "гвоздика", "горт": "гортензия",
+    "гортензи": "гортензия", "альстр": "альстромерия", "герб": "гербера",
+    "тюльп": "тюльпан", "эуст": "эустома", "эвк": "эвкалипт",
+    "рз": "роза", "роз": "роза", "пионвидн": "пионовидная",
+    "пионовидн": "пионовидная", "маттиол": "маттиола", "матиол": "маттиола",
+    "ранункул": "ранункулюс", "гипсоф": "гипсофила", "дельфин": "дельфиниум",
+    "гладиол": "гладиолус", "диант": "диантус", "гвозд": "гвоздика",
+    "твид": "твидия", "клемат": "клематис", "франц": "французская",
+    "куст": "кустовая", "однг": "одноголовая", "nina": "нина",
+    "veggie": "вегги", "лизиантус": "эустома",
+}
+
+
+def stock_name_key(value):
+    words = re.findall(r"[\w]+", normalized_name(value).replace("ё", "е"))
+    return tuple(sorted(_STOCK_TOKENS.get(word, word) for word in words))
+
+
+async def stock_catalogue(client, headers):
+    cached = getattr(client, "_ren_stock_catalogue", None)
+    if cached is not None:
+        return cached
+    rows = []
+    while True:
+        response = await client.get(f"{API_ROOT}entity/product",
+                                    params={"limit": 1000, "offset": len(rows), "filter": "archived=false"},
+                                    headers=headers)
+        response.raise_for_status()
+        payload = response.json()
+        page = payload.get("rows") or []
+        rows.extend(page)
+        if not page or len(rows) >= payload.get("meta", {}).get("size", len(rows)):
+            break
+    client._ren_stock_catalogue = rows
+    return rows
+
+
 async def stocked_product(client, name, headers):
     response = await client.get(f"{API_ROOT}entity/product",
                                 params={"search": name, "limit": 100, "filter": "archived=false"},
@@ -76,18 +117,25 @@ async def stocked_product(client, name, headers):
     response.raise_for_status()
     payload = response.json()
     rows = payload.get("rows") or []
-    if payload.get("meta", {}).get("size", len(rows)) > len(rows):
-        raise UnmatchedComponent("Слишком много совпадений номенклатуры для компонента состава")
     matches = [row for row in rows if normalized_name(row.get("name", "")) == normalized_name(name)
                and not row.get("archived")]
+    if len(matches) != 1 or payload.get("meta", {}).get("size", len(rows)) > len(rows):
+        rows = await stock_catalogue(client, headers)
+        matches = [row for row in rows if stock_name_key(row.get("name", "")) == stock_name_key(name)
+                   and not row.get("archived")]
     if len(matches) != 1:
-        raise UnmatchedComponent(f"Компонент «{name[:120]}»: в МойСклад найдено точных совпадений {len(matches)}")
+        roots = {word[:3] for word in stock_name_key(name) if len(word) >= 4}
+        candidates = [row for row in rows if any(word[:3] in roots for word in stock_name_key(row.get("name", "")))]
+        log.info("Flowwow stock name candidates %s: %s", name, json.dumps([{
+            "id": row.get("id"), "name": row.get("name"),
+            "prices": [price.get("value") for price in row.get("salePrices", [])],
+        } for row in candidates[:30]], ensure_ascii=False))
+        raise UnmatchedComponent(f"Компонент «{name[:120]}»: в МойСклад найдено однозначных совпадений {len(matches)}")
     product = matches[0]
     meta = product.get("meta") or {}
     if meta.get("type") != "product" or not str(meta.get("href", "")).startswith(f"{API_ROOT}entity/product/"):
         raise RuntimeError("Компонент состава не является складским товаром МойСклад")
     return product
-
 
 
 

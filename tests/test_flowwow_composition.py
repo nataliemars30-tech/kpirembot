@@ -59,7 +59,7 @@ async def test_missing_or_ambiguous_stock_fails_without_writes(stock):
         return httpx.Response(200, json={"rows": stock})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        with pytest.raises(RuntimeError, match="точных совпадений"):
+        with pytest.raises(RuntimeError, match="однозначных совпадений"):
             await demand_positions(client, {
                 "items_json": json.dumps([{"product_id": 10, "count": 1}]), "price_kopecks": 100,
             }, shop_id=260, flowwow_headers={}, moysklad_headers={})
@@ -222,7 +222,9 @@ async def test_partial_recipe_skips_missing_and_ambiguous_keeps_prices_and_count
                 {"name": "Зелень", "val": 2, "measure": 1},
             ]}]})
         assert request.method == "GET"
-        name = request.url.params["search"]
+        name = request.url.params.get("search")
+        if name is None:
+            return httpx.Response(200, json={"rows": []})
         rows = [product()] if name == "Роза" else [] if name == "Лента" else [product("Зелень", "a"), product("Зелень", "b")]
         return httpx.Response(200, json={"rows": rows})
     unresolved = []
@@ -295,3 +297,35 @@ async def test_partial_today_repair_records_payout_and_is_idempotent(monkeypatch
     assert "к выплате 17704.00 ₽" in writes[0]["description"]
     assert "Гиперикум × 4 шт." in writes[0]["description"]
     assert "Неполный состав:" in writes[0]["description"]
+
+
+@pytest.mark.asyncio
+async def test_marketplace_abbreviations_find_existing_stock_and_preserve_identity():
+    from app.flowwow_composition import stocked_product, stock_name_key
+    existing = product("Роза Франц Нина", "nina")
+    queries = []
+    def handler(request):
+        assert request.method == "GET"
+        queries.append(dict(request.url.params))
+        return httpx.Response(200, json={"rows": [] if "search" in request.url.params else [existing]})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        resolved = await stocked_product(client, "Nina роза французская", {})
+        assert resolved == existing
+    assert len(queries) == 2
+    assert stock_name_key("Гвоздика зеленая") != stock_name_key("Гвоздика белая")
+    assert stock_name_key("Роза Франц Нина") != stock_name_key("Роза Франц Мондиаль")
+    assert stock_name_key("Эвкалипт S") != stock_name_key("Эвкалипт M")
+
+
+@pytest.mark.asyncio
+async def test_stock_catalogue_reads_all_pages_and_reuses_client_cache():
+    from app.flowwow_composition import stock_catalogue
+    offsets = []
+    def handler(request):
+        offset = int(request.url.params["offset"])
+        offsets.append(offset)
+        return httpx.Response(200, json={"rows": [product(number=str(offset))], "meta": {"size": 2}})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        assert len(await stock_catalogue(client, {})) == 2
+        assert len(await stock_catalogue(client, {})) == 2
+    assert offsets == [0, 1]

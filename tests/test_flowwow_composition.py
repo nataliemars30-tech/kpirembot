@@ -136,11 +136,13 @@ async def test_unmatched_component_never_creates_any_catalogue_entry():
             ]}]})
         assert request.method == "GET"
         return httpx.Response(200, json={"rows": []})
+    unresolved = []
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        with pytest.raises(RuntimeError, match="точных совпадений"):
-            await demand_positions(client, {
-                "items_json": json.dumps([{"offer_id": "REN-1", "count": 1}]), "price_kopecks": 100,
-            }, shop_id=260, flowwow_headers={}, moysklad_headers={}, unresolved=[])
+        positions = await demand_positions(client, {
+            "items_json": json.dumps([{"offer_id": "REN-1", "count": 1}]), "price_kopecks": 100,
+        }, shop_id=260, flowwow_headers={}, moysklad_headers={}, unresolved=unresolved)
+    assert positions == []
+    assert unresolved == ["Роза × 5 шт."]
     assert not any("entity/service" in str(request.url) for request in requests)
 
 
@@ -208,3 +210,88 @@ def test_discount_only_rejects_total_above_base_and_missing_price():
     unpriced["salePrices"] = []
     with pytest.raises(RuntimeError, match="нет исходной цены"):
         priced_positions([(unpriced, 1)], 100)
+
+
+@pytest.mark.asyncio
+async def test_partial_recipe_skips_missing_and_ambiguous_keeps_prices_and_counts():
+    def handler(request):
+        if request.url.host == "apis.flowwow.com":
+            return httpx.Response(200, json={"items": [{"productId": 10, "consist": [
+                {"name": "Роза", "val": 5, "measure": 1},
+                {"name": "Лента", "val": 1, "measure": 1},
+                {"name": "Зелень", "val": 2, "measure": 1},
+            ]}]})
+        assert request.method == "GET"
+        name = request.url.params["search"]
+        rows = [product()] if name == "Роза" else [] if name == "Лента" else [product("Зелень", "a"), product("Зелень", "b")]
+        return httpx.Response(200, json={"rows": rows})
+    unresolved = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        positions = await demand_positions(client, {
+            "items_json": json.dumps([{"product_id": 10, "count": 2}]), "price_kopecks": 1770400,
+        }, shop_id=260, flowwow_headers={}, moysklad_headers={}, unresolved=unresolved)
+    assert len(positions) == 1
+    assert positions[0]["quantity"] == 10
+    assert positions[0]["price"] == 50000
+    assert positions[0]["discount"] == 0
+    assert unresolved == ["Лента × 2 шт.", "Зелень × 4 шт."]
+
+
+@pytest.mark.asyncio
+async def test_catalogue_http_error_never_becomes_skipped_component():
+    def handler(request):
+        if request.url.host == "apis.flowwow.com":
+            return httpx.Response(200, json={"items": [{"productId": 10, "consist": [
+                {"name": "Роза", "val": 5, "measure": 1},
+            ]}]})
+        return httpx.Response(403)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            await demand_positions(client, {
+                "items_json": json.dumps([{"product_id": 10, "count": 1}]), "price_kopecks": 100,
+            }, shop_id=260, flowwow_headers={}, moysklad_headers={}, unresolved=[])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("matched", [False, True])
+async def test_partial_today_repair_records_payout_and_is_idempotent(monkeypatch, matched):
+    current = {"id": "existing", "name": "FW-27491773", "sum": 1770400}
+    old = [{"assortment": {"name": "Сопоставить: Роза"}}]
+    writes = []
+    positions = [{"quantity": 8, "price": 30000, "discount": 0,
+                  "assortment": {"meta": product()["meta"]}}] if matched else []
+
+    def handler(request):
+        nonlocal old
+        if request.method == "PUT":
+            body = json.loads(request.content)
+            writes.append(body)
+            old = body["positions"]
+            current["description"] = body["description"]
+            current["sum"] = 240000 if matched else 0
+            return httpx.Response(200, json=current)
+        assert request.method == "GET"
+        if request.url.path.endswith("/positions"):
+            return httpx.Response(200, json={"rows": old})
+        return httpx.Response(200, json={"rows": [current]})
+
+    async def resolve(client, order, **kwargs):
+        kwargs["unresolved"].append("Гиперикум × 4 шт.")
+        return positions
+
+    factory = httpx.AsyncClient
+    monkeypatch.setattr(flowwow, "today", lambda: "2026-12-20")
+    monkeypatch.setattr(flowwow, "_configured_token", lambda: "ms")
+    monkeypatch.setattr(flowwow, "demand_positions", resolve)
+    order = {"id": 27491773, "status": 3, "delivery_date": "2026-12-20", "time_from": "11:44",
+             "price_kopecks": 3150000, "client_name": "Тест", "delivery_type": "Самовывоз",
+             "settlement": {"paid_kopecks": 3150000, "deductions_kopecks": 1379600, "net_kopecks": 1770400}}
+    with patch.object(flowwow.httpx, "AsyncClient", side_effect=lambda **kwargs: factory(
+            transport=httpx.MockTransport(handler), **kwargs)):
+        assert await flowwow.ensure_moysklad_demand(order) == "existing"
+        assert await flowwow.ensure_moysklad_demand(order) == "existing"
+    assert len(writes) == 1
+    assert writes[0]["positions"] == positions
+    assert "к выплате 17704.00 ₽" in writes[0]["description"]
+    assert "Гиперикум × 4 шт." in writes[0]["description"]
+    assert "Неполный состав:" in writes[0]["description"]

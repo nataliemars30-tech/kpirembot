@@ -93,7 +93,7 @@ async def stocked_product(client, name, headers):
 
 def priced_positions(components, total_kopecks):
     """Preserve catalogue prices and quantities. Only discounts may adjust the total."""
-    if type(total_kopecks) is not int or total_kopecks < 0:
+    if total_kopecks is not None and (type(total_kopecks) is not int or total_kopecks < 0):
         raise RuntimeError("Неверная сумма заказа Flowwow")
     merged = {}
     for product, quantity in components:
@@ -109,6 +109,8 @@ def priced_positions(components, total_kopecks):
         if price is None:
             raise RuntimeError("У существующего товара нет исходной цены продажи. Требуется выбор цены.")
         positions.append({"quantity": quantity, "price": float(price), "assortment": {"meta": product["meta"]}})
+    if total_kopecks is None:
+        return [{**position, "discount": 0.0} for position in positions]
     base = sum(Decimal(str(position["price"])) * position["quantity"] for position in positions)
     if base <= 0 or total_kopecks > base:
         raise RuntimeError("Итог Flowwow нельзя получить скидкой к исходным ценам. Требуется решение владельца.")
@@ -142,6 +144,13 @@ async def demand_positions(client: httpx.AsyncClient, order, *, shop_id, flowwow
             names[key] = name
     components = []
     for key, quantity in counts.items():
-        product = await stocked_product(client, names[key], moysklad_headers)
+        try:
+            product = await stocked_product(client, names[key], moysklad_headers)
+        except UnmatchedComponent:
+            if unresolved is None:
+                raise
+            unresolved.append(f"{names[key]} × {quantity} шт.")
+            continue
         components.append((product, quantity))
-    return priced_positions(components, order["price_kopecks"])
+    # An incomplete recipe must never inflate the matched products to the payout.
+    return priced_positions(components, None if unresolved else order["price_kopecks"])

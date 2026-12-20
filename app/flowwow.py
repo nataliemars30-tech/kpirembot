@@ -211,7 +211,8 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
                 old_names = [p.get("assortment", {}).get("name", "") for p in old_positions]
                 old_hrefs = [p.get("assortment", {}).get("meta", {}).get("href") for p in old_positions]
                 repair = (any(name == "Заказ Flowwow" or name.startswith("Сопоставить:") for name in old_names)
-                          or len(old_hrefs) != len(set(old_hrefs)))
+                          or len(old_hrefs) != len(set(old_hrefs))
+                          or "Неполный состав:" in (current.get("description") or ""))
                 finance = order.get("settlement")
                 amount_changed = finance and current.get("sum") != finance["net_kopecks"]
                 if not repair and amount_changed:
@@ -238,12 +239,19 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
             else:
                 description += "\nУдержания Flowwow не подтверждены: сумма требует сверки."
             if unresolved:
-                description += "\nТребуется сопоставление состава, остатки этих компонентов не списаны: " + ", ".join(unresolved)
+                description += "\nНеполный состав: не сопоставлены и не списаны: " + ", ".join(unresolved)
+                description += "\nСумма отгрузки отражает только найденные товары по исходным ценам; выплата Flowwow указана отдельно."
             if repair:
+                def signature(rows):
+                    return sorted((p.get("assortment", {}).get("meta", {}).get("href", ""),
+                                   p.get("quantity"), p.get("price"), p.get("discount", 0)) for p in rows)
+                if current.get("description") == description and signature(old_positions) == signature(positions):
+                    return current["id"]
                 response = await client.put(f"{API_ROOT}entity/demand/{current['id']}",
                                             json={"positions": positions, "description": description}, headers=headers)
                 response.raise_for_status()
-                log.info("Flowwow order %s demand %s recipe repaired; unmatched=%s", order["id"], current["id"], len(unresolved))
+                log.info("Flowwow order %s demand %s recipe repaired; unmatched=%s rows=%s sum=%s",
+                         order["id"], current["id"], len(unresolved), len(positions), response.json().get("sum"))
                 return current["id"]
             body = {
                 "externalCode": external_code,

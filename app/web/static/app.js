@@ -1446,7 +1446,6 @@ function openTaskModal(id) {
       <div class="field"><label>Дата</label><input id="edTDate" type="date" value="${t.date}" /></div>
       <div class="field"><label>Время</label><input id="edTTime" type="time" value="${t.scheduled_time}" /></div>
     </div>
-    ${!ME.assistant_manager && t.can_complete && t.date === ME.today ? `<button type="button" class="btn-secondary" onclick="moveTaskTomorrow(${t.id})">На завтра</button>` : ""}
     ${noTimeToggle("edT", t.scheduled_time)}
     ${taskDuration("edT", t.duration_min)}
     <div class="shift-top-grid">
@@ -1482,10 +1481,25 @@ function openTaskModal(id) {
     ${reminderFields("edT", t.reminder_minutes)}
     <div class="field"><label for="edTPhoto">${t.has_attachment ? "Заменить фото" : "Прикрепить фото"}</label>
       <input id="edTPhoto" type="file" accept="image/jpeg,image/png,image/webp"></div>
-    <div class="task-detail-links">
-      <button class="btn-danger" id="deleteTaskButton">Удалить задачу</button>
+    <div class="task-bottom-controls">
+      ${t.can_complete ? `<div class="task-button-grid">
+        <button type="button" class="btn-secondary" onclick="moveTaskTomorrow(${t.id})">На завтра</button>
+        <button type="button" class="btn-secondary" onclick="openDirectorTransfer()">Перенести…</button>
+      </div>` : ""}
+      <div class="field"><label>Затраченное время</label>
+        <button type="button" class="btn-secondary actual-time-control" onclick="openActualMinutesModal(${t.id})">
+          <span>${t.actual_minutes ? t.actual_minutes + " мин" : "Не указано"}</span><span>${t.actual_minutes ? "Изменить" : "Указать"}</span>
+        </button>
+      </div>
+      ${t.has_report || t.has_attachment ? `<div class="task-button-grid">
+        ${t.has_report ? `<button type="button" class="btn-secondary" onclick="openTaskPhoto(${t.id}, true)">Фотоотчёт</button>` : ""}
+        ${t.has_attachment ? `<button type="button" class="btn-secondary" onclick="openTaskPhoto(${t.id})">Фото задачи</button>` : ""}
+      </div>` : ""}
+      <div class="task-button-grid">
+        <button type="button" class="btn-secondary" onclick="openTaskHistory(${t.id})">История изменений</button>
+        <button type="button" class="btn-danger" id="deleteTaskButton">Удалить задачу</button>
+      </div>
     </div>
-    ${taskDetailsButtons(t)}
     <div class="modal-actions task-form-actions">
       <button class="btn-secondary" onclick="closeModal()">Отмена</button>
       <button class="btn-primary" onclick="saveTaskEdit(${t.id}, ${t.reminder_minutes !== null})">Сохранить</button>
@@ -1509,7 +1523,7 @@ function taskDetailsButtons(task) {
   const canEditActual = ME.role === "director" || task.florist_id === ME.id;
   return `<div class="task-detail-links">
     ${task.can_request_transfer ? '<button class="btn-secondary" onclick="openTaskTransfer()">Попросить перенос</button>' : ""}
-    ${canEditActual ? `<button class="btn-secondary" onclick="openActualMinutesModal(${task.id})">Факт. время: ${task.actual_minutes || task.duration_min || 30} мин</button>` : ""}
+    ${canEditActual ? `<button class="btn-secondary" onclick="openActualMinutesModal(${task.id})">Факт. время: ${task.actual_minutes ? task.actual_minutes + " мин" : "не указано"}</button>` : ""}
     ${task.can_complete ? `<button class="btn-secondary" onclick="completeTask(state.openTask)">${task.require_photo ? "Загрузить фотоотчёт" : "Завершить задачу"}</button>` : ""}
     ${!task.can_complete && task.completion_unavailable ? `<span class="summary-stat-label">${esc(task.completion_unavailable)}</span>` : ""}
     ${task.has_report ? `<button class="btn-secondary" onclick="openTaskPhoto(${task.id}, true)">Фотоотчёт</button>` : ""}
@@ -1525,7 +1539,7 @@ function openActualMinutesModal(id) {
     <div class="section-title">Фактическое время · ${esc(task.title)}</div>
     <form id="actualMinutesForm">
       <div class="field"><label for="actualMinutesInput">Сколько минут заняла задача?</label>
-        <input id="actualMinutesInput" type="number" min="1" max="1440" value="${task.actual_minutes || task.duration_min || 30}" required>
+        <input id="actualMinutesInput" type="number" min="1" max="1440" value="${task.actual_minutes || ""}" required>
         <small>План: ${task.duration_min || 30} мин. Баллы считаются по плановой длительности.</small></div>
       <p role="status"></p>
       <div class="modal-actions">
@@ -1544,6 +1558,33 @@ function openActualMinutesModal(id) {
       task.actual_minutes = Number(document.getElementById("actualMinutesInput").value);
       closeModal();
       render();
+    } catch (error) { showActionError(error); }
+    finally { button.disabled = false; }
+  };
+}
+
+function openDirectorTransfer() {
+  const task = state.openTask;
+  if (!task || ME.role !== "director" || !task.can_complete) return;
+  const first = addDays(ME.today, 1);
+  openModal(`<div class="section-title">Перенести задачу</div><p>${esc(task.title)}</p>
+    <form id="directorTransferForm">
+      <div class="field"><label for="directorTransferDate">Новая дата</label>
+        <input id="directorTransferDate" type="date" min="${first}" value="${first}" required></div>
+      <p role="status"></p><div class="modal-actions">
+        <button type="button" class="btn-secondary" onclick="openTaskModal(${task.id})">Назад</button>
+        <button type="submit" class="btn-primary">Перенести</button>
+      </div>
+    </form>`);
+  document.getElementById("directorTransferForm").onsubmit = async event => {
+    event.preventDefault();
+    const button = event.target.querySelector('[type="submit"]');
+    button.disabled = true;
+    try {
+      await saveTask(task, async () => {
+        await api(`/api/tasks/${task.id}`, {method:"PUT", body:JSON.stringify({date:document.getElementById("directorTransferDate").value})});
+        closeModal();
+      });
     } catch (error) { showActionError(error); }
     finally { button.disabled = false; }
   };

@@ -304,6 +304,38 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(create_mock.await_args.args[3], "")
 
+    async def test_task_palette_can_be_saved_without_changing_edit_permissions(self):
+        colors = (*api.TASK_CARD_COLORS, None)
+        with patch.object(api.db, 'create_custom_task', AsyncMock(return_value=41)), \
+             patch.object(api.db, 'update_task', AsyncMock(return_value=17)) as update:
+            self.actor = 103
+            for color in colors:
+                with self.subTest(operation='create', color=color):
+                    result = await self.client.post('/api/tasks', json={
+                        'title': 'Цветная задача', 'date': DAY, 'scheduled_time': '',
+                        'duration_min': 30, 'card_color': color,
+                    })
+                    self.assertEqual(result.status_code, 200, result.text)
+                    self.assertEqual(update.await_args.kwargs['card_color'], color)
+            for actor in (101, 102, 103, 104):
+                self.actor = actor
+                for color in colors:
+                    with self.subTest(operation='edit', actor=actor, color=color):
+                        update.reset_mock()
+                        result = await self.client.put('/api/tasks/17', json={'card_color': color})
+                        self.assertEqual(result.status_code, 200 if actor in (101, 102) else 403, result.text)
+                        if actor in (101, 102):
+                            update.assert_awaited_once_with(17, card_color=color)
+                        else:
+                            update.assert_not_awaited()
+            self.actor = 101
+            for color in ('pink', 'red', '#ff0000'):
+                with self.subTest(forbidden=color):
+                    update.reset_mock()
+                    result = await self.client.put('/api/tasks/17', json={'card_color': color})
+                    self.assertEqual(result.status_code, 400)
+                    update.assert_not_awaited()
+
     async def test_director_can_delete_order(self):
         with patch.object(api.db, "delete_order", AsyncMock(return_value=True)) as delete_mock:
             self.assertEqual((await self.client.delete("/api/orders/19")).status_code, 200)

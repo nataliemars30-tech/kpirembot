@@ -610,7 +610,46 @@ function shiftDay(n) {
   render();
 }
 
-const tColors = ["yellow", "blue", "green", "neutral"];
+const TASK_COLOR_OPTIONS = [
+  {value:"", label:"Без цвета", dot:"#ffffff"},
+  {value:"yellow", label:"Жёлтый", dot:"#eac55b"},
+  {value:"orange", label:"Оранжевый", dot:"#e9a160"},
+  {value:"green", label:"Зелёный", dot:"#9caf6a"},
+  {value:"turquoise", label:"Бирюзовый", dot:"#67b6ad"},
+  {value:"blue", label:"Голубой", dot:"#88aee0"},
+  {value:"purple", label:"Сиреневый", dot:"#b09ad6"},
+  {value:"gray", label:"Серый", dot:"#a5a9ae"},
+  {value:"neutral", label:"Белый", dot:"#ffffff"},
+];
+const tColors = TASK_COLOR_OPTIONS.map(option => option.value).filter(Boolean);
+
+function taskColorPicker(id, value = "") {
+  const selected = TASK_COLOR_OPTIONS.find(option => option.value === value) || TASK_COLOR_OPTIONS[0];
+  const choice = option => `<span class="task-color-dot" style="background:${option.dot}" aria-hidden="true"></span><span>${option.label}</span>`;
+  return `<div class="field"${id === "nwTColor" ? ' id="nwTColorField"' : ""}>
+    <label id="${id}Label">Цвет карточки</label>
+    <details class="task-color-picker">
+      <input id="${id}" type="hidden" value="${selected.value}">
+      <summary aria-labelledby="${id}Label ${id}Value"><span id="${id}Value" data-color-current>${choice(selected)}</span></summary>
+      <div class="task-color-options" role="group" aria-label="Цвета карточки">
+        ${TASK_COLOR_OPTIONS.map(option => `<button type="button" class="task-color-option" data-color-value="${option.value}"
+          aria-pressed="${option.value === selected.value}" onclick="selectTaskColor(this)">${choice(option)}</button>`).join("")}
+      </div>
+    </details>
+  </div>`;
+}
+
+function selectTaskColor(button) {
+  const picker = button.closest(".task-color-picker");
+  const input = picker.querySelector("input");
+  input.value = button.dataset.colorValue;
+  picker.querySelector("[data-color-current]").innerHTML = button.innerHTML;
+  picker.querySelectorAll("[data-color-value]").forEach(option =>
+    option.setAttribute("aria-pressed", String(option === button)));
+  picker.open = false;
+  picker.querySelector("summary").focus();
+  input.dispatchEvent(new Event("change", {bubbles:true}));
+}
 
 function taskCardColor(task) {
   return tColors.includes(task.card_color) ? task.card_color : "neutral";
@@ -1546,10 +1585,7 @@ function openTaskModal(id) {
         ${Object.entries({today:"🔥 Сегодня",important:"📌 Важно",window:"🌿 Окно"}).map(([v,label]) =>
           `<option value="${v}" ${(t.urgency || "important")===v?"selected":""}>${label}</option>`).join("")}
       </select></div>
-      <div class="field"><label for="edTColor">Цвет карточки</label><select id="edTColor">
-        ${Object.entries({"":"Автоматически",yellow:"Жёлтый",blue:"Голубой",green:"Зелёный",neutral:"Нейтральный"}).map(([v,label]) =>
-          `<option value="${v}" ${(t.card_color || "")===v?"selected":""}>${label}</option>`).join("")}
-      </select></div>
+      ${taskColorPicker("edTColor", t.card_color)}
     </div>
     <label class="flag task-form-flag"><input id="edTBase" type="checkbox" ${t.mandatory?"checked":""}> База</label>
     <label class="flag task-form-flag"><input id="edTRequirePhoto" type="checkbox" ${t.require_photo?"checked":""}> Обязательное фото</label>
@@ -1941,9 +1977,7 @@ function openNewTaskModal(ds) {
       </div>
     </div>
     <div class="task-form-card"><label class="flag task-form-flag"><input id="nwTBase" type="checkbox"> База</label>
-      <div class="field" id="nwTColorField"><label for="nwTColor">Цвет карточки</label><select id="nwTColor">
-        <option value="">Автоматически</option><option value="yellow">Жёлтый</option><option value="blue">Голубой</option><option value="green">Зелёный</option><option value="neutral">Нейтральный</option>
-      </select></div>
+      ${taskColorPicker("nwTColor")}
     </div>
     <div class="field"><label for="nwTRepeat">Повтор</label><select id="nwTRepeat">
       <option value="">Без повтора</option>

@@ -41,6 +41,7 @@ log = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).parent / "static"
 
 OPEN_STATUSES = ("pending", "in_hour")
+TASK_CARD_COLORS = ("yellow", "orange", "green", "turquoise", "blue", "purple", "gray", "neutral")
 
 
 async def current_user(x_init_data: str = Header(default="", alias="X-Init-Data")) -> WebAppUser:
@@ -467,7 +468,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         if urgency is not None and urgency not in ("today", "important", "window"):
             raise HTTPException(400, "Выберите срочность")
         card_color = payload.get("card_color")
-        if card_color is not None and card_color not in ("yellow", "blue", "green", "neutral"):
+        if card_color is not None and card_color not in TASK_CARD_COLORS:
             raise HTTPException(400, "Выберите цвет карточки")
         visibility = "private" if payload.get("visibility") == "private" else "all"
         reminder_minutes = task_reminders(payload) if "reminder_minutes" in payload else None
@@ -657,7 +658,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                 kw["comment"] = str(payload["comment"] or "").strip()[:2000]
             if "card_color" in payload:
                 color = payload["card_color"]
-                if color not in (None, "yellow", "blue", "green", "neutral"):
+                if color is not None and color not in TASK_CARD_COLORS:
                     raise HTTPException(400, "Выберите цвет карточки")
                 kw["card_color"] = color
             if payload.get("category"):

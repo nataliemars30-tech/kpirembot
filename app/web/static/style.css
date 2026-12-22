@@ -123,6 +123,21 @@ body {
 .task-tone-yellow { --task-tint: #fbe7bc; --task-border: #ebd199; --task-pill: #f5d992; }
 .task-tone-blue { --task-tint: #eaf0fc; --task-border: #bccce5; --task-pill: #d2dff4; }
 .task-tone-green { --task-tint: #edf2d8; --task-border: #d3deb0; --task-pill: #dce8bd; }
+.task-tone-orange { --task-tint: #fff0df; --task-border: #edccaa; --task-pill: #f5d6b3; }
+.task-tone-turquoise { --task-tint: #e4f3ef; --task-border: #b7dcd3; --task-pill: #c4e7de; }
+.task-tone-purple { --task-tint: #f0eafa; --task-border: #d6c6e9; --task-pill: #e0d2f0; }
+.task-tone-gray { --task-tint: #eff0f2; --task-border: #d4d7dc; --task-pill: #e0e2e6; }
+.task-color-picker { position: relative; font-size: 13px; }
+.task-color-picker summary { min-height: 39px; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid #e3d8c6; border-radius: 10px; background: #f3eddf; cursor: pointer; list-style: none; }
+.task-color-picker summary::-webkit-details-marker { display: none; }
+.task-color-picker summary::after { content: "⌄"; color: var(--muted); }
+.task-color-picker summary:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+[data-color-current] { display: flex; align-items: center; gap: 9px; }
+.task-color-dot { display: inline-block; flex: 0 0 13px; width: 13px; height: 13px; border: 1px solid #0002; border-radius: 50%; }
+.task-color-options { position: absolute; z-index: 6; left: 0; right: 0; margin-top: 4px; padding: 4px; max-height: 264px; overflow-y: auto; border: 1px solid var(--line); border-radius: 12px; background: #fffaf5; box-shadow: 0 6px 18px #241c181c; }
+.task-color-option { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 40px; padding: 8px; border: 0; border-radius: 8px; background: transparent; color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
+.task-color-option[aria-pressed="true"] { background: #eee9e1; }
+.task-color-option:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
 .task-row-1 { display: grid; grid-template-columns: auto minmax(0, 1fr) 24px; align-items: start; gap: 7px; margin-bottom: 7px; }
 .task-time { color: var(--ink); font-size: 17px; font-weight: 800; font-variant-numeric: tabular-nums; white-space: nowrap; line-height: 1.25; }
 .check-btn {

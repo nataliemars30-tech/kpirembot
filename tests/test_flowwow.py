@@ -33,6 +33,27 @@ def test_normalize_order_and_api_card():
     assert card["refs"] == ["https://example.com/fw.jpg"]
 
 
+def test_order_photos_keep_all_provider_urls_and_remove_duplicate_references():
+    source = {'id':7, 'price':'1000', 'photoBeforeUrl':'https://example.com/assembled.jpg',
+              'products':[{'name':'Букет','images':['https://example.com/original.jpg?signature=keep',
+                                                  'https://example.com/second.jpg']},
+                          {'name':'Букет 2','images':['https://example.com/second.jpg']}]}
+    saved = flowwow.normalize_order(source)
+    card = flowwow.to_api_order(saved)
+    assert card['refs'] == ['https://example.com/assembled.jpg',
+                            'https://example.com/original.jpg?signature=keep',
+                            'https://example.com/second.jpg']
+    assert saved['photo_url'] == source['photoBeforeUrl']
+    assert source['products'][0]['images'][0] in saved['items_json']
+
+
+def test_legacy_saved_product_photo_is_available_before_next_sync():
+    import json
+    saved = flowwow.normalize_order({'id':7, 'price':'1000'})
+    saved['items_json'] = json.dumps([{'name':'Букет','count':1,'image':'https://example.com/full.jpg'}])
+    assert flowwow.to_api_order(saved)['refs'] == ['https://example.com/full.jpg']
+
+
 @pytest.mark.asyncio
 async def test_fetch_orders_retries_on_423():
     calls = 0

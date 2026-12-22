@@ -877,13 +877,85 @@ async function renderOrders(version, forceRefresh = false) {
   }, {passive: true});
 
   container.querySelectorAll("[data-order]").forEach(elm => elm.onclick = () => openEditOrderModal(elm.dataset.order));
-  container.querySelectorAll("[data-fworder]").forEach(elm => elm.onclick = () => openFlowwowInfo(elm.dataset.fworder));
-  container.querySelectorAll("[data-ref]").forEach(elm => elm.onclick = (e) => {
-    e.stopPropagation();
-    openModal(`
-      <div style="font-weight:700;font-size:14px;margin-bottom:8px;">${esc(elm.dataset.cap)}</div>
-      <img src="${esc(elm.dataset.ref)}" style="width:100%;max-height:60vh;object-fit:contain;border-radius:12px;background:#f6f4f1;" />
-      <div class="modal-actions"><button class="btn-primary" onclick="closeModal()">Закрыть</button></div>`);
+  container.querySelectorAll("[data-fworder]").forEach(elm => elm.onclick = () =>
+    openFlowwowInfo(elm.dataset.fworder, data.orders.find(order => String(order.flowwow_id) === elm.dataset.fworder)));
+  bindOrderPhotos(container);
+}
+
+// Resolve only alternate sizes of the SAME Flowwow asset. Stored URLs, signed
+// query parameters and other providers are never rewritten.
+function orderPhotoSources(source) {
+  const result = [source];
+  try {
+    const url = new URL(source, window.location.href);
+    if (url.protocol !== "https:" || !/(^|\.)flowwow\.com$/i.test(url.hostname)) return result;
+    const size = url.pathname.match(/\/\d{2,4}x\d{2,4}\//);
+    if (!size || !url.pathname.startsWith("/data/")) return result;
+    for (const replacement of ["/", "/1000x1000/", "/1920x1920/"]) {
+      const variant = new URL(url);
+      variant.pathname = url.pathname.replace(size[0], replacement);
+      if (!result.includes(variant.href)) result.push(variant.href);
+    }
+  } catch { /* local/data images retain their exact source */ }
+  return result;
+}
+
+function loadOrderPhoto(source) {
+  return new Promise(resolve => {
+    const image = new Image();
+    let finished = false;
+    const finish = value => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      image.onload = image.onerror = null;
+      resolve(value);
+    };
+    const timer = setTimeout(() => { finish(null); image.src = ""; }, 8000);
+    image.onload = () => finish(image.naturalWidth && image.naturalHeight ?
+      {url:source, width:image.naturalWidth, height:image.naturalHeight} : null);
+    image.onerror = () => finish(null);
+    image.src = source;
+  });
+}
+
+async function openOrderPhoto(source, caption) {
+  const hadModal = document.getElementById("modalBackdrop").classList.contains("open");
+  const previous = document.getElementById("modalSheet").innerHTML;
+  openModal(`<div class="section-title">${esc(caption || "Фото заказа")}</div>
+    <div class="order-photo-view"><img src="${esc(source)}" alt="Фото заказа"></div>
+    <p class="summary-stat-label" data-photo-status role="status">Загружаем доступную полную версию…</p>
+    <div class="modal-actions"><button class="btn-secondary" type="button" data-photo-file hidden>Открыть файл</button>
+      <button class="btn-primary" type="button" data-photo-back>Назад</button></div>`);
+  const sheet = document.getElementById("modalSheet");
+  const image = sheet.querySelector(".order-photo-view img");
+  sheet.querySelector("[data-photo-back]").onclick = () => {
+    if (!hadModal) { closeModal(); return; }
+    openModal(previous); bindOrderPhotos(sheet);
+  };
+  const sources = orderPhotoSources(source);
+  const primary = await Promise.all(sources.slice(0, 2).map(loadOrderPhoto));
+  // When the unresized file exists, avoid downloading more derived sizes.
+  const results = primary[1] ? primary : primary.concat(await Promise.all(sources.slice(2).map(loadOrderPhoto)));
+  if (sheet.querySelector(".order-photo-view img") !== image || !document.getElementById("modalBackdrop").classList.contains("open")) return;
+  const best = results.filter(Boolean).sort((a,b) => b.width*b.height - a.width*a.height)[0];
+  const status = sheet.querySelector("[data-photo-status]");
+  if (!best) { status.textContent = "Фото не загрузилось. Вернитесь назад и попробуйте ещё раз."; return; }
+  image.src = best.url;
+  status.textContent = `${best.width} × ${best.height} · без дополнительного сжатия` +
+    (Math.max(best.width, best.height) < 800 ? ". Источник передал небольшое фото." : "");
+  const button = sheet.querySelector("[data-photo-file]");
+  const target = new URL(best.url, window.location.href);
+  if (["https:", "http:"].includes(target.protocol)) {
+    button.hidden = false;
+    button.onclick = () => tg?.openLink ? tg.openLink(target.href) : window.open(target.href, "_blank", "noopener,noreferrer");
+  }
+}
+
+function bindOrderPhotos(root) {
+  root.querySelectorAll("[data-ref]").forEach(element => element.onclick = event => {
+    event.stopPropagation();
+    openOrderPhoto(element.dataset.ref, element.dataset.cap);
   });
 }
 
@@ -1000,6 +1072,7 @@ function openFlowwowInfo(id, order = null) {
     ${order ? flowwowCardHtml(order) : ""}
     <p class="summary-stat-label">Статус и состав синхронизируются из Flowwow автоматически. Изменения вносятся в кабинете Flowwow.</p>
     <div class="modal-actions"><button class="btn-primary" onclick="closeModal()">Закрыть</button></div>`);
+  bindOrderPhotos(document.getElementById("modalSheet"));
 }
 
 function openBalanceModal(id) {
@@ -1125,7 +1198,7 @@ async function renderCalendar(version) {
       render();
     });
     updateCalendarNow();
-    container.querySelectorAll("[data-orderid]").forEach(elm => elm.onclick = () => String(elm.dataset.orderid).startsWith("fw-") ? openFlowwowInfo(String(elm.dataset.orderid).slice(3)) : openEditOrderModal(elm.dataset.orderid));
+    container.querySelectorAll("[data-orderid]").forEach(elm => elm.onclick = () => String(elm.dataset.orderid).startsWith("fw-") ? openFlowwowInfo(String(elm.dataset.orderid).slice(3), odata.orders.find(order => String(order.id) === elm.dataset.orderid)) : openEditOrderModal(elm.dataset.orderid));
     container.querySelectorAll("[data-taskid]").forEach(elm => elm.onclick = () => openTaskModal(elm.dataset.taskid));
     return;
   }

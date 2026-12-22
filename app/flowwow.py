@@ -80,6 +80,7 @@ def normalize_order(raw: dict) -> dict:
         "count": p.get("count", 1),
         "price": float(p.get("price") or 0) * (1 - float(p.get("discount") or 0) / 100),
         "image": (p.get("images") or [None])[0],
+        "images": [url for url in (p.get("images") or []) if isinstance(url, str)],
     } for p in (raw.get("products") or [])]
     return {
         "id": int(raw["id"]),
@@ -348,6 +349,13 @@ async def sync_flowwow_orders(days_back: int = 2, days_ahead: int = 14) -> int:
 def to_api_order(row: dict) -> dict:
     items = json.loads(row.get("items_json") or "[]")
     photos = [row["photo_url"]] if row.get("photo_url") else []
+    # Keep provider URLs intact: the viewer resolves a larger copy on demand.
+    # Product references used to be discarded completely, leaving only the
+    # usually small pre-delivery photo.
+    for item in items:
+        for url in item.get("images") or [item.get("image")]:
+            if isinstance(url, str) and url and url not in photos:
+                photos.append(url)
     composition = ", ".join(f"{p['name']} ×{p['count']}" for p in items)
     return {
         "id": f"fw-{row['id']}",

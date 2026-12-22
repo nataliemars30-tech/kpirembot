@@ -54,7 +54,9 @@ async def move(task_id, *, approved, expected_date, employee_id, request_require
             if task.get("template_id"):
                 existing = await conn.fetchval(
                     "SELECT id FROM tasks WHERE template_id=$1 AND date=$2 AND id<>$3 AND NOT rollover_missed "
-                    "AND status <> 'cancelled' LIMIT 1", task.get("template_id"), target.isoformat(), task_id)
+                    "AND status <> 'cancelled' "
+                    "AND ($4='' OR COALESCE(NULLIF(recurrence_slot,''),scheduled_time,'')=$4) LIMIT 1",
+                    task.get("template_id"), target.isoformat(), task_id, task.get('recurrence_slot') or '')
                 if existing:
                     await conn.execute(
                         "UPDATE tasks SET assigned_to=COALESCE($2, assigned_to), "
@@ -66,6 +68,10 @@ async def move(task_id, *, approved, expected_date, employee_id, request_require
                         WHERE id=$1
                     """, task_id)
                     return True
+            if task.get('template_id') and task.get('recurrence_slot'):
+                await conn.execute("""
+                    INSERT INTO deleted_task_slots(template_id,date,slot) VALUES($1,$2,$3) ON CONFLICT DO NOTHING
+                """, task['template_id'], task['date'], task['recurrence_slot'])
             await conn.execute("""
                 UPDATE tasks SET date=$2,assigned_to=$3, first_transfer_from=COALESCE(first_transfer_from,date),sent_at=NULL,ack_at=NULL,snoozed_until=NULL,status='pending'
                 WHERE id=$1
@@ -74,7 +80,9 @@ async def move(task_id, *, approved, expected_date, employee_id, request_require
             if task.get("template_id"):
                 existing = await conn.fetchval(
                     "SELECT id FROM tasks WHERE template_id=$1 AND date=$2 AND NOT rollover_missed "
-                    "AND status <> 'cancelled' LIMIT 1", task.get("template_id"), target.isoformat())
+                    "AND status <> 'cancelled' "
+                    "AND ($3='' OR COALESCE(NULLIF(recurrence_slot,''),scheduled_time,'')=$3) LIMIT 1",
+                    task.get("template_id"), target.isoformat(), task.get('recurrence_slot') or '')
                 if existing:
                     await conn.execute(
                         "UPDATE tasks SET carried=COALESCE(carried,0)+1 WHERE id=$1", existing)
@@ -88,11 +96,11 @@ async def move(task_id, *, approved, expected_date, employee_id, request_require
                 INSERT INTO tasks (
                     type,assigned_to,date,scheduled_time,title,created_by,difficulty,mandatory,require_photo,
                     kind,category,points,assign_mode,duration_min,visibility,carried,reminder_minutes,
-                    attachment_id,urgency,card_color,duration_scored,comment,rollover_from,status
+                    attachment_id,urgency,card_color,duration_scored,comment,rollover_from,status,template_id,recurrence_slot
                 )
                 SELECT type,$2,$3,scheduled_time,title,created_by,difficulty,mandatory,require_photo,
                     kind,category,points,assign_mode,duration_min,visibility,COALESCE(carried,0)+1,reminder_minutes,
-                    attachment_id,urgency,card_color,duration_scored,comment,id,'pending'
+                    attachment_id,urgency,card_color,duration_scored,comment,id,'pending',template_id,recurrence_slot
                 FROM tasks WHERE id=$1 ON CONFLICT (rollover_from) DO NOTHING
             """, task_id, recipient, target.isoformat())
             await conn.execute("""

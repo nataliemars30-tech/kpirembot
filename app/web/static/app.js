@@ -1161,12 +1161,12 @@ async function calendarMonthSection(month, calendarPerson, shiftStaff) {
         const off = shiftStaff && !(data.shift_days[dstr] || []).includes(calendarPerson);
         const dayTasks = (data.days[dstr] || []).filter(calendarTaskVisible);
         const dayOrders = ordersByDay[dstr] || [];
-        const score = dayTasks.length + dayOrders.length * 2;
+        const score = dayTasks.filter(task => calendarSequenceVisible(task)).length + dayOrders.length * 2;
         const load = score >= 4 ? "high" : score >= 2 ? "mid" : "low";
         const pills = [];
-        dayOrders.forEach(o => pills.push(`<div class="cal-pill ${o.type === "wedding" ? "wedding-pill" : "regular-order-pill"}">${esc(o.source === "flowwow" ? "FW · " : o.type === "wedding" ? "Свад. " : "") + (o.last_name || o.client?.trim().split(/\s+/).pop() || "Заказ")}</div>`));
-        dayTasks.filter(t => !t.done).slice(0, 3).forEach(t => {
-          pills.push(`<div class="cal-pill task-tone-${taskCardColor(t)} ${t.future_occurrence ? "future-occurrence" : ""}" data-calendar-task="${t.id}" title="${esc(t.title)}">${esc(t.title.split(" · ", 1)[0])}</div>`);
+        dayOrders.forEach(o => pills.push(`<div data-calendar-item class="cal-pill ${o.type === "wedding" ? "wedding-pill" : "regular-order-pill"}">${esc(o.source === "flowwow" ? "FW · " : o.type === "wedding" ? "Свад. " : "") + (o.last_name || o.client?.trim().split(/\s+/).pop() || "Заказ")}</div>`));
+        dayTasks.filter(t => !t.done).forEach(t => {
+          pills.push(`<div data-calendar-item ${calendarSequenceAttributes(t)} class="cal-pill task-tone-${taskCardColor(t)} ${t.future_occurrence && !t.recurrence_times?.length ? "future-occurrence" : ""}" data-calendar-task="${t.id}" title="${esc(t.title)}">${esc(t.title.split(" · ", 1)[0])}</div>`);
         });
         return `
           <button type="button" class="cal-cell ${off ? "off-shift" : ""} ${""}" data-calday="${dstr}"
@@ -1175,7 +1175,7 @@ async function calendarMonthSection(month, calendarPerson, shiftStaff) {
               <span class="load-dot load-${load}"></span>
               <span class="cal-day-num ${dstr === ME.today ? "today-circle" : ""}">${d}</span>
             </div>
-            ${pills.slice(0, 3).join("")}
+            ${pills.join("")}
           </button>`;
       }).join("")}
     </div></section>`;
@@ -1195,6 +1195,7 @@ async function renderScrollingCalendar(version, person, shiftStaff) {
     <div class="calendar-scroll" id="calendarScroll">${sections.join("")}</div>
     <div id="calendarSelectedEvents"></div>`;
   const scroll = container.querySelector("#calendarScroll");
+  updateCalendarSequence();
   const target = scroll.querySelector(`[data-calday="${state.calendarDay}"]`);
   if(target) scroll.scrollTop = target.getBoundingClientRect().top-scroll.getBoundingClientRect().top+scroll.scrollTop-scroll.clientHeight/2+target.clientHeight/2;
   let loading = false;
@@ -1211,6 +1212,7 @@ async function renderScrollingCalendar(version, person, shiftStaff) {
       if(version !== state.viewVersion || !scroll.isConnected) return;
       const height = scroll.scrollHeight, top = scroll.scrollTop;
       scroll.insertAdjacentHTML(before ? "afterbegin" : "beforeend",html);
+      updateCalendarSequence();
       if(before) scroll.scrollTop = top + scroll.scrollHeight-height;
     } catch(error) { showActionError(error); }
     finally { loading = false; }
@@ -1235,6 +1237,33 @@ async function renderScrollingCalendar(version, person, shiftStaff) {
 
 function calendarTaskVisible(task) {
   return matchesTaskRole(task) && !(task.template_id && task.done);
+}
+
+function calendarSequenceVisible(task, now = new Date()) {
+  if (!(task.recurrence_times?.length > 1) || !task.future_occurrence) return true;
+  const day = new Intl.DateTimeFormat("sv-SE", {timeZone:"Europe/Moscow", year:"numeric", month:"2-digit", day:"2-digit"}).format(now);
+  const clock = now.toLocaleTimeString("ru-RU", {timeZone:"Europe/Moscow", hour:"2-digit", minute:"2-digit"});
+  return task.date < day || (task.date === day && !!task.scheduled_time && task.scheduled_time <= clock);
+}
+
+function calendarSequenceAttributes(task) {
+  if (!(task.recurrence_times?.length > 1)) return "";
+  return `data-sequence-date="${esc(task.date)}" data-sequence-time="${esc(task.scheduled_time)}" data-sequence-first="${!task.future_occurrence}" ${calendarSequenceVisible(task) ? "" : "hidden"}`;
+}
+
+function updateCalendarSequence() {
+  document.querySelectorAll("[data-sequence-date]").forEach(element => {
+    element.hidden = !calendarSequenceVisible({recurrence_times:[1,2], date:element.dataset.sequenceDate,
+      scheduled_time:element.dataset.sequenceTime, future_occurrence:element.dataset.sequenceFirst !== "true"});
+  });
+  document.querySelectorAll(".cal-cell[data-calday]").forEach(cell => {
+    let visible = 0;
+    cell.querySelectorAll("[data-calendar-item]").forEach(item => {
+      const eligible = !item.dataset.sequenceDate || !item.hidden;
+      item.hidden = !eligible || visible >= 3;
+      if (eligible) visible++;
+    });
+  });
 }
 
 function calendarNavigation(label) {
@@ -1286,14 +1315,15 @@ function renderDayEventsList(ds, monthData, ordersByDay, timeline = false) {
   (monthData.days[ds] || []).filter(calendarTaskVisible).forEach(task => items.push({
     kind:"task", id:task.id, time:task.scheduled_time, title:task.title,
     subtitle:task.mandatory && !task.done ? "БАЗА" : "", done:task.done, tone:taskCardColor(task),
-    future:task.future_occurrence,
+    future:task.future_occurrence && !task.recurrence_times?.length,
+    sequence:calendarSequenceAttributes(task),
   }));
   items.sort((a, b) => Number(a.done) - Number(b.done) || (a.time || "99:99").localeCompare(b.time || "99:99"));
   if (!items.length && !(timeline && ds === ME.today)) return '<div class="empty-state">Событий нет</div>';
   return `<div class="${timeline ? "calendar-time-axis" : "calendar-event-list"}" data-event-day="${esc(ds)}">
     ${items.map(item => `
       <button type="button" class="week-row ${item.kind === "order" ? (item.wedding ? "is-order wedding-order" : "is-order regular-order") : `task-tone-${item.tone}`} ${item.done ? "is-done" : ""} ${item.future ? "future-occurrence" : ""}"
-        data-event-time="${esc(item.time || "")}" data-${item.kind}id="${item.id}">
+        ${item.sequence || ""} data-event-time="${esc(item.time || "")}" data-${item.kind}id="${item.id}">
         <time class="week-time">${esc(item.time || (item.kind === "task" ? "днём" : "—"))}</time>
         ${item.photo ? `<img class="calendar-order-photo" src="${esc(item.photo)}" alt="" loading="lazy">` : ""}
         <span class="calendar-event-description">${esc(item.title)}
@@ -1303,6 +1333,7 @@ function renderDayEventsList(ds, monthData, ordersByDay, timeline = false) {
 }
 
 function updateCalendarNow() {
+  updateCalendarSequence();
   const now = new Date();
   const day = new Intl.DateTimeFormat("sv-SE", {timeZone:"Europe/Moscow", year:"numeric", month:"2-digit", day:"2-digit"}).format(now);
   const axis = document.querySelector(`.calendar-time-axis[data-event-day="${day}"]`);
@@ -1592,6 +1623,7 @@ function openTaskModal(id) {
     <div class="field"><label for="edTRepeat">Повтор</label><select id="edTRepeat">
       ${t.template_id ? '<option value="keep" selected>Сохранить текущий повтор</option>' : ""}
       <option value="">Без повтора</option><option value="daily">Каждый день</option>
+      <option value="daily_multi">Несколько раз в день</option>
       <option value="weekdays">По дням недели</option>
       <option value="monthdays">По числам месяца</option>
       <option value="interval">Каждые N дней</option>
@@ -1625,7 +1657,7 @@ function openTaskModal(id) {
       <button class="btn-primary" onclick="saveTaskEdit(${t.id}, ${t.reminder_minutes !== null})">Сохранить</button>
     </div>`);
     document.getElementById("deleteTaskButton").onclick = () => confirmTaskDeletion(t);
-    bindRepeatToggle("edT");
+    bindRepeatToggle("edT", t.recurrence_times || []);
     bindNoTimeToggle("edT", t.scheduled_time);
   };
   if (t) return build();
@@ -1896,7 +1928,27 @@ function repeatExtraFields(prefix) {
         <input id="${prefix}Monthdays" type="text" placeholder="Например: 1,15"></div>
     </div>
     <div class="field" id="${prefix}IntervalField" hidden><label for="${prefix}Interval">Каждые сколько дней</label>
-      <input id="${prefix}Interval" type="number" min="1" max="365" value="2"></div>`;
+      <input id="${prefix}Interval" type="number" min="1" max="365" value="2"></div>
+    <div class="field" id="${prefix}TimesField" hidden><label>Время каждой проверки</label>
+      <div id="${prefix}Times" class="repeat-times"></div>
+      <button type="button" class="btn-secondary" data-add-repeat onclick="addRepeatTime('${prefix}')">+ Время</button>
+      <small>Каждая проверка выполняется и учитывается отдельно. В календаре видна ближайшая; просроченные остаются видны.</small>
+    </div>`;
+}
+
+function addRepeatTime(prefix, clock = "") {
+  const list = document.getElementById(prefix + "Times");
+  if (list.children.length >= 6) return;
+  const row = document.createElement("div");
+  row.className = "repeat-time-row";
+  row.innerHTML = `<input type="time" aria-label="Время проверки" value="${esc(clock)}"><button type="button" class="btn-secondary" aria-label="Убрать время проверки">×</button>`;
+  const sync = () => {
+    list.querySelectorAll("button").forEach(button => button.disabled = list.children.length <= 2);
+    list.parentElement.querySelector("[data-add-repeat]").disabled = list.children.length >= 6;
+  };
+  row.querySelector("button").onclick = () => { if (list.children.length > 2) row.remove(); sync(); };
+  list.append(row);
+  sync();
 }
 
 function noTimeToggle(prefix, clock) {
@@ -1913,9 +1965,21 @@ function bindNoTimeToggle(prefix, clock) {
   update();
 }
 
-function bindRepeatToggle(prefix) {
+function bindRepeatToggle(prefix, existingTimes = []) {
   const select = document.getElementById(prefix + "Repeat");
+  const clock = document.getElementById(prefix + "Time");
+  const times = existingTimes.length > 1 ? existingTimes : [clock.value || "11:15", clock.value === "20:00" ? "11:15" : "20:00"];
+  times.forEach(time => addRepeatTime(prefix, time));
+  if (existingTimes.length > 1 && select.value === "keep") select.value = "daily_multi";
   const update = () => {
+    document.getElementById(prefix + "TimesField").hidden = select.value !== "daily_multi";
+    clock.closest(".field")?.classList.toggle("hidden", select.value === "daily_multi");
+    document.getElementById(prefix + "NoTime").closest("label")?.classList.toggle("hidden", select.value === "daily_multi");
+    if (select.value === "daily_multi") {
+      document.getElementById(prefix + "NoTime").checked = false;
+      clock.disabled = false;
+      if (!clock.value) clock.value = times[0];
+    }
     document.getElementById(prefix + "IntervalField").hidden = select.value !== "interval";
     document.getElementById(prefix + "WeekdaysField").hidden = select.value !== "weekdays";
     document.getElementById(prefix + "MonthdaysField").hidden = select.value !== "monthdays";
@@ -1926,7 +1990,13 @@ function bindRepeatToggle(prefix) {
 
 function readRepeatConfig(prefix, repeat) {
   if (!repeat || repeat === "keep") return null;
-  const cfg = { type: repeat };
+  const cfg = { type: repeat === "daily_multi" ? "daily" : repeat };
+  if (repeat === "daily_multi") {
+    const times = [...document.querySelectorAll(`#${prefix}Times input`)].map(input => input.value);
+    if (times.length < 2 || times.length > 6 || times.some(time => !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) || new Set(times).size !== times.length)
+      throw new Error("Укажите разное время каждой проверки (от 2 до 6 за день).");
+    cfg.times = times.sort();
+  }
   if (repeat === "interval") cfg.days = Number(document.getElementById(prefix + "Interval").value);
   if (repeat === "weekdays") {
     const names = { "пн": 0, "вт": 1, "ср": 2, "чт": 3, "пт": 4, "сб": 5, "вс": 6 };
@@ -1982,6 +2052,7 @@ function openNewTaskModal(ds) {
     <div class="field"><label for="nwTRepeat">Повтор</label><select id="nwTRepeat">
       <option value="">Без повтора</option>
       <option value="daily">Каждый день</option>
+      <option value="daily_multi">Несколько раз в день</option>
       <option value="weekdays">По дням недели</option>
       <option value="monthdays">По числам месяца</option>
       <option value="interval">Каждые N дней</option>

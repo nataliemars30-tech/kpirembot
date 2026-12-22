@@ -304,6 +304,42 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(create_mock.await_args.args[3], "")
 
+    async def test_create_and_edit_multiple_checks_preserve_slots(self):
+        from datetime import date
+        self.actor = 103
+        template = {'id':9,'config':'{"times":["11:15","20:00"]}'}
+        with patch.object(api.db,'create_template',AsyncMock(return_value=9)) as create, \
+             patch.object(api.db,'get_template',AsyncMock(return_value=template)), \
+             patch.object(api,'ensure_recurring_range',AsyncMock(return_value=[41,42])) as generate:
+            result = await self.client.post('/api/tasks',json={'title':'ТОП-18','date':DAY,
+                'scheduled_time':'11:15','mandatory':True,'require_photo':True,
+                'recurrence':{'type':'daily','times':['20:00','11:15']}})
+            self.assertEqual(result.status_code,200,result.text)
+            self.assertEqual(create.await_args.args[3]['times'],['11:15','20:00'])
+            self.assertEqual(create.await_args.args[4],'11:15')
+            self.assertTrue(create.await_args.kwargs['mandatory'])
+            self.assertEqual(result.json()['created'],[41,42])
+        self.actor = 101
+        self.task.update(template_id=9,recurrence_slot='20:00',scheduled_time='20:00',require_photo=1,
+                         recurrence_config='{"times":["11:15","20:00"]}')
+        with patch.object(api.db,'revise_template_schedule',AsyncMock()) as revise, \
+             patch.object(api.db,'get_template',AsyncMock(return_value=template)), \
+             patch.object(api,'ensure_recurring_range',AsyncMock(return_value=[42])) as generate, \
+             patch.object(api,'today',return_value=DAY):
+            result = await self.client.put('/api/tasks/17',json={'recurrence':{'type':'daily','times':['11:15','21:00']}})
+            self.assertEqual(result.status_code,200,result.text)
+            api.db.update_task.assert_awaited_with(17,scheduled_time='21:00',recurrence_slot='21:00')
+            self.assertEqual(revise.await_args.kwargs['scheduled_time'],'11:15')
+            self.assertEqual(generate.await_args.args[1],date.fromisoformat(DAY))
+
+    async def test_duplicate_check_times_do_not_change_task(self):
+        for times in (['11:15','11:15'],['24:00','20:00'],[],['11:15']):
+            with self.subTest(times=times):
+                api.db.update_task.reset_mock()
+                result = await self.client.put('/api/tasks/17',json={'recurrence':{'type':'daily','times':times}})
+                self.assertEqual(result.status_code,400,result.text)
+                api.db.update_task.assert_not_awaited()
+
     async def test_task_palette_can_be_saved_without_changing_edit_permissions(self):
         colors = (*api.TASK_CARD_COLORS, None)
         with patch.object(api.db, 'create_custom_task', AsyncMock(return_value=41)), \

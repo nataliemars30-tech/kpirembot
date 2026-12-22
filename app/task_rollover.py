@@ -47,7 +47,9 @@ async def roll_unfinished_tasks(current: date) -> int:
                 if task.get("template_id"):
                     existing_id = await conn.fetchval(
                         "SELECT id FROM tasks WHERE template_id=$1 AND date=$2 AND NOT rollover_missed "
-                        "AND status <> 'cancelled' LIMIT 1", task.get("template_id"), next_day)
+                        "AND status <> 'cancelled' "
+                        "AND ($3='' OR COALESCE(NULLIF(recurrence_slot,''),scheduled_time,'')=$3) LIMIT 1",
+                        task.get("template_id"), next_day, task.get('recurrence_slot') or '')
                     if existing_id:
                         await conn.execute(
                             "UPDATE tasks SET carried=COALESCE(carried,0)+1 WHERE id=$1", existing_id)
@@ -56,11 +58,11 @@ async def roll_unfinished_tasks(current: date) -> int:
                     INSERT INTO tasks (
                         type,assigned_to,date,scheduled_time,title,created_by,difficulty,mandatory,require_photo,
                         kind,category,points,assign_mode,duration_min,visibility,carried,reminder_minutes,
-                        attachment_id,urgency,card_color,duration_scored,comment,rollover_from,status
+                        attachment_id,urgency,card_color,duration_scored,comment,rollover_from,status,template_id,recurrence_slot
                     )
                     SELECT type,$2,$3,scheduled_time,title,created_by,difficulty,mandatory,require_photo,
                         kind,category,points,assign_mode,duration_min,visibility,COALESCE(carried,0)+1,reminder_minutes,
-                        attachment_id,urgency,card_color,duration_scored,comment,id,'pending'
+                        attachment_id,urgency,card_color,duration_scored,comment,id,'pending',template_id,recurrence_slot
                     FROM tasks WHERE id=$1 ON CONFLICT (rollover_from) DO NOTHING
                 """, task["id"], assignee, next_day)
                 await conn.execute("""

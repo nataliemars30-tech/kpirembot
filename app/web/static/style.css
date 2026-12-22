@@ -278,6 +278,12 @@ body {
 #taskReportFilename { display: block; overflow-wrap: anywhere; }
 
 .hidden { display: none !important; }
+[data-sequence-date][hidden], [data-calendar-item][hidden] { display: none !important; }
+.repeat-times { display: grid; gap: 8px; margin-bottom: 8px; }
+.repeat-time-row { display: flex; align-items: center; gap: 8px; }
+.repeat-time-row input { flex: 1; }
+.repeat-time-row button { min-width: 40px; min-height: 40px; }
+.repeat-times + button + small { display: block; margin-top: 8px; color: var(--muted); font-size: 12px; line-height: 1.4; }
 
 .test-workspace-label { color: var(--u-imp-fg); font-size: 12px; font-weight: 700; }
 .field input[type="checkbox"] { width: auto; margin: 0 4px 0 0; vertical-align: middle; }

@@ -10,6 +10,19 @@ log = logging.getLogger(__name__)
 WEEKDAY_NAMES = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
 
 
+def repeat_times(value):
+    """Validate explicitly supplied occurrence times without guessing a clock."""
+    if not isinstance(value, list) or not 2 <= len(value) <= 6:
+        raise ValueError("Укажите от 2 до 6 проверок за день")
+    if any(not isinstance(clock, str) or len(clock) != 5 or clock[2] != ':'
+           or not clock[:2].isdigit() or not clock[3:].isdigit()
+           or not 0 <= int(clock[:2]) < 24 or not 0 <= int(clock[3:]) < 60 for clock in value):
+        raise ValueError("Укажите время каждой проверки в формате ЧЧ:ММ")
+    if len(set(value)) != len(value):
+        raise ValueError("Время проверок не должно повторяться")
+    return sorted(value)
+
+
 def describe_template(t: dict) -> str:
     """Человекочитаемое описание расписания шаблона."""
     try:
@@ -29,7 +42,8 @@ def describe_template(t: dict) -> str:
         sched = f"дни недели: {days}"
     else:
         sched = kind
-    return f"{sched} · в {t.get('scheduled_time', '12:00')} · {t.get('points', 1)} б."
+    clocks = ', '.join(cfg['times']) if cfg.get('times') else t.get('scheduled_time', '12:00')
+    return f"{sched} · в {clocks} · {t.get('points', 1)} б."
 
 
 def _matches(t: dict, day: _date) -> bool:
@@ -70,12 +84,34 @@ async def _pick_assignee(t: dict, date_str: str) -> int | None:
     return scheduled[0]["id"] if scheduled else None
 
 
-async def generate_occurrence(template: dict, day: _date) -> int | None:
+async def generate_occurrences(template: dict, day: _date) -> list[int]:
     ds = day.isoformat()
-    if not _matches(template, day) or await db.has_task_for_template(template["id"], ds):
-        return None
+    if not _matches(template, day):
+        return []
+    cfg = json.loads(template.get('config') or '{}')
+    slots = repeat_times(cfg['times']) if 'times' in cfg else [None]
+    missing = []
+    for slot in slots:
+        exists = (await db.has_task_for_template(template['id'], ds, slot) if slot is not None
+                  else await db.has_task_for_template(template['id'], ds))
+        if not exists:
+            missing.append(slot)
+    if not missing:
+        return []
     assignee = await _pick_assignee(template, ds)
-    return await db.create_task_instance(template, ds, assignee) if assignee else None
+    if not assignee:
+        return []
+    created = []
+    for slot in missing:
+        occurrence = dict(template, scheduled_time=slot, _occurrence_slot=slot) if slot is not None else template
+        if task_id := await db.create_task_instance(occurrence, ds, assignee):
+            created.append(task_id)
+    return created
+
+
+async def generate_occurrence(template: dict, day: _date) -> int | None:
+    created = await generate_occurrences(template, day)
+    return created[0] if created else None
 
 
 async def generate_for_date(date_str: str) -> int:
@@ -84,10 +120,11 @@ async def generate_for_date(date_str: str) -> int:
     day = _date.fromisoformat(date_str)
     for template in await db.get_templates(active_only=True):
         try:
-            if await generate_occurrence(template, day):
+            instances = await generate_occurrences(template, day)
+            if instances:
                 if not json.loads(template.get("config") or "{}").get("start_date"):
                     await db.update_template(template["id"], last_run_date=date_str)
-                created += 1
+                created += len(instances)
         except Exception:
             log.exception("Could not generate template %s", template["id"])
     return created
@@ -96,6 +133,5 @@ async def generate_for_date(date_str: str) -> int:
 async def ensure_recurring_range(template: dict, start: _date, length: int) -> list[int]:
     created = []
     for offset in range(length):
-        if task_id := await generate_occurrence(template, start + timedelta(days=offset)):
-            created.append(task_id)
+        created.extend(await generate_occurrences(template, start + timedelta(days=offset)))
     return created

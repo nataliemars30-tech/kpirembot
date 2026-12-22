@@ -277,6 +277,8 @@ async def init_db():
             "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS category TEXT",
             "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS points INTEGER DEFAULT 0",
             "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS template_id INTEGER",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS recurrence_slot TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS rollover_missed BOOLEAN NOT NULL DEFAULT false",
             "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS assign_mode TEXT DEFAULT 'fixed'",
             "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS duration_min INTEGER DEFAULT 30",
             "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS visibility TEXT DEFAULT 'all'",
@@ -287,6 +289,12 @@ async def init_db():
             await conn.execute(sql)
 
         await conn.execute("""
+            CREATE TABLE IF NOT EXISTS deleted_task_slots (
+                template_id INTEGER NOT NULL REFERENCES task_templates(id) ON DELETE CASCADE,
+                date TEXT NOT NULL, slot TEXT NOT NULL,
+                PRIMARY KEY(template_id,date,slot)
+            );
+            CREATE INDEX IF NOT EXISTS idx_tasks_template_slot ON tasks(template_id,date,recurrence_slot);
             ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reminder_minutes INTEGER[];
             ALTER TABLE tasks ADD COLUMN IF NOT EXISTS comment TEXT;
             ALTER TABLE tasks ADD COLUMN IF NOT EXISTS attachment_id UUID;
@@ -712,19 +720,26 @@ async def delete_task(task_id: int, following: bool = False) -> bool:
     async with pool().acquire() as conn, conn.transaction():
         if following:
             task = await conn.fetchrow(
-                "SELECT template_id, date FROM tasks WHERE id=$1 AND NOT rollover_missed", task_id)
+                "SELECT template_id, date, scheduled_time FROM tasks WHERE id=$1 AND NOT rollover_missed", task_id)
             if task is None or task["template_id"] is None:
                 return False
             await conn.execute("UPDATE task_templates SET active=0 WHERE id=$1", task["template_id"])
             await conn.execute(
-                "DELETE FROM tasks WHERE template_id=$1 AND date >= $2",
-                task["template_id"], task["date"])
+                "DELETE FROM tasks WHERE template_id=$1 AND (date > $2 OR "
+                "(date=$2 AND (scheduled_time,id) >= ($3,$4)))",
+                task["template_id"], task["date"], task["scheduled_time"], task_id)
             return True
         task = await conn.fetchrow(
-            "DELETE FROM tasks WHERE id = $1 AND NOT rollover_missed RETURNING template_id, date", task_id)
+            "DELETE FROM tasks WHERE id = $1 AND NOT rollover_missed RETURNING template_id, date, recurrence_slot", task_id)
         if task is None:
             return False
         if task["template_id"]:
+            if task.get('recurrence_slot'):
+                await conn.execute("""
+                    INSERT INTO deleted_task_slots(template_id,date,slot) VALUES($1,$2,$3)
+                    ON CONFLICT DO NOTHING
+                """, task['template_id'], task['date'], task['recurrence_slot'])
+                return True
             await conn.execute("""
                 INSERT INTO deleted_task_occurrences (template_id, date)
                 SELECT id, $2 FROM task_templates WHERE id = $1
@@ -759,8 +774,9 @@ async def move_task_approved(task_id: int, new_date: str, new_time: str | None =
         if task["template_id"]:
             existing = await conn.fetchrow(
                 "SELECT id, carried FROM tasks WHERE template_id=$1 AND date=$2 AND id<>$3 "
-                "AND NOT rollover_missed AND status <> 'cancelled'",
-                task["template_id"], new_date, task_id)
+                "AND NOT rollover_missed AND status <> 'cancelled' "
+                "AND ($4='' OR COALESCE(NULLIF(recurrence_slot,''),scheduled_time,'')=$4)",
+                task["template_id"], new_date, task_id, task.get('recurrence_slot') or '')
             if existing:
                 await conn.execute("""
                     UPDATE tasks SET assigned_to=COALESCE($2, assigned_to),
@@ -774,6 +790,10 @@ async def move_task_approved(task_id: int, new_date: str, new_time: str | None =
                     WHERE id=$1
                 """, task_id)
                 return {"merged_into": existing["id"]}
+        if task.get('template_id') and task.get('recurrence_slot'):
+            await conn.execute("""
+                INSERT INTO deleted_task_slots(template_id,date,slot) VALUES($1,$2,$3) ON CONFLICT DO NOTHING
+            """, task['template_id'], task['date'], task['recurrence_slot'])
         await conn.execute("""
             UPDATE tasks SET date=$2, assigned_to=COALESCE($3, assigned_to),
                 scheduled_time=COALESCE($4, scheduled_time),
@@ -1206,27 +1226,34 @@ async def update_template(template_id: int, **kwargs):
             *kwargs.values(), template_id)
 
 
-async def revise_template_schedule(template_id: int, from_day: str, **fields):
+async def revise_template_schedule(template_id: int, from_day: str, *, current_task_id=None, **fields):
     async with pool().acquire() as conn, conn.transaction():
         await conn.fetchval("SELECT id FROM task_templates WHERE id=$1 FOR UPDATE", template_id)
         sets = ", ".join(f"{key} = ${index}" for index, key in enumerate(fields, 1))
         await conn.execute(f"UPDATE task_templates SET {sets} WHERE id=${len(fields)+1}",
                            *fields.values(), template_id)
         await conn.execute("""
-            DELETE FROM tasks WHERE template_id=$1 AND date>$2 AND status='pending'
-              AND sent_at IS NULL AND rollover_from IS NULL AND COALESCE(carried,0)=0
+            DELETE FROM tasks WHERE template_id=$1 AND (date>$2 OR
+              (date=$2 AND recurrence_slot<>'' AND id<>$3 AND
+                (date>to_char(now() AT TIME ZONE 'Europe/Moscow','YYYY-MM-DD') OR
+                 scheduled_time>to_char(now() AT TIME ZONE 'Europe/Moscow','HH24:MI')))) AND status='pending'
+              AND sent_at IS NULL AND ack_at IS NULL AND rollover_from IS NULL AND first_transfer_from IS NULL AND COALESCE(carried,0)=0
               AND NOT EXISTS (SELECT 1 FROM task_reminder_delivery d WHERE d.task_id=tasks.id)
-        """, template_id, from_day)
+        """, template_id, from_day, current_task_id)
 
 
-async def has_task_for_template(template_id: int, date_str: str) -> bool:
+async def has_task_for_template(template_id: int, date_str: str, slot: str | None = None) -> bool:
     async with pool().acquire() as conn:
         return await conn.fetchval(
             """SELECT 1 FROM tasks WHERE template_id = $1 AND date = $2
+                 AND ($3::text IS NULL OR COALESCE(NULLIF(recurrence_slot,''),scheduled_time,'')=$3)
                UNION ALL
                SELECT 1 FROM deleted_task_occurrences WHERE template_id = $1 AND date = $2
+               UNION ALL
+               SELECT 1 FROM deleted_task_slots WHERE template_id=$1 AND date=$2
+                 AND ($3::text IS NULL OR slot=$3)
                LIMIT 1""",
-            template_id, date_str) is not None
+            template_id, date_str, slot) is not None
 
 
 async def create_task_instance(template: dict, date_str: str, assignee_id: int) -> int | None:
@@ -1244,10 +1271,13 @@ async def create_task_instance(template: dict, date_str: str, assignee_id: int) 
         return await conn.fetchval("""
             INSERT INTO tasks (type, kind, title, category, assigned_to, date, scheduled_time,
                 status, points, template_id, assign_mode, require_photo, mandatory, created_by,
-                duration_min, visibility, difficulty, reminder_minutes, attachment_id, urgency, card_color, duration_scored, comment)
-            SELECT $1,$1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21
-            WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE template_id = $8 AND date = $5)
+                duration_min, visibility, difficulty, reminder_minutes, attachment_id, urgency, card_color, duration_scored, comment,recurrence_slot)
+            SELECT $1,$1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,COALESCE($22,'')
+            WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE template_id = $8 AND date = $5
+                AND ($22::text IS NULL OR COALESCE(NULLIF(recurrence_slot,''),scheduled_time,'')=$22))
               AND NOT EXISTS (SELECT 1 FROM deleted_task_occurrences WHERE template_id = $8 AND date = $5)
+              AND NOT EXISTS (SELECT 1 FROM deleted_task_slots WHERE template_id=$8 AND date=$5
+                AND ($22::text IS NULL OR slot=$22))
             RETURNING id
         """, kind, template["title"], template.get("category") or "общее", assignee_id,
             date_str, template["scheduled_time"], template.get("points") or 1, template["id"],
@@ -1255,17 +1285,18 @@ async def create_task_instance(template: dict, date_str: str, assignee_id: int) 
             template["mandatory"], details.get("created_by"), details.get("duration_min", 30),
             details.get("visibility", "all"), details.get("difficulty", "normal"),
             details.get("reminder_minutes"), attachment_id, details.get("urgency"), details.get("card_color"),
-            bool(details.get("duration_scored")), details.get("comment"))
+            bool(details.get("duration_scored")), details.get("comment"), template.get('_occurrence_slot'))
 
 
 async def get_tasks_between(date_from: str, date_to: str, florist_id: int | None = None) -> list:
     """Все задачи (всех видов) в диапазоне дат — для календаря месяца."""
     q = (
-        "SELECT t.*, u.name AS florist_name, upcoming.id AS next_occurrence_id FROM tasks t "
+        "SELECT t.*, u.name AS florist_name, tt.kind AS recurrence_kind, tt.config AS recurrence_config, upcoming.id AS next_occurrence_id FROM tasks t "
         "LEFT JOIN users u ON t.assigned_to = u.id "
+        "LEFT JOIN task_templates tt ON tt.id=t.template_id "
         "LEFT JOIN LATERAL (SELECT next.id FROM tasks next "
         "WHERE next.template_id=t.template_id AND NOT next.rollover_missed "
-        "AND next.status NOT IN ('done','rated','submitted','cancelled') "
+        "AND next.status NOT IN ('done','rated','submitted','ack','cancelled') "
         "ORDER BY next.date, next.scheduled_time, next.id LIMIT 1) upcoming ON t.template_id IS NOT NULL "
         "WHERE t.date >= $1 AND t.date <= $2 AND t.type != 'flowwow_copy' AND NOT t.rollover_missed"
     )

@@ -30,7 +30,7 @@ from app.bot.task_completion import DONE_STATUSES
 from app.bot.message_style import notification, when
 from app.access import is_manager
 from app.roster import NAMES, name_key, studio_team
-from app.standards import describe_template, ensure_recurring_range
+from app.standards import describe_template, ensure_recurring_range, repeat_times
 from app.utils import MSK, now_iso, now_time, today, year_month
 from app.web.auth import WebAppUser, validate_init_data
 from app.web.test_workspace import TestWorkspace
@@ -75,6 +75,10 @@ def _task_json(t: dict, employee: dict, manager: bool) -> dict:
         except (ValueError, AttributeError, TypeError):
             pass
     completion_unavailable = None
+    try:
+        recurrence_times = json.loads(t.get('recurrence_config') or '{}').get('times') or []
+    except (ValueError, AttributeError):
+        recurrence_times = []
     if t["status"] in DONE_STATUSES:
         completion_unavailable = "Задача уже выполнена."
     elif not manager and t["assigned_to"] != employee["id"]:
@@ -110,6 +114,8 @@ def _task_json(t: dict, employee: dict, manager: bool) -> dict:
         "template_id": t.get("template_id"),
         "repeat_days": repeat_days,
         "recurrence_kind": t.get("recurrence_kind"),
+        "recurrence_times": recurrence_times,
+        "recurrence_slot": t.get('recurrence_slot') or '',
         "assign_mode": t.get("assign_mode"),
         "urgency": t.get("urgency"), "card_color": t.get("card_color"),
         "move_limit": db.task_move_limit(t),
@@ -473,11 +479,21 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         visibility = "private" if payload.get("visibility") == "private" else "all"
         reminder_minutes = task_reminders(payload) if "reminder_minutes" in payload else None
         recur = payload.get("recurrence")
+        if recur is not None and not isinstance(recur, dict):
+            raise HTTPException(400, "Проверьте настройки повтора")
+        if recur and 'times' in recur:
+            try:
+                recur = {**recur, 'times': repeat_times(recur['times'])}
+            except ValueError as error:
+                raise HTTPException(400, str(error)) from None
+            time_s = recur['times'][0]
         comment = str(payload.get("comment") or "").strip()[:2000]
         if recur or kind == "standard":
             rec = recur or {}
             rtype = rec.get("type") or "daily"
             cfg = {"start_date": start.isoformat()}
+            if 'times' in rec:
+                cfg['times'] = rec['times']
             try:
                 if rtype == "interval":
                     cfg["days"] = int(rec.get("days") or 2)
@@ -612,6 +628,11 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         if not task or task.get("rollover_missed"):
             raise HTTPException(status_code=404, detail="Задача не найдена")
         recurrence = payload.get("recurrence")
+        if isinstance(recurrence, dict) and 'times' in recurrence:
+            try:
+                recurrence = {**recurrence, 'times': repeat_times(recurrence['times'])}
+            except ValueError as error:
+                raise HTTPException(400, str(error)) from None
         if "recurrence" in payload and recurrence is not None:
             if not isinstance(recurrence, dict) or recurrence.get("type") not in ("daily", "weekdays", "interval", "monthdays"):
                 raise HTTPException(400, "Проверьте период повтора")
@@ -710,6 +731,19 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             return
         kind = recurrence["type"]
         config = {"start_date": task["date"]}
+        times = recurrence.get('times')
+        if times:
+            config['times'] = times
+            slot = task.get('recurrence_slot') or task['scheduled_time']
+            old_times = json.loads(task.get('recurrence_config') or '{}').get('times') or []
+            if task['scheduled_time'] in times:
+                slot = task['scheduled_time']
+            elif slot not in times:
+                slot = times[min(old_times.index(slot), len(times)-1)] if slot in old_times else times[0]
+            await db.update_task(task['id'], scheduled_time=slot, recurrence_slot=slot)
+            task.update(scheduled_time=slot, recurrence_slot=slot)
+        elif task.get('recurrence_slot'):
+            await db.update_task(task['id'], recurrence_slot='')
         if kind == "interval":
             config["days"] = recurrence["days"]
         if kind == "weekdays":
@@ -727,17 +761,17 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             "urgency", "card_color", "attachment_id", "comment")}
         config["task"]["attachment_id"] = str(task["attachment_id"]) if task.get("attachment_id") else None
         fields = dict(title=task["title"], category=task.get("category") or "общее", kind=kind,
-                      scheduled_time=task["scheduled_time"], points=task["points"],
+                      scheduled_time=times[0] if times else task["scheduled_time"], points=task["points"],
                       assign_mode=task.get("assign_mode") or "fixed", assigned_to=task["assigned_to"],
                       require_photo=bool(task["require_photo"]), mandatory=bool(task["mandatory"]))
         if template_id:
-            await db.revise_template_schedule(template_id, task["date"], **{
+            await db.revise_template_schedule(template_id, task["date"], current_task_id=task['id'], **{
                 **fields, "config": json.dumps(config, ensure_ascii=False),
                 "require_photo": int(fields["require_photo"]), "mandatory": int(fields["mandatory"])})
         else:
             template_id = await db.create_template(**fields, config=config)
             await db.update_task(task["id"], template_id=template_id)
-        start = max(_date.fromisoformat(task["date"]) + timedelta(days=1), _date.fromisoformat(today()))
+        start = max(_date.fromisoformat(task["date"]) + timedelta(days=0 if times else 1), _date.fromisoformat(today()))
         await ensure_recurring_range(await db.get_template(template_id), start, 62)
 
     # ── Заказы (канбан) ───────────────────────────────────

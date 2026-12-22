@@ -185,6 +185,49 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(duplicate.status_code, 409)
         self.complete.assert_awaited_once()
 
+    async def test_report_uses_actual_image_format_not_phone_mime(self):
+        from io import BytesIO
+        from PIL import Image
+
+        self.task['require_photo'] = 1
+        stream = BytesIO()
+        Image.new('RGB', (4, 4), 'pink').save(stream, 'PNG')
+        photo = stream.getvalue()
+        for actor in (101, 102, 103, 104):
+            self.actor = actor
+            for declared_type in ('application/octet-stream', 'image/jpeg', ''):
+                with self.subTest(actor=actor, declared_type=declared_type):
+                    response = await self.client.post('/api/tasks/17/report', content=photo,
+                        headers={'Content-Type': declared_type})
+                    self.assertEqual(response.status_code, 404 if actor == 104 else 200, response.text)
+                    if actor != 104:
+                        self.assertEqual(self.complete.await_args.kwargs['report'], ('image/png', photo))
+        self.actor = 103
+        self.complete.reset_mock()
+        invalid = await self.client.post('/api/tasks/17/report', content=b'not an image',
+                                        headers={'Content-Type': 'image/jpeg'})
+        self.assertEqual(invalid.status_code, 415)
+        self.complete.assert_not_awaited()
+
+    async def test_interrupted_photo_does_not_complete_task(self):
+        from starlette.requests import ClientDisconnect
+        from fastapi import HTTPException
+
+        self.task['require_photo'] = 1
+        self.actor = 103
+        async def broken_stream():
+            yield b'partial image'
+            raise ClientDisconnect()
+        web = api.create_app()
+        endpoint = next(route.endpoint for route in web.routes
+                        if getattr(route, 'path', '') == '/api/tasks/{task_id}/report' and 'POST' in route.methods)
+        with self.assertRaises(HTTPException) as error:
+            await endpoint(17, SimpleNamespace(headers={'content-type': 'image/jpeg'}, stream=broken_stream),
+                           WebAppUser(id=103))
+        self.assertEqual(error.exception.status_code, 400)
+        self.assertIn('прервалась', error.exception.detail)
+        self.complete.assert_not_awaited()
+
     async def test_history_and_personal_progress(self):
         for actor, history, progress in ((101, 200, 200), (102, 200, 200), (103, 403, 200),
                                           (104, 403, 403), (105, 403, 403)):

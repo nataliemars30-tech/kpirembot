@@ -253,6 +253,14 @@ body {
   font-size: 13px; font-family: inherit; background: #fff; color: var(--ink);
 }
 .modal-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 12px; }
+.day-approval-card { display: flex; align-items: center; gap: 10px; padding: 10px 12px; }
+.day-approval-details { flex: 1; min-width: 0; border: 0; padding: 0; background: transparent; color: inherit; text-align: left; font: inherit; cursor: pointer; }
+.day-approval-title, .day-approval-meta { display: block; }
+.day-approval-title { font-size: 15px; font-weight: 500; line-height: 1.3; }
+.day-approval-meta { margin-top: 4px; font-size: 12px; color: var(--muted); line-height: 1.35; }
+.day-approval-confirm { flex-shrink: 0; min-height: 36px; padding: 7px 10px; font-size: 12px; }
+.report-choose { display: block; width: 100%; min-height: 46px; margin: 6px 0; }
+#taskReportFilename { display: block; overflow-wrap: anywhere; }
 
 .hidden { display: none !important; }
 

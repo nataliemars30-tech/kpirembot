@@ -8,6 +8,7 @@ import logging
 from io import BytesIO
 
 from PIL import Image
+from starlette.requests import ClientDisconnect
 from contextlib import asynccontextmanager, suppress
 from datetime import date as _date, datetime, timedelta
 from pathlib import Path
@@ -171,9 +172,11 @@ async def store_task_photo(photo) -> str | None:
 def validate_report_image(content: bytes, media_type: str):
     try:
         with Image.open(BytesIO(content), formats=("JPEG", "PNG", "WEBP")) as image:
-            if Image.MIME[image.format] != media_type or image.width * image.height > 25_000_000:
+            actual_type = Image.MIME[image.format]
+            if image.width * image.height > 25_000_000:
                 raise ValueError
             image.load()
+            return actual_type
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
         raise HTTPException(415, "Не удалось открыть фото JPG, PNG или WebP") from None
 
@@ -1124,15 +1127,16 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         if not task.get("require_photo") or not task_completion.can_complete(task):
             raise HTTPException(409, "Фотоотчёт для этой задачи сейчас недоступен")
         media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-        if media_type not in task_completion.REPORT_EXTENSIONS:
-            raise HTTPException(415, "Выберите фото JPG, PNG или WebP")
         content = bytearray()
-        async for chunk in request.stream():
-            if len(content) + len(chunk) > 10 * 1024 * 1024:
-                raise HTTPException(413, "Фото должно быть до 10 МБ")
-            content.extend(chunk)
+        try:
+            async for chunk in request.stream():
+                if len(content) + len(chunk) > 10 * 1024 * 1024:
+                    raise HTTPException(413, "Фото должно быть до 10 МБ")
+                content.extend(chunk)
+        except ClientDisconnect:
+            raise HTTPException(400, "Загрузка фото прервалась. Выберите фото и отправьте ещё раз.") from None
         photo = bytes(content)
-        await asyncio.to_thread(validate_report_image, photo, media_type)
+        media_type = await asyncio.to_thread(validate_report_image, photo, media_type)
         if not await task_completion.complete(task, employee, report=(media_type, photo),
                                               rating_buttons=True, notify=not test_mode):
             raise HTTPException(409, "Задача уже изменилась. Откройте её заново.")

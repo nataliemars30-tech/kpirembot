@@ -335,6 +335,8 @@ async function renderDay(version = state.viewVersion) {
   const testButton = container.querySelector("[data-complete-notification-test]");
   if (testButton) testButton.onclick = () => completeNotificationTest(notificationTest, testButton);
   document.getElementById("dayTaskRows").onclick = event => {
+    const approval = event.target.closest("[data-approval-order]");
+    if (approval) return openEditOrderModal(approval.dataset.approvalOrder);
     const order = event.target.closest("[data-fworder]");
     if (order) return openFlowwowInfo(order.dataset.fworder, daysOrders.find(item => String(item.flowwow_id) === order.dataset.fworder));
     const toggle = event.target.closest("[data-toggle]");
@@ -355,7 +357,8 @@ function dayTaskRows(tasks, approvals, isOff, orders = []) {
   orders.filter(order => order.source === "flowwow").forEach(order => entries.push({
     kind:"order", time:order.time, done:order.status === "done", data:order,
   }));
-  entries.sort((a,b) => (a.time || "99:99").localeCompare(b.time || "99:99"));
+  entries.sort((a,b) => Number(a.kind === "task") - Number(b.kind === "task") ||
+    (a.time || "99:99").localeCompare(b.time || "99:99"));
   const pending = entries.filter(entry => !entry.done);
   const completed = state.dayFilter === "open" ? [] : entries.filter(entry => entry.done);
   const card = entry => entry.kind === "order" ? flowwowDayCardHtml(entry.data)
@@ -494,12 +497,13 @@ function shiftReportCard(report) {
 }
 
 function approvalCard(order) {
-  return `<div class="task-item task-tone-${"pink"} ${order.done ? "done" : ""}">
-    <div class="task-name">${order.type === "wedding" ? "Свадебный" : "Обычный"} · ${esc(order.client)}</div>
-    <div class="task-row-2"><span>Согласовать заказ · выдача ${esc(shortDay(order.delivery_date))}
-      ${order.assignee ? "" : " · назначьте флориста"}</span>
-      ${order.done ? "<span>Согласовано</span>" :
-        `<button class="btn-secondary" onclick="changeOrderStatus(${order.order_id},'confirmed')">Согласовано</button>`}</div>
+  return `<div class="task-item day-approval-card task-tone-pink ${order.done ? "done" : ""}" data-approval-order="${order.order_id}">
+    <button type="button" class="day-approval-details">
+      <span class="day-approval-title">Согласовать состав · ${order.type === "wedding" ? "свадебный" : "обычный"}</span>
+      <span class="day-approval-meta">${esc(order.client)} · выдача ${esc(shortDay(order.delivery_date))}${order.assignee ? "" : " · назначьте флориста"}</span>
+    </button>
+    ${order.done ? "<span>Согласовано</span>" :
+      `<button type="button" class="btn-secondary day-approval-confirm" onclick="event.stopPropagation();changeOrderStatus(${order.order_id},'confirmed',this)">Согласовано</button>`}
   </div>`;
 }
 
@@ -648,6 +652,33 @@ async function toggleTaskDone(id) {
   if (task) await completeTask(task);
 }
 
+async function prepareTaskReport(file) {
+  if (!file || !file.size) throw new Error("Выберите фотографию работы.");
+  if (file.size > 30 * 1024 * 1024) throw new Error("Исходное фото должно быть до 30 МБ.");
+  const url = URL.createObjectURL(file);
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    const scale = Math.min(1, 2048 / Math.max(image.naturalWidth, image.naturalHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("canvas");
+    context.fillStyle = "#fff";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    const photo = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.9));
+    if (!photo || photo.size > 10 * 1024 * 1024) throw new Error("size");
+    return photo;
+  } catch (_) {
+    throw new Error("Не удалось подготовить фото. Выберите JPG или PNG либо сохраните фото в этом формате и повторите.");
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 async function completeTask(task) {
   if (!task || pendingTasks.has(task.id)) return;
   if (!task.can_complete) {
@@ -660,9 +691,11 @@ async function completeTask(task) {
     openModal(`
       <div class="section-title">Фотоотчёт · ${esc(task.title)}</div>
       <form id="taskReportForm">
-        <div class="field"><label for="taskReportFile">Загрузите фото работы</label>
-          <input id="taskReportFile" type="file" accept="image/jpeg,image/png,image/webp" required>
-          <small>JPG, PNG или WebP, до 10 МБ</small>
+        <div class="field"><label>Загрузите фото работы</label>
+          <input id="taskReportFile" type="file" accept="image/*" hidden>
+          <button id="taskReportChoose" type="button" class="btn-secondary report-choose">📷 Выбрать фото</button>
+          <small id="taskReportFilename">Фото не выбрано</small>
+          <small>Фото будет подготовлено для отправки автоматически.</small>
         </div>
         <p id="taskReportMessage" role="status"></p>
         <div class="modal-actions">
@@ -671,32 +704,45 @@ async function completeTask(task) {
         </div>
       </form>`);
     const form = document.getElementById("taskReportForm");
+    const fileInput = form.querySelector("#taskReportFile");
+    const choose = form.querySelector("#taskReportChoose");
+    choose.onclick = () => fileInput.click();
+    fileInput.onchange = () => {
+      form.querySelector("#taskReportFilename").textContent = fileInput.files[0]?.name || "Фото не выбрано";
+      form.querySelector("[role=status]").textContent = "";
+    };
     form.onsubmit = async event => {
       event.preventDefault();
+      if (pendingTasks.has(task.id)) return;
       const input = form.querySelector("input");
       const file = input.files[0];
       const message = form.querySelector("[role=status]");
-      if (!file || file.size > 10 * 1024 * 1024) {
-        message.textContent = "Выберите фото размером до 10 МБ.";
+      if (!file) {
+        message.textContent = "Выберите фотографию работы.";
         return;
       }
       const button = form.querySelector("button[type=submit]");
       button.disabled = true;
       input.disabled = true;
-      message.textContent = "Отправляю фото…";
+      choose.disabled = true;
+      message.textContent = "Подготавливаю фото…";
       try {
+        const photo = await prepareTaskReport(file);
+        message.textContent = "Отправляю фото…";
         await saveTask(task, async () => {
           await api(`/api/tasks/${task.id}/report`, {
-            method: "POST", body: file,
-            headers: { "Content-Type": file.type || "application/octet-stream" },
+            method: "POST", body: photo,
+            headers: { "Content-Type": photo.type },
           });
           if (form.isConnected) closeModal();
-        });
+        }, {refresh: false});
+        await render();
       } catch (error) {
         message.textContent = error.message;
       } finally {
         button.disabled = false;
         input.disabled = false;
+        choose.disabled = false;
       }
     };
     return;

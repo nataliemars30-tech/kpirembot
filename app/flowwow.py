@@ -31,6 +31,8 @@ ORDER_STATUSES = {
 }
 CANCELLED_STATUSES = {6, 9}
 SCORED_STATUSES = {3, 4, 5, 7, 10}
+# Shipment creation starts on receipt, independently of sales/KPI eligibility.
+DEMAND_STATUSES = set(ORDER_STATUSES) - CANCELLED_STATUSES
 DELIVERY_TYPES = {
     0: "Способ не выбран", 1: "Курьер продавца", 2: "Доставка продавца",
     4: "Самовывоз", 5: "Доставка Flowwow", 20: "Флорист пешком", 21: "Флорист на авто",
@@ -112,7 +114,7 @@ async def _get_json(client: httpx.AsyncClient, path: str, params: dict, retries:
 
 
 async def fetch_orders(client: httpx.AsyncClient, date_from: date, date_to: date) -> list[dict]:
-    """Список последних заказов (проверенные shopId+limit); фильтр по дате доставки — локально."""
+    """Последние заказы: диапазон доставки и все активные будущие заказы из ответа."""
     items, page = [], 1
     while page < 4:
         payload = await _get_json(client, "/orders/list", {
@@ -126,7 +128,10 @@ async def fetch_orders(client: httpx.AsyncClient, date_from: date, date_to: date
     result = []
     for raw in items:
         when = _ts(raw.get("deliveryDateFrom")) or _ts(raw.get("createdDate"))
-        if when and date_from <= when.date() <= date_to:
+        # A newly received order can be scheduled months ahead. Do not wait
+        # until it enters the calendar window before creating its shipment.
+        active_future = when and when.date() > date_to and int(raw.get("status") or 1) in DEMAND_STATUSES
+        if when and (date_from <= when.date() <= date_to or active_future):
             result.append(raw)
     return result
 
@@ -185,7 +190,7 @@ def _meta(collection: str, obj_id: str) -> dict:
 
 async def ensure_moysklad_demand(order: dict) -> str | None:
     """Создаёт проведённую отгрузку Flowwow в МойСклад один раз (idempotent по externalCode)."""
-    if order.get("ms_demand_id") or order["status"] not in SCORED_STATUSES or not _configured_token():
+    if order.get("ms_demand_id") or order["status"] not in DEMAND_STATUSES or not _configured_token():
         return None
     if os.environ.get("MOYSKLAD_FLOWWOW_AUTO_DEMAND", "1") != "1":
         return None
@@ -307,7 +312,9 @@ async def sync_flowwow_orders(days_back: int = 2, days_ahead: int = 14) -> int:
         saved = 0
         for raw in raw_orders:
             finance = None
-            if int(raw.get("status") or 1) in SCORED_STATUSES:
+            status = int(raw.get("status") or 1)
+            needs_demand = status in DEMAND_STATUSES and not demand_links.get(int(raw["id"]))
+            if status in SCORED_STATUSES or needs_demand:
                 try:
                     async with httpx.AsyncClient(base_url=FLOWWOW_BASE, headers=_headers(), timeout=15) as details_client:
                         detail = await _get_json(details_client, "/orders/view", {"shopId": _shop_id(), "orderId": int(raw["id"])})
@@ -326,7 +333,7 @@ async def sync_flowwow_orders(days_back: int = 2, days_ahead: int = 14) -> int:
             order["assigned_to"] = scheduled[0]["id"] if scheduled else None
             is_new_or_changed = await db.upsert_flowwow_order(order)
             saved += int(is_new_or_changed)
-            if order["status"] in SCORED_STATUSES and not order.get("ms_demand_id"):
+            if order["status"] in DEMAND_STATUSES and not order.get("ms_demand_id"):
                 demand_id = await ensure_moysklad_demand(order)
                 if demand_id:
                     await db.set_flowwow_demand_id(order["id"], demand_id)

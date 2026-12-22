@@ -86,7 +86,8 @@ async def test_failed_duplicate_check_never_creates_document(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_real_entry_point_posts_recipe_and_preserves_existing_document(monkeypatch):
+@pytest.mark.parametrize('status', [1, 2, 3])
+async def test_real_entry_point_posts_recipe_and_preserves_existing_document(monkeypatch, status):
     transport_requests = []
     reference = {"meta": {"href": flowwow.API_ROOT + "entity/organization/org"}}
 
@@ -106,6 +107,7 @@ async def test_real_entry_point_posts_recipe_and_preserves_existing_document(mon
             assert body["positions"] == [{"quantity": 7, "price": 50000, "discount": 80.0,
                                           "assortment": {"meta": product()["meta"]}}]
             assert body["applicable"] is True
+            assert 'Удержания Flowwow не подтверждены' in body['description']
             return httpx.Response(200, json={"id": "demand-id"})
         raise AssertionError(str(request.url))
 
@@ -117,7 +119,7 @@ async def test_real_entry_point_posts_recipe_and_preserves_existing_document(mon
     with patch.object(flowwow.httpx, "AsyncClient", side_effect=lambda **kwargs: factory(
             transport=httpx.MockTransport(handler), **kwargs)):
         result = await flowwow.ensure_moysklad_demand({
-            "id": 27491773, "status": 3, "delivery_date": "2026-12-20", "time_from": "11:44",
+            "id": 27491773, "status": status, "delivery_date": "2026-12-20", "time_from": "11:44",
             "price_kopecks": 70000, "client_name": "Тест", "delivery_type": "Самовывоз",
             "items_json": json.dumps([{"offer_id": "REN-1", "count": 1}]),
         })

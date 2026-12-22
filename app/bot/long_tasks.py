@@ -6,6 +6,7 @@ from html import escape
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from app import db
+from app.legacy_tasks import active_task_sql, is_builtin_task
 from app.roster import name_key
 from app.utils import today
 from app.bot.message_style import notification, when
@@ -21,9 +22,10 @@ async def move(task_id, *, approved, expected_date, employee_id, request_require
         staff = schedule.get(target.isoformat(), [])
     async with db.pool().acquire() as conn, conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock(1598794302)")
-        task = await conn.fetchrow("""
+        task = await conn.fetchrow(f"""
             SELECT t.*,u.name,u.role FROM tasks t JOIN users u ON u.id=t.assigned_to
             WHERE t.id=$1 AND t.date=$2 AND assigned_to=$3 AND NOT rollover_missed
+                AND {active_task_sql('t')}
                 AND status IN ('pending','in_hour') AND ($4 OR duration_min >= 120) FOR UPDATE OF t
         """, task_id, expected_date, employee_id, requested_date is not None)
         if not task:
@@ -127,7 +129,7 @@ async def request_transfer(bot, task, employee, requested_date, reason):
     task_id = task["id"]
     if task["assigned_to"] != employee["id"]:
         raise TransferError(403, "Запросить перенос может только исполнитель")
-    if task["status"] not in ("pending", "in_hour") or task.get("rollover_missed") or task["date"] < today():
+    if is_builtin_task(task) or task["status"] not in ("pending", "in_hour") or task.get("rollover_missed") or task["date"] < today():
         raise TransferError(409, "Задача уже изменилась")
     try:
         requested = date.fromisoformat(requested_date)
@@ -144,7 +146,7 @@ async def request_transfer(bot, task, employee, requested_date, reason):
         raise TransferError(403, "Для своей задачи используйте редактирование срока")
     async with db.pool().acquire() as conn, conn.transaction():
         current = await conn.fetchrow("SELECT * FROM tasks WHERE id=$1 FOR UPDATE", task_id)
-        if (not current or current["assigned_to"] != employee["id"] or current["date"] != task["date"]
+        if (not current or is_builtin_task(current) or current["assigned_to"] != employee["id"] or current["date"] != task["date"]
                 or current["status"] not in ("pending", "in_hour") or current["rollover_missed"]):
             raise TransferError(409, "Задача уже изменилась")
         saved = await conn.fetchval("""

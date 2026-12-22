@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta
 import asyncpg
 
 from app.config import DATABASE_URL
+from app.legacy_tasks import LEGACY_TASK_TYPES, active_task_sql, is_builtin_task
 from app.roster import NAMES, name_key, confirmed_staff, studio_team
 
 _pool: asyncpg.Pool | None = None
@@ -687,6 +688,8 @@ async def get_scheduled_florists(date_str: str) -> list:
 # ── Задачи ─────────────────────────────────────────────────
 
 async def create_task(task_type, assigned_to, date, scheduled_time) -> int:
+    if task_type in LEGACY_TASK_TYPES:
+        raise ValueError('Старые встроенные задачи отключены. Используйте новый шаблон.')
     async with pool().acquire() as conn:
         row = await conn.fetchrow(
             "INSERT INTO tasks (type, assigned_to, date, scheduled_time) "
@@ -710,9 +713,10 @@ async def create_custom_task(assigned_to, created_by, date, scheduled_time, titl
 
 async def get_task(task_id: int) -> dict | None:
     async with pool().acquire() as conn:
-        return row_to_dict(await conn.fetchrow("""
+        return row_to_dict(await conn.fetchrow(f"""
             SELECT t.*, tt.kind AS recurrence_kind, tt.config AS recurrence_config
             FROM tasks t LEFT JOIN task_templates tt ON tt.id = t.template_id WHERE t.id=$1
+                AND {active_task_sql('t', keep_completed=True)}
         """, task_id))
 
 
@@ -751,7 +755,7 @@ async def delete_task(task_id: int, following: bool = False) -> bool:
 async def move_task_with_limit(task_id: int, expected_date: str, **fields) -> bool:
     async with pool().acquire() as conn, conn.transaction():
         row = await conn.fetchrow("SELECT * FROM tasks WHERE id=$1 AND NOT rollover_missed FOR UPDATE", task_id)
-        if not row or row["date"] != expected_date:
+        if not row or is_builtin_task(row) or row["date"] != expected_date:
             return False
         limit = task_move_limit(dict(row))
         carried = row["carried"] or 0
@@ -769,7 +773,7 @@ async def move_task_approved(task_id: int, new_date: str, new_time: str | None =
     async with pool().acquire() as conn, conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock(1598794302)")
         task = await conn.fetchrow("SELECT * FROM tasks WHERE id=$1 AND NOT rollover_missed FOR UPDATE", task_id)
-        if not task or task["date"] == new_date:
+        if not task or is_builtin_task(task) or task["date"] == new_date:
             return None
         if task["template_id"]:
             existing = await conn.fetchrow(
@@ -815,7 +819,8 @@ async def update_task(task_id: int, **kwargs):
     sets = ", ".join(f"{k} = ${i + 1}" for i, k in enumerate(kwargs))
     async with pool().acquire() as conn:
         return await conn.fetchval(
-            f"UPDATE tasks SET {sets} WHERE id = ${len(kwargs) + 1} AND NOT rollover_missed RETURNING id",
+            f"UPDATE tasks SET {sets} WHERE id = ${len(kwargs) + 1} AND NOT rollover_missed "
+            f"AND {active_task_sql(keep_completed=True)} RETURNING id",
             *kwargs.values(), task_id)
 
 
@@ -823,14 +828,14 @@ async def get_pending_task(user_id: int, task_type: str, date: str) -> dict | No
     async with pool().acquire() as conn:
         return row_to_dict(await conn.fetchrow(
             "SELECT * FROM tasks WHERE assigned_to = $1 AND type = $2 AND date = $3 "
-            "AND status = 'pending'", user_id, task_type, date))
+            f"AND status = 'pending' AND {active_task_sql()}", user_id, task_type, date))
 
 
 async def get_incomplete_task(user_id: int, task_type: str, date: str) -> dict | None:
     async with pool().acquire() as conn:
         return row_to_dict(await conn.fetchrow(
             f"SELECT * FROM tasks WHERE assigned_to = $1 AND type = $2 AND date = $3 "
-            f"AND status IN {_STATUSES_OPEN}", user_id, task_type, date))
+            f"AND status IN {_STATUSES_OPEN} AND {active_task_sql()}", user_id, task_type, date))
 
 
 async def get_month_tasks(year_month: str, florist_id: int | None = None) -> list:
@@ -848,7 +853,8 @@ async def get_month_tasks(year_month: str, florist_id: int | None = None) -> lis
 async def get_day_tasks(date: str, florist_id: int | None = None) -> list:
     q = ("SELECT t.*, u.name AS florist_name, tt.kind AS recurrence_kind, tt.config AS recurrence_config FROM tasks t "
          "LEFT JOIN users u ON t.assigned_to = u.id "
-         "LEFT JOIN task_templates tt ON tt.id = t.template_id WHERE t.date = $1 AND NOT t.rollover_missed")
+         "LEFT JOIN task_templates tt ON tt.id = t.template_id WHERE t.date = $1 AND NOT t.rollover_missed "
+         f"AND {active_task_sql('t', keep_completed=True)}")
     params: list = [date]
     if florist_id:
         q += " AND t.assigned_to = $2"
@@ -950,13 +956,14 @@ async def get_pending_sent_custom_tasks(date_str: str) -> list:
 async def get_explicit_task_reminders(now: datetime) -> list:
     local = now.replace(tzinfo=None)
     async with pool().acquire() as conn:
-        return [dict(row) for row in await conn.fetch("""
+        return [dict(row) for row in await conn.fetch(f"""
             SELECT t.*, u.telegram_id, r.minutes AS offset_minutes,
                 t.date || ' ' || t.scheduled_time AS scheduled,
                 (t.date || ' ' || t.scheduled_time)::timestamp - make_interval(mins => r.minutes) AS due
             FROM tasks t JOIN users u ON t.assigned_to = u.id
             CROSS JOIN LATERAL unnest(t.reminder_minutes) AS r(minutes)
             WHERE t.date BETWEEN $2 AND $3 AND t.status = 'pending' AND u.active = 1
+              AND {active_task_sql('t')}
               AND (t.date || ' ' || t.scheduled_time)::timestamp - make_interval(mins => r.minutes)
                   BETWEEN $1::timestamp - interval '1 day' AND $1
               AND (t.date || ' ' || t.scheduled_time)::timestamp >= $1::timestamp - interval '1 hour'
@@ -970,9 +977,10 @@ async def get_explicit_task_reminders(now: datetime) -> list:
 
 async def claim_task_reminder(task: dict) -> bool:
     async with pool().acquire() as conn:
-        return bool(await conn.fetchval("""
+        return bool(await conn.fetchval(f"""
             INSERT INTO task_reminder_delivery (task_id, scheduled, offset_minutes)
             SELECT id, $2, $3 FROM tasks WHERE id = $1 AND status = 'pending'
+               AND {active_task_sql()}
                AND date || ' ' || scheduled_time = $2 AND $3 = ANY(reminder_minutes)
             ON CONFLICT DO NOTHING RETURNING task_id
         """, task["id"], task["scheduled"], task["offset_minutes"]))
@@ -1006,7 +1014,7 @@ async def get_timed_out_tasks(date_str: str, timeout_minutes: int) -> list:
         return [dict(r) for r in await conn.fetch(
             "SELECT t.*, u.name AS florist_name FROM tasks t "
             "JOIN users u ON t.assigned_to = u.id "
-            "WHERE t.status = 'pending' AND t.date = $1 "
+            f"WHERE t.status = 'pending' AND t.date = $1 AND {active_task_sql('t')} "
             "AND (t.date || ' ' || t.scheduled_time)::timestamp "
             "<= now() - ($2 || ' minutes')::interval", date_str, str(timeout_minutes))]
 
@@ -1298,7 +1306,8 @@ async def get_tasks_between(date_from: str, date_to: str, florist_id: int | None
         "WHERE next.template_id=t.template_id AND NOT next.rollover_missed "
         "AND next.status NOT IN ('done','rated','submitted','ack','cancelled') "
         "ORDER BY next.date, next.scheduled_time, next.id LIMIT 1) upcoming ON t.template_id IS NOT NULL "
-        "WHERE t.date >= $1 AND t.date <= $2 AND t.type != 'flowwow_copy' AND NOT t.rollover_missed"
+        "WHERE t.date >= $1 AND t.date <= $2 AND t.type != 'flowwow_copy' AND NOT t.rollover_missed "
+        f"AND {active_task_sql('t', keep_completed=True)}"
     )
     params: list = [date_from, date_to]
     if florist_id:
@@ -1664,10 +1673,10 @@ async def get_moysklad_sales_for_day(day: date, florist_id: int | None = None) -
 
 async def queue_task_assignment(task_id, employee_id):
     async with pool().acquire() as conn:
-        await conn.execute("""
+        await conn.execute(f"""
             INSERT INTO task_assignment_delivery(task_id, employee_id, task_date, delivery_kind)
             SELECT id,$2,date,CASE WHEN rollover_from IS NOT NULL OR first_transfer_from IS NOT NULL OR COALESCE(carried,0)>0
-                THEN 'transfer' ELSE 'new' END FROM tasks WHERE id=$1
+                THEN 'transfer' ELSE 'new' END FROM tasks WHERE id=$1 AND {active_task_sql()}
             ON CONFLICT(task_id) DO UPDATE SET employee_id=excluded.employee_id,
                 task_date=excluded.task_date, delivery_kind=excluded.delivery_kind,
                 requested_at=now(), delivered_at=NULL
@@ -1683,14 +1692,14 @@ async def prepare_transferred_assignments(day):
     sole = ids[0] if len(ids) == 1 else None
     async with pool().acquire() as conn, conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock(1598794302)")
-        rows = await conn.fetch("""
+        rows = await conn.fetch(f"""
             WITH targets AS (
                 UPDATE tasks t SET assigned_to=CASE WHEN t.assigned_to=ANY($2::integer[])
                     THEN t.assigned_to ELSE $3 END
                 WHERE (t.assigned_to IS NULL OR EXISTS (
                     SELECT 1 FROM users u WHERE u.id=t.assigned_to AND u.role='florist'
                     AND lower(trim(u.name))<>'арсен')) AND t.date=$1 AND t.status='pending'
-                    AND NOT t.rollover_missed
+                    AND NOT t.rollover_missed AND {active_task_sql('t')}
                     AND (t.rollover_from IS NOT NULL OR t.first_transfer_from IS NOT NULL OR COALESCE(t.carried,0)>0)
                     AND (t.assigned_to=ANY($2::integer[]) OR $3::integer IS NOT NULL)
                 RETURNING t.id,t.assigned_to,t.date
@@ -1723,12 +1732,13 @@ async def assignment_delivered_for_day(task_id, employee_id, day):
 
 async def get_unacknowledged_task_alerts(date_str):
     async with pool().acquire() as conn:
-        return [dict(row) for row in await conn.fetch("""
+        return [dict(row) for row in await conn.fetch(f"""
             SELECT t.*, q.delivered_at AS assignment_delivered_at
             FROM tasks t LEFT JOIN task_assignment_delivery q
                 ON q.task_id=t.id AND q.employee_id=t.assigned_to
                     AND (q.task_date IS NULL OR q.task_date=t.date)
             WHERE (t.type IN ('custom','standard') OR q.delivery_kind='transfer') AND t.status='pending'
+              AND {active_task_sql('t')}
               AND NOT t.rollover_missed AND t.ack_at IS NULL AND t.snoozed_until IS NULL
               AND (t.date=$1 AND t.sent_at IS NOT NULL OR t.date >= $1 AND q.delivered_at IS NOT NULL)
         """, date_str)]

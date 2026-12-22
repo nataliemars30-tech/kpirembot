@@ -11,10 +11,10 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from app import db
+from app.legacy_tasks import active_task_sql, retirement_counts
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from app.bot.message_style import notification, when
 from app.bot import keyboards as kb
-from app.bot.handlers import resend_task_kb, send_task
 from app.bot import shifts, order_approvals, task_assignments
 from app.bot.task_reminders import REMINDER_INTERVAL
 from app.task_rollover import roll_unfinished_tasks
@@ -30,26 +30,6 @@ def now_msk() -> datetime:
 
 def today_msk() -> str:
     return today()
-
-
-def parse_time(t: str) -> tuple[int, int]:
-    h, m = map(int, t.split(":"))
-    return h, m
-
-
-def time_to_min(s: str) -> int:
-    h, m = map(int, s.split(":"))
-    return h * 60 + m
-
-
-async def is_flowwow_day() -> bool:
-    today_s = today_msk()
-    start = await db.get_setting("flowwow_start_date", today_s) or today_s
-    try:
-        diff = (_date.fromisoformat(today_s) - _date.fromisoformat(start)).days
-    except ValueError:
-        diff = 0
-    return diff % 2 == 0
 
 
 # ── Стандарты (шаблоны повторений) ─────────────────────────
@@ -112,97 +92,7 @@ async def recover_shift_notifications(app):
         await shifts.notify(app.bot, "open", day)
 
 
-# ── Регламентные задачи ────────────────────────────────────
-
-async def job_vitrina_bouquets(app):
-    today_s = today_msk()
-    workers = await db.get_working_florists(today_s)
-    t_str = await db.get_setting("vitrina_bouquets_time", "14:00") or "14:00"
-    for f in workers:
-        await send_task(app.bot, f, "vitrina_bouquets", t_str)
-
-
-async def job_vitrina_compositions(app):
-    today_s = today_msk()
-    workers = await db.get_working_florists(today_s)
-    t_str = await db.get_setting("vitrina_compositions_time", "18:00") or "18:00"
-    for f in workers:
-        await send_task(app.bot, f, "vitrina_compositions", t_str)
-
-
-async def job_flowwow(app):
-    if not await is_flowwow_day():
-        return
-    today_s = today_msk()
-    workers = await db.get_working_florists(today_s)
-    t_str = await db.get_setting("flowwow_time", "15:00") or "15:00"
-    for f in workers:
-        await send_task(app.bot, f, "flowwow", t_str)
-
-
-async def job_flowwow_copy(app):
-    """11:00 — напоминание скопировать готовые букеты на Flowwow (через день)."""
-    if not await is_flowwow_day():
-        return
-    today_s = today_msk()
-    workers = await db.get_working_florists(today_s)
-    for f in workers:
-        if await db.get_pending_task(f["id"], "flowwow_copy", today_s):
-            continue
-        task_id = await db.create_task("flowwow_copy", f["id"], today_s, "11:00")
-        try:
-            msg = await app.bot.send_message(
-                f["telegram_id"], notification("🛍 Flowwow", "Скопируйте готовые букеты", "11:00"),
-                parse_mode="HTML",
-                reply_markup=kb.flowwow_copy_kb(task_id))
-            await db.update_task(task_id, florist_msg_id=msg.message_id)
-        except Exception as e:
-            log.error(e)
-
-
-# ── Напоминания и таймауты ─────────────────────────────────
-
-async def job_all_task_reminders(app):
-    """Повтор регламентных задач без ответа с интервалом 15 минут."""
-    now = now_msk()
-    today_s = today_msk()
-    t = now.hour * 60 + now.minute
-    director = await db.get_director()
-    workers = await db.get_working_florists(today_s)
-
-    tasks_config = [
-        ("vitrina_bouquets",
-         time_to_min(await db.get_setting("vitrina_bouquets_time", "14:00") or "14:00"),
-         await db.get_setting("vitrina_bouquets_time", "14:00") or "14:00"),
-        ("vitrina_compositions",
-         time_to_min(await db.get_setting("vitrina_compositions_time", "18:00") or "18:00"),
-         await db.get_setting("vitrina_compositions_time", "18:00") or "18:00"),
-        ("flowwow",
-         time_to_min(await db.get_setting("flowwow_time", "15:00") or "15:00"),
-         await db.get_setting("flowwow_time", "15:00") or "15:00"),
-        ("flowwow_copy", 11 * 60, "11:00"),
-    ]
-
-    for task_type, start_min, task_time in tasks_config:
-        if t < start_min + 15:
-            continue
-        elapsed = t - start_min
-        for f in workers:
-            task = await db.get_pending_task(f["id"], task_type, today_s)
-            if not task or not await task_assignments.regular_reminder_ready(task, f):
-                continue
-            try:
-                await resend_task_kb(app.bot, f, task_type, task["id"])
-            except Exception as e:
-                log.error(e)
-            if director and elapsed % 15 == 0:
-                try:
-                    await app.bot.send_message(director["telegram_id"],
-                        notification("🚨 Нет ответа", f"{f['name']} · {task.get('title') or TASK_NAMES.get(task_type, task_type)}", escape(task_time)),
-                        parse_mode="HTML")
-                except Exception as e:
-                    log.error(e)
-
+# ── Напоминания новых задач регистрируются отдельно ─────────
 
 async def job_timeout_check(app):
     """Задачи без ответа N минут — закрыть как пропущенные."""
@@ -384,10 +274,11 @@ async def job_task_assignments(app):
     if prepared:
         log.info("Prepared %s transferred task acceptance notices for %s", prepared, today_msk())
     async with db.pool().acquire() as conn:
-        rows = await conn.fetch("""
+        rows = await conn.fetch(f"""
             SELECT q.task_id, q.employee_id, q.requested_at,q.delivery_kind,t.title,t.date,t.scheduled_time,t.rollover_from,t.first_transfer_from,t.carried
             FROM task_assignment_delivery q JOIN tasks t ON t.id=q.task_id
             WHERE q.delivered_at IS NULL AND t.assigned_to=q.employee_id AND t.status='pending'
+              AND {active_task_sql('t')}
               AND t.date >= $1 AND NOT t.rollover_missed
               AND (q.task_date IS NULL OR q.task_date=t.date)
             ORDER BY q.requested_at LIMIT 100
@@ -672,10 +563,10 @@ def setup_scheduler(app) -> AsyncIOScheduler:
     scheduler = AsyncIOScheduler(timezone=tz)
 
     async def _setup():
-        vh, vm = parse_time((await db.get_setting("vitrina_bouquets_time", "14:00")) or "14:00")
-        ch, cm = parse_time((await db.get_setting("vitrina_compositions_time", "18:00")) or "18:00")
-        fh, fm = parse_time((await db.get_setting("flowwow_time", "15:00")) or "15:00")
-
+        try:
+            log.info("Legacy built-in tasks disabled; read-only inventory: %s", await retirement_counts())
+        except Exception as exc:
+            log.warning("Legacy task inventory unavailable (%s); retirement remains enabled", type(exc).__name__)
         startup = now_msk()
         scheduler.add_job(wrapn(recover_shift_notifications), "date", run_date=startup,
                           misfire_grace_time=60)
@@ -692,16 +583,9 @@ def setup_scheduler(app) -> AsyncIOScheduler:
                           misfire_grace_time=3600)
         scheduler.add_job(wrapn(job_generate_standards), CronTrigger(hour=14, minute=10, timezone=tz),
                           misfire_grace_time=3600)
-        from app.flowwow import configured as flowwow_configured, sync_flowwow_orders
+        from app.flowwow import configured as flowwow_configured
         if flowwow_configured():
             scheduler.add_job(wrapn(job_flowwow_sync), "interval", minutes=3, next_run_time=now_msk())
-
-        scheduler.add_job(wrapn(job_vitrina_bouquets), CronTrigger(hour=vh, minute=vm, timezone=tz))
-        scheduler.add_job(wrapn(job_vitrina_compositions), CronTrigger(hour=ch, minute=cm, timezone=tz))
-        scheduler.add_job(wrapn(job_flowwow), CronTrigger(hour=fh, minute=fm, timezone=tz))
-        scheduler.add_job(wrapn(job_flowwow_copy), CronTrigger(hour=11, minute=0, timezone=tz))
-
-        scheduler.add_job(wrapn(job_all_task_reminders), "interval", minutes=15)
         scheduler.add_job(wrapn(job_timeout_check), "interval", minutes=5)
         scheduler.add_job(wrapn(job_autorating), "interval", hours=1)
         scheduler.add_job(wrapn(job_bouquet_check_4day), CronTrigger(hour=12, minute=0, timezone=tz),

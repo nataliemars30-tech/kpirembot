@@ -9,6 +9,7 @@ from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
 from app import db
+from app.legacy_tasks import LEGACY_TASK_TYPES
 from app.access import is_manager
 from app.order_workflow import ORDER_STATUSES, order_status
 from app.bot.message_style import notification, when
@@ -339,6 +340,8 @@ async def shift_prompt(bot, florists):
 
 
 async def send_task(bot, florist, task_type, scheduled_time, force=False):
+    if task_type in LEGACY_TASK_TYPES:
+        return None
     today_s = today()
     if not await shifts.on_duty(florist, today_s):
         return
@@ -360,21 +363,8 @@ async def send_task(bot, florist, task_type, scheduled_time, force=False):
 
 
 async def send_missed_tasks(bot, user, now_time_str):
-    """Если флорист открыла смену позже расписания — досылаем просроченные задачи."""
-    try:
-        h, m = map(int, now_time_str.split(":"))
-        t = h * 60 + m
-    except Exception:
-        return
-    schedule = [
-        ("vitrina_bouquets", 14 * 60, await db.get_setting("vitrina_bouquets_time", "14:00")),
-        ("flowwow", 15 * 60, await db.get_setting("flowwow_time", "15:00")),
-        ("vitrina_compositions", 18 * 60, await db.get_setting("vitrina_compositions_time", "18:00")),
-    ]
-    for task_type, task_min, task_time in schedule:
-        if t > task_min:
-            if not await db.get_pending_task(user["id"], task_type, today()):
-                await send_task(bot, user, task_type, task_time)
+    """Old late-opening built-ins are retired; new templates use their own scheduler."""
+    return None
 
 
 # ── Callbacks ─────────────────────────────────────────────
@@ -1321,6 +1311,8 @@ async def dispatch_callback(update, ctx):
 # ── Фото ──────────────────────────────────────────────────
 
 async def resend_task_kb(bot, florist, task_type, task_id):
+    if task_type in LEGACY_TASK_TYPES:
+        return None
     from app.bot.message_style import notification
     titles = {"vitrina_bouquets": "Витрина букетов", "vitrina_compositions": "Витрина композиций",
               "flowwow": "Обновление Flowwow", "flowwow_copy": "Копирование в Flowwow"}
@@ -1499,6 +1491,9 @@ async def photo_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     # Ручной отчёт
     if "manual_task_type" in ctx.user_data:
         task_type = ctx.user_data.pop("manual_task_type")
+        if task_type in LEGACY_TASK_TYPES:
+            await legacy_task_disabled(update)
+            return
         task_id = await db.create_task(task_type, user["id"], today(), now_time())
         task = await db.get_task(task_id)
         if task and await task_completion.complete(task, user, photo=file_id, submitted=True, rating_buttons=True):
@@ -2602,28 +2597,33 @@ async def cmd_settings(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Настройки:", reply_markup=kb.settings_main_kb())
 
 
+async def legacy_task_disabled(update):
+    await update.effective_message.reply_text(
+        "📋 <b>Старые задания отключены</b>\nИспользуйте задачи из новых шаблонов.", parse_mode="HTML")
+
+
 async def cmd_manual_vitrina_bukety(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = await db.get_user(update.effective_user.id)
     if not user or user["role"] != "florist":
         return
-    ctx.user_data["manual_task_type"] = "vitrina_bouquets"
-    await update.message.reply_text("Пришли фото витрины готовых букетов:")
+    ctx.user_data.pop("manual_task_type", None)
+    await legacy_task_disabled(update)
 
 
 async def cmd_manual_vitrina_komp(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = await db.get_user(update.effective_user.id)
     if not user or user["role"] != "florist":
         return
-    ctx.user_data["manual_task_type"] = "vitrina_compositions"
-    await update.message.reply_text("Пришли фото витрины готовых композиций:")
+    ctx.user_data.pop("manual_task_type", None)
+    await legacy_task_disabled(update)
 
 
 async def cmd_manual_flowwow(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = await db.get_user(update.effective_user.id)
     if not user or user["role"] != "florist":
         return
-    ctx.user_data["manual_task_type"] = "flowwow"
-    await update.message.reply_text("Пришли фото или скрин Flowwow:")
+    ctx.user_data.pop("manual_task_type", None)
+    await legacy_task_disabled(update)
 
 
 async def cmd_pravila(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2866,43 +2866,19 @@ async def cmd_test_alert(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_test_vitrina(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await is_director(update.effective_user.id):
         return
-    today_s = today()
-    workers = await db.get_working_florists(today_s)
-    if not workers:
-        await update.message.reply_text("Нет флористов на смене сегодня.")
-        return
-    for f in workers:
-        async with db.pool().acquire() as conn:
-            await conn.execute("DELETE FROM tasks WHERE assigned_to = $1 AND type = $2 AND date = $3",
-                               f["id"], "vitrina_bouquets", today_s)
-        await send_task(ctx.bot, f, "vitrina_bouquets", now_time())
-    await update.message.reply_text(f"Отправила задачу витрины букетов {len(workers)} флористам.")
+    await legacy_task_disabled(update)
 
 
 async def cmd_test_komp(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await is_director(update.effective_user.id):
         return
-    today_s = today()
-    workers = await db.get_working_florists(today_s)
-    if not workers:
-        await update.message.reply_text("Нет флористов на смене сегодня.")
-        return
-    for f in workers:
-        await send_task(ctx.bot, f, "vitrina_compositions", now_time())
-    await update.message.reply_text(f"Отправила задачу витрины композиций {len(workers)} флористам.")
+    await legacy_task_disabled(update)
 
 
 async def cmd_test_flowwow(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await is_director(update.effective_user.id):
         return
-    today_s = today()
-    workers = await db.get_working_florists(today_s)
-    if not workers:
-        await update.message.reply_text("Нет флористов на смене сегодня.")
-        return
-    for f in workers:
-        await send_task(ctx.bot, f, "flowwow", now_time())
-    await update.message.reply_text(f"Отправила задачу Flowwow {len(workers)} флористам.")
+    await legacy_task_disabled(update)
 
 
 async def cmd_test_reminder(update: Update, ctx: ContextTypes.DEFAULT_TYPE):

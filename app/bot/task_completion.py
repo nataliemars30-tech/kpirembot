@@ -6,6 +6,7 @@ from uuid import uuid4
 from telegram import InputFile
 
 from app import db
+from app.legacy_tasks import active_task_sql, is_builtin_task
 from app.bot import keyboards
 from app.bot.message_style import notification, when
 from app.utils import MSK, today
@@ -18,7 +19,7 @@ REPORT_EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "web
 
 
 def can_complete(task):
-    return not task.get("rollover_missed") and (
+    return not is_builtin_task(task) and not task.get("rollover_missed") and (
         task["status"] in COMPLETABLE_STATUSES
         or (task["status"] == "missed" and task["date"] == today())
     )
@@ -28,9 +29,10 @@ async def change_open_status(task, status):
     if not can_complete(task):
         return False
     async with db.pool().acquire() as conn:
-        return bool(await conn.fetchval("""
+        return bool(await conn.fetchval(f"""
             UPDATE tasks SET status=$5
             WHERE id=$1 AND NOT rollover_missed AND status=$2 AND date=$3
+              AND {active_task_sql()}
               AND assigned_to IS NOT DISTINCT FROM $4::integer
             RETURNING id
         """, task["id"], task["status"], task["date"], task["assigned_to"], status))
@@ -45,10 +47,11 @@ async def complete(task, actor, *, photo=None, report=None, submitted=False, rat
         if report:
             await conn.execute("INSERT INTO task_attachments (id,media_type,content) VALUES ($1,$2,$3)",
                                report_id, *report)
-        updated = await conn.fetchrow("""
+        updated = await conn.fetchrow(f"""
             UPDATE tasks SET status=$2,submitted_at=$3,photo_file_id=COALESCE($4, photo_file_id),
                              report_attachment_id=COALESCE($8,report_attachment_id)
             WHERE id=$1 AND NOT rollover_missed AND status=$5 AND date=$6
+                AND {active_task_sql()}
                 AND assigned_to IS NOT DISTINCT FROM $7::integer
                 AND ($4::text IS NOT NULL OR $8::uuid IS NOT NULL OR coalesce(require_photo,0)=0)
                 AND ($8::uuid IS NULL OR coalesce(require_photo,0)<>0)

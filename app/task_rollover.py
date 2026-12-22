@@ -2,6 +2,7 @@
 from datetime import date, timedelta
 
 from app import db
+from app.legacy_tasks import active_task_sql
 from app.roster import name_key
 
 
@@ -17,17 +18,19 @@ async def roll_unfinished_tasks(current: date) -> int:
         await conn.execute("SELECT pg_advisory_xact_lock(1598794302)")
         count = 0
         while True:
-            rows = await conn.fetch("""
+            rows = await conn.fetch(f"""
                 SELECT id FROM tasks WHERE date >= $1 AND date < $2 AND NOT rollover_missed
+                    AND {active_task_sql()}
                     AND status IN ('pending','in_hour','waiting_photo','waiting_reason','missed','no','missed_mandatory')
                 ORDER BY date, id LIMIT 500
             """, start, current.isoformat())
             if not rows:
                 break
             for row in rows:
-                task = await conn.fetchrow("""
+                task = await conn.fetchrow(f"""
                     SELECT t.*, u.name, u.role FROM tasks t LEFT JOIN users u ON t.assigned_to=u.id
                     WHERE t.id=$1 AND NOT t.rollover_missed
+                        AND {active_task_sql('t')}
                         AND t.status IN ('pending','in_hour','waiting_photo','waiting_reason','missed','no','missed_mandatory')
                     FOR UPDATE OF t
                 """, row["id"])

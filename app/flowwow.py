@@ -271,25 +271,25 @@ _audited_past_demands = set()
 
 
 async def audit_past_demand(order):
-    """Read-only creation/date audit, once per linked historical order per start."""
+    """Read-only audit for linked past/today orders, once per document per start."""
     demand_id = order.get("ms_demand_id")
-    if not demand_id or order["delivery_date"] >= today() or demand_id in _audited_past_demands or not _configured_token():
+    if not demand_id or order["delivery_date"] > today() or demand_id in _audited_past_demands or not _configured_token():
         return
     try:
         async with httpx.AsyncClient(timeout=10) as client:
             response = await client.get(f"{API_ROOT}entity/demand/{demand_id}",
                                         headers={"Authorization": f"Bearer {_configured_token()}"})
             if response.status_code == 404:
-                log.info("Flowwow historical demand audit order=%s delivery=%s demand=%s deleted=true",
+                log.info("Flowwow demand audit order=%s delivery=%s demand=%s deleted=true",
                          order["id"], order["delivery_date"], demand_id)
             else:
                 response.raise_for_status()
                 document = response.json()
-                log.info("Flowwow historical demand audit order=%s delivery=%s demand=%s name=%s moment=%s created=%s",
+                log.info("Flowwow demand audit order=%s delivery=%s demand=%s name=%s moment=%s created=%s",
                          order["id"], order["delivery_date"], demand_id, document.get("name"), document.get("moment"), document.get("created"))
             _audited_past_demands.add(demand_id)
     except Exception:
-        log.warning("Flowwow historical demand audit unavailable for order %s", order["id"])
+        log.warning("Flowwow demand audit unavailable for order %s", order["id"])
 
 
 async def sync_flowwow_orders(days_back: int = 2, days_ahead: int = 14) -> int:
@@ -328,6 +328,9 @@ async def sync_flowwow_orders(days_back: int = 2, days_ahead: int = 14) -> int:
             order = normalize_order(raw)
             order["ms_demand_id"] = demand_links.get(order["id"])
             order["settlement"] = finance
+            if needs_demand or order['delivery_date'] == today():
+                log.info("Flowwow order snapshot order=%s delivery=%s status=%s linked=%s",
+                         order['id'], order['delivery_date'], order['status'], bool(order.get('ms_demand_id')))
             await audit_past_demand(order)
             scheduled = await db.get_scheduled_florists(order["delivery_date"])
             order["assigned_to"] = scheduled[0]["id"] if scheduled else None
@@ -337,6 +340,8 @@ async def sync_flowwow_orders(days_back: int = 2, days_ahead: int = 14) -> int:
                 demand_id = await ensure_moysklad_demand(order)
                 if demand_id:
                     await db.set_flowwow_demand_id(order["id"], demand_id)
+                    order['ms_demand_id'] = demand_id
+                    await audit_past_demand(order)
         return saved
 
 

@@ -60,7 +60,7 @@ async def recipe(client, item, shop_id, flowwow_headers):
             item["_saved_recipe"] = True
             log.info("Flowwow product %s uses saved mini-bot recipe", product.get("productId"))
     if not isinstance(components, list) or not components:
-        raise MissingRecipe("В карточке Flowwow не заполнен состав")
+        raise MissingRecipe("В ответе API Flowwow нет состава товара")
     result = []
     for component in components:
         name = str(component.get("name") or "").strip()
@@ -192,12 +192,22 @@ def priced_positions(components, total_kopecks):
 async def demand_positions(client: httpx.AsyncClient, order, *, shop_id, flowwow_headers, moysklad_headers, unresolved=None):
     items = json.loads(order.get("items_json") or "[]")
     if not items:
-        raise RuntimeError("В заказе Flowwow отсутствуют товары")
+        if unresolved is None:
+            raise MissingRecipe("В заказе Flowwow отсутствуют товары")
+        unresolved.append("Flowwow не передал товары заказа; цветы и упаковка не списаны")
+        return []
     counts = {}
     names = {}
     for item in items:
         multiplier = positive_count(item.get("count"))
-        components = await recipe(client, item, shop_id, flowwow_headers)
+        try:
+            components = await recipe(client, item, shop_id, flowwow_headers)
+        except MissingRecipe as error:
+            if unresolved is None:
+                raise
+            label = str(item.get('name') or item.get('offer_id') or item.get('product_id') or 'товар')[:200]
+            unresolved.append(f"Не получен состав «{label}» × {multiplier}: {error}; цветы и упаковка не списаны")
+            continue
         if item.get("_saved_recipe"):
             order["saved_recipe"] = True
         for name, quantity in components:

@@ -15,6 +15,66 @@ def product(name="Роза", number="rose"):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('has_known_product', [False, True])
+async def test_missing_recipe_does_not_block_known_components_or_create_catalogue_entries(has_known_product):
+    requests = []
+    def handler(request):
+        requests.append(request)
+        if request.url.host == 'apis.flowwow.com':
+            offer_id = json.loads(request.content)['offerIds'][0]
+            return httpx.Response(200,json={'items':[{'offerId':offer_id, **({'consist':[
+                {'name':'Роза','val':5,'measure':1}]} if offer_id=='known' else {})}]})
+        assert request.method == 'GET'
+        return httpx.Response(200,json={'rows':[product()]})
+    items = [{'offer_id':'unknown','name':'Букет без состава','count':2}]
+    if has_known_product:
+        items.append({'offer_id':'known','name':'Букет с составом','count':1})
+    unresolved=[]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        positions=await demand_positions(client,{'items_json':json.dumps(items),'price_kopecks':1770400},
+            shop_id=260,flowwow_headers={},moysklad_headers={},unresolved=unresolved)
+    assert len(positions) == int(has_known_product)
+    if positions:
+        assert positions[0]['quantity']==5 and positions[0]['price']==50000 and positions[0]['discount']==0
+    assert 'Букет без состава' in unresolved[0] and '× 2' in unresolved[0]
+    assert 'не списаны' in unresolved[0]
+    assert not any(request.method=='POST' and request.url.host=='api.moysklad.ru' for request in requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('items_missing', [False, True])
+async def test_empty_missing_recipe_shipment_is_created_once_with_payout(monkeypatch, items_missing):
+    current=None
+    writes=[]
+    def handler(request):
+        nonlocal current
+        if request.url.host=='apis.flowwow.com':
+            return httpx.Response(200,json={'items':[{'offerId':'no-recipe'}]})
+        assert request.url.path.endswith('/entity/demand')
+        if request.method=='GET':return httpx.Response(200,json={'rows':[current] if current else []})
+        assert request.method=='POST'
+        body=json.loads(request.content);writes.append(body)
+        current={'id':'created-empty',**body}
+        return httpx.Response(201,json=current)
+    monkeypatch.setattr(flowwow,'_configured_token',lambda:'ms')
+    monkeypatch.setattr(flowwow,'_moysklad_defaults',AsyncMock(return_value={
+        'organization':{},'agent':{},'store':{},'sales_channel':None}))
+    order={'id':42,'status':1,'delivery_date':'2026-12-22','time_from':'14:00',
+        'client_name':'Тест','delivery_type':'Самовывоз','price_kopecks':3150000,
+        'items_json':json.dumps([] if items_missing else [{'offer_id':'no-recipe','count':1,'name':'Букет'}]),
+        'settlement':{'paid_kopecks':3150000,'deductions_kopecks':1379600,'net_kopecks':1770400}}
+    factory=httpx.AsyncClient
+    with patch.object(flowwow.httpx,'AsyncClient',side_effect=lambda **kwargs:factory(transport=httpx.MockTransport(handler),**kwargs)):
+        assert await flowwow.ensure_moysklad_demand(order)=='created-empty'
+        current['description']='Ручная правка'
+        assert await flowwow.ensure_moysklad_demand(order)=='created-empty'
+    assert len(writes)==1 and writes[0]['positions']==[]
+    assert 'к выплате 17704.00 ₽' in writes[0]['description']
+    assert 'не списаны' in writes[0]['description']
+    assert current['description']=='Ручная правка'
+
+
+@pytest.mark.asyncio
 async def test_recipe_stock_quantities_total_and_distinct_tokens():
     requests = []
 

@@ -171,11 +171,14 @@ async def test_number_repair_only_writes_name_and_checks_live_document_again(mon
     async def acquire():yield SimpleNamespace(transaction=transaction,execute=AsyncMock())
     monkeypatch.setattr(numbering.db,'pool',lambda:SimpleNamespace(acquire=acquire))
     receipt=AsyncMock();monkeypatch.setattr(numbering.db,'set_setting',receipt)
+    marker=AsyncMock(return_value=None);monkeypatch.setattr(numbering.db,'get_setting',marker)
     monkeypatch.setattr(numbering,'_configured_token',lambda:'fixture')
     monkeypatch.setattr(numbering,'shipment_details',AsyncMock())
     factory=httpx.AsyncClient
     with patch.object(numbering.httpx,'AsyncClient',side_effect=lambda **kw:factory(transport=httpx.MockTransport(transport),**kw)):
         await numbering.repair_inherited_numbers([dict(row)],set(),set())
+        marker.return_value='recorded'
+        row['name']='FW-123'  # The owner changed the name back manually.
         await numbering.repair_inherited_numbers([dict(row,name='FW-123')],set(),set())
     assert writes==[{'name':'03574'}]
     assert row['sum']==500000 and row['positions']['rows'][0]['price']==100000

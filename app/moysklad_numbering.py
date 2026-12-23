@@ -39,6 +39,11 @@ async def repair_inherited_numbers(rows, order_ids, demand_ids):
         async with httpx.AsyncClient(timeout=20) as client:
             snapshot = await demand_snapshot(client, headers)
             for candidate in reversed(candidates):
+                receipt_key = f"numbering_repair_20261223_{candidate['id']}"
+                if await db.get_setting(receipt_key):
+                    # A later manual number change must never trigger this
+                    # one-time correction again, even if it restores FW-.
+                    continue
                 response = await client.get(f"{API_ROOT}entity/demand/{candidate['id']}", headers=headers)
                 response.raise_for_status()
                 fresh = response.json()
@@ -49,7 +54,7 @@ async def repair_inherited_numbers(rows, order_ids, demand_ids):
                 receipt = {'id':fresh['id'], 'old_name':fresh['name'], 'new_name':name}
                 # Persist the plan independently BEFORE the external mutation;
                 # retry also re-reads the live name, so it cannot rename twice.
-                await db.set_setting(f"numbering_repair_20261223_{fresh['id']}", json.dumps(receipt))
+                await db.set_setting(receipt_key, json.dumps(receipt))
                 update = await client.put(f"{API_ROOT}entity/demand/{fresh['id']}",
                                           headers=headers, json={'name':name})
                 update.raise_for_status()

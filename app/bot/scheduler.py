@@ -15,7 +15,7 @@ from app.legacy_tasks import active_task_sql, retirement_counts
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from app.bot.message_style import notification, when
 from app.bot import keyboards as kb
-from app.bot import shifts, order_approvals, task_assignments
+from app.bot import shifts, order_approvals, task_assignments, task_completion
 from app.bot.task_reminders import REMINDER_INTERVAL
 from app.task_rollover import roll_unfinished_tasks
 from app.config import TIMEZONE
@@ -119,6 +119,8 @@ async def job_timeout_check(app):
 
 async def job_autorating(app):
     """Авто-оценка «Норм», если директор не оценил за 24 часа."""
+    if not task_completion.TASK_RATINGS_ENABLED:
+        return
     tasks = await db.get_unrated_tasks(24)
     for t in tasks:
         await db.update_task(t["id"], rating=1, status="rated", rated_at=now_iso())
@@ -563,6 +565,8 @@ def setup_scheduler(app) -> AsyncIOScheduler:
     scheduler = AsyncIOScheduler(timezone=tz)
 
     async def _setup():
+        if not task_completion.TASK_RATINGS_ENABLED:
+            log.info("Task ratings paused; completion/photo delivery enabled; auto-rating disabled")
         try:
             log.info("Legacy built-in tasks disabled; read-only inventory: %s", await retirement_counts())
         except Exception as exc:
@@ -587,7 +591,8 @@ def setup_scheduler(app) -> AsyncIOScheduler:
         if flowwow_configured():
             scheduler.add_job(wrapn(job_flowwow_sync), "interval", minutes=3, next_run_time=now_msk())
         scheduler.add_job(wrapn(job_timeout_check), "interval", minutes=5)
-        scheduler.add_job(wrapn(job_autorating), "interval", hours=1)
+        if task_completion.TASK_RATINGS_ENABLED:
+            scheduler.add_job(wrapn(job_autorating), "interval", hours=1)
         scheduler.add_job(wrapn(job_bouquet_check_4day), CronTrigger(hour=12, minute=0, timezone=tz),
                           misfire_grace_time=3600)
         scheduler.add_job(wrapn(job_bouquet_check_6day), CronTrigger(hour=12, minute=0, timezone=tz),

@@ -119,7 +119,7 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
                 if expected == 200:
                     self.assertEqual(self.complete.await_args.args[1]["id"], EMPLOYEES[actor]["id"])
                     self.assertTrue(self.complete.await_args.kwargs["notify"])
-                    self.assertTrue(self.complete.await_args.kwargs["rating_buttons"])
+                    self.assertFalse(self.complete.await_args.kwargs["rating_buttons"])
         self.task["visibility"] = "private"
         self.actor = 104
         self.assertEqual((await self.client.get("/api/task/17")).status_code, 404)
@@ -169,7 +169,8 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
         async def transition(task, employee, *, report, rating_buttons, notify):
             self.assertEqual(employee["id"], 3)
             self.assertEqual(report, ("image/png", photo))
-            self.assertTrue(notify and rating_buttons)
+            self.assertTrue(notify)
+            self.assertFalse(rating_buttons)
             self.task.update(status="done", report_attachment_id="saved")
             return True
 

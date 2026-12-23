@@ -59,7 +59,7 @@ class TaskCompletionTest(unittest.IsolatedAsyncioTestCase):
         db_conn.execute.assert_awaited_once()
         self.assertIn("task_completion_delivery", db_conn.execute.await_args.args[0])
         self.assertIn("Арсен", db_conn.execute.await_args.args)
-        self.assertIs(db_conn.execute.await_args.args[6], True)
+        self.assertIs(db_conn.execute.await_args.args[6], False)
 
     async def test_notification_escapes_text_and_retries_after_telegram_error(self):
         row = dict(task_id=19, title="<Проверка>", actor_name="Арсен & команда",
@@ -83,7 +83,7 @@ class TaskCompletionTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("delivered_at", db_conn.execute.await_args.args[0])
 
 
-    async def test_completion_delivery_prompts_director_for_rating(self):
+    async def test_already_queued_rating_request_delivers_without_rating_buttons(self):
         row = dict(task_id=19, title="Проверка", actor_name="Арсен",
                    completed_at=MSK.localize(datetime(2026, 12, 19, 12)), photo_id=None, rating_buttons=True)
         conn = SimpleNamespace(transaction=transaction, execute=AsyncMock(), fetch=AsyncMock(return_value=[row]))
@@ -96,8 +96,54 @@ class TaskCompletionTest(unittest.IsolatedAsyncioTestCase):
             await task_completion.deliver(bot)
         call = bot.send_message.await_args
         self.assertEqual(call.args[0],101)
-        self.assertIn("Оцените выполнение задачи",call.args[1])
+        self.assertIn("Задача выполнена",call.args[1])
+        self.assertNotIn("Оцените выполнение задачи",call.args[1])
         self.assertEqual(call.kwargs["parse_mode"],"HTML")
-        buttons = call.kwargs["reply_markup"].inline_keyboard[0]
-        self.assertEqual([button.callback_data for button in buttons],["rate:0:19","rate:1:19","rate:2:19"])
-        self.assertTrue(any("director_msg_id" in item.args[0] for item in conn.execute.await_args_list))
+        self.assertIsNone(call.kwargs["reply_markup"])
+        self.assertFalse(any("director_msg_id" in item.args[0] for item in conn.execute.await_args_list))
+
+    async def test_old_rating_button_cannot_change_existing_task_or_points(self):
+        from app.bot import handlers
+        for rating in (0, 1, 2):
+            with self.subTest(rating=rating):
+                message = SimpleNamespace(edit_reply_markup=AsyncMock(), reply_text=AsyncMock())
+                query = SimpleNamespace(data=f"rate:{rating}:19", message=message, answer=AsyncMock(),
+                                        from_user=SimpleNamespace(id=101))
+                update_task = AsyncMock()
+                with patch.multiple(handlers.db, get_user=AsyncMock(return_value={'id':1,'role':'director','active':1}),
+                                    update_task=update_task), \
+                     patch.object(handlers, 'is_director', AsyncMock(return_value=True)):
+                    await handlers.callback_handler(SimpleNamespace(callback_query=query), SimpleNamespace())
+                    update_task.assert_not_awaited()
+                query.answer.assert_awaited_once()
+                message.edit_reply_markup.assert_awaited_once_with(reply_markup=None)
+                self.assertIn('временно отключена', message.reply_text.await_args.args[0])
+
+    async def test_autorating_is_paused_without_reading_or_updating_tasks(self):
+        from app.bot import scheduler
+        get_unrated_tasks, update_task = AsyncMock(), AsyncMock()
+        with patch.multiple(scheduler.db, get_unrated_tasks=get_unrated_tasks, update_task=update_task):
+            await scheduler.job_autorating(SimpleNamespace())
+            get_unrated_tasks.assert_not_awaited()
+            update_task.assert_not_awaited()
+
+    async def test_existing_photo_report_still_reaches_director_without_evaluation(self):
+        for photo_id, attachment in [('saved-photo',None),(None,'saved-attachment')]:
+            row = dict(task_id=19, title='Проверка', actor_name='Аня',
+                       completed_at=MSK.localize(datetime(2026,12,19,12)), photo_id=photo_id,
+                       report_attachment_id=attachment, rating_buttons=True)
+            conn = SimpleNamespace(transaction=transaction, execute=AsyncMock(), fetch=AsyncMock(return_value=[row]),
+                                   fetchrow=AsyncMock(return_value={'media_type':'image/jpeg','content':b'report'}))
+            @asynccontextmanager
+            async def acquire():
+                yield conn
+            bot = SimpleNamespace(send_photo=AsyncMock(return_value=SimpleNamespace(message_id=7)),
+                                  send_document=AsyncMock(return_value=SimpleNamespace(message_id=7)))
+            with patch.multiple(task_completion.db, pool=lambda:SimpleNamespace(acquire=acquire),
+                                get_director=AsyncMock(return_value={'telegram_id':101})):
+                await task_completion.deliver(bot)
+            delivery = bot.send_photo if photo_id else bot.send_document
+            self.assertIsNone(delivery.await_args.kwargs['reply_markup'])
+            self.assertIn('Задача выполнена',delivery.await_args.kwargs['caption'])
+            self.assertNotIn('Оцените',delivery.await_args.kwargs['caption'])
+            self.assertTrue(any('delivered_at' in call.args[0] for call in conn.execute.await_args_list))

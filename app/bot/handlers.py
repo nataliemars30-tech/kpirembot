@@ -442,7 +442,7 @@ async def dispatch_callback(update, ctx):
                     return await unavailable_callback(q)
                 ctx.user_data["pending_custom_task_id"] = task["id"]
                 await q.message.reply_text("📷 Пришли фото выполненной задачи.", parse_mode="HTML")
-            elif await task_completion.complete(task, user, rating_buttons=True):
+            elif await task_completion.complete(task, user, rating_buttons=task_completion.TASK_RATINGS_ENABLED):
                 await safe_edit(q, "✅ Задача выполнена.")
             else:
                 return await unavailable_callback(q)
@@ -701,6 +701,10 @@ async def dispatch_callback(update, ctx):
         rating, task_id = int(rating), int(task_id)
         if not await is_director(q.from_user.id):
             return await unavailable_callback(q)
+        if not task_completion.TASK_RATINGS_ENABLED:
+            await q.message.edit_reply_markup(reply_markup=None)
+            await q.message.reply_text("📋 Оценка задач временно отключена.", parse_mode="HTML")
+            return
         await db.update_task(task_id, rating=rating, status="rated", rated_at=now_iso())
         txt = f"\n\nОценка: {RATING_LABELS[rating]}"
         await safe_edit(q, (q.message.caption or q.message.text or "") + txt)
@@ -1023,7 +1027,7 @@ async def dispatch_callback(update, ctx):
         if task.get("require_photo"):
             await q.message.reply_text("Для этой задачи нужен фотоотчёт. Выберите «Готово с фото».", parse_mode="HTML")
             return
-        if not await task_completion.complete(task, user, rating_buttons=True):
+        if not await task_completion.complete(task, user, rating_buttons=task_completion.TASK_RATINGS_ENABLED):
             await safe_edit(q, "Задача уже изменилась. Открой её заново.")
             return
         await safe_edit(q, f"✅ {task.get('title') or 'Задача'} — выполнено!")
@@ -1459,7 +1463,7 @@ async def photo_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         task_id = ctx.user_data.pop("pending_custom_task_id")
         task = await db.get_task(task_id)
         if not task or (task["assigned_to"] != user["id"] and not await is_manager(user)) or task["status"] != "waiting_photo" or not await task_completion.complete(
-            task, user, photo=file_id, rating_buttons=True
+            task, user, photo=file_id, rating_buttons=task_completion.TASK_RATINGS_ENABLED
         ):
             await update.message.reply_text("Задача уже изменилась. Открой её заново.")
             return
@@ -1472,7 +1476,7 @@ async def photo_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         task_type = ctx.user_data.pop("pending_task_type", "")
         task = await db.get_task(task_id)
         if not task or task["assigned_to"] != user["id"] or task["status"] != "waiting_photo" or not await task_completion.complete(
-            task, user, photo=file_id, submitted=True, rating_buttons=True
+            task, user, photo=file_id, submitted=True, rating_buttons=task_completion.TASK_RATINGS_ENABLED
         ):
             await update.message.reply_text("Задача уже изменилась. Открой её заново.")
             return
@@ -1496,8 +1500,8 @@ async def photo_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         task_id = await db.create_task(task_type, user["id"], today(), now_time())
         task = await db.get_task(task_id)
-        if task and await task_completion.complete(task, user, photo=file_id, submitted=True, rating_buttons=True):
-            await update.message.reply_text("Фото получено! Отправляю директору на оценку.")
+        if task and await task_completion.complete(task, user, photo=file_id, submitted=True, rating_buttons=task_completion.TASK_RATINGS_ENABLED):
+            await update.message.reply_text("📷 Фото получено. Отправляю Директору.", parse_mode="HTML")
         return
 
     # Букет — фото

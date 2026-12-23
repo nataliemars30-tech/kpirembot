@@ -138,6 +138,8 @@ async def test_scheduler_restarts_keep_all_new_jobs_and_flowwow_import(monkeypat
         'job_kpi_warning', 'job_weekly_report', 'job_monthly_report', 'job_flowwow_sync',
     ]
     assert sorted(registered_jobs(Path('app/bot/scheduler.py').read_text())) == sorted(expected)
+    # Task evaluation is paused separately; its old job must not be scheduled.
+    expected.remove('job_autorating')
     instances = []
     class FakeScheduler:
         def __init__(self, **kwargs):

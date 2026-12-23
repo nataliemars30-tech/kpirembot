@@ -13,6 +13,9 @@ from app.utils import MSK, today
 
 log = logging.getLogger(__name__)
 
+# Temporarily paused by the owner; completion/photo delivery remains enabled.
+TASK_RATINGS_ENABLED = False
+
 DONE_STATUSES = ("done", "rated", "submitted", "ack")
 COMPLETABLE_STATUSES = ("pending", "in_hour", "waiting_photo")
 REPORT_EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
@@ -41,6 +44,7 @@ async def change_open_status(task, status):
 async def complete(task, actor, *, photo=None, report=None, submitted=False, rating_buttons=True, notify=True):
     if not can_complete(task):
         return False
+    rating_buttons = bool(rating_buttons and TASK_RATINGS_ENABLED)
     now = datetime.now(MSK)
     report_id = uuid4() if report else None
     async with db.pool().acquire() as conn, conn.transaction():
@@ -86,7 +90,7 @@ async def deliver(bot):
             completed = row["completed_at"].astimezone(MSK)
             text = notification("✅ Задача выполнена", f"{row['actor_name']} · {row['title']}",
                                 when(completed.date().isoformat(), completed.strftime("%H:%M")))
-            markup = keyboards.rating_kb(row["task_id"]) if row["rating_buttons"] else None
+            markup = keyboards.rating_kb(row["task_id"]) if TASK_RATINGS_ENABLED and row["rating_buttons"] else None
             if markup:
                 text += "\nОцените выполнение задачи."
             try:
@@ -110,5 +114,5 @@ async def deliver(bot):
             else:
                 await conn.execute("UPDATE task_completion_delivery SET delivered_at=now() WHERE task_id=$1", row["task_id"])
                 log.info("Task completion delivered: task=%s rating_buttons=%s", row["task_id"], bool(markup))
-                if row["rating_buttons"]:
+                if markup:
                     await conn.execute("UPDATE tasks SET director_msg_id=$2 WHERE id=$1", row["task_id"], message.message_id)

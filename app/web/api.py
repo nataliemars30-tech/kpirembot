@@ -1127,7 +1127,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
                 raise HTTPException(status_code=400, detail="Уже выполнена")
             if task.get("require_photo"):
                 raise HTTPException(status_code=400, detail="Для этой задачи нужен фотоотчёт")
-            if not await task_completion.complete(task, u, rating_buttons=True, notify=not test_mode):
+            if not await task_completion.complete(task, u, rating_buttons=task_completion.TASK_RATINGS_ENABLED, notify=not test_mode):
                 raise HTTPException(409, "Задача уже изменилась. Откройте её заново.")
         elif action == "snooze":
             if task["status"] in DONE_STATUSES:
@@ -1173,7 +1173,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         photo = bytes(content)
         media_type = await asyncio.to_thread(validate_report_image, photo, media_type)
         if not await task_completion.complete(task, employee, report=(media_type, photo),
-                                              rating_buttons=True, notify=not test_mode):
+                                              rating_buttons=task_completion.TASK_RATINGS_ENABLED, notify=not test_mode):
             raise HTTPException(409, "Задача уже изменилась. Откройте её заново.")
         return {"ok": True}
 

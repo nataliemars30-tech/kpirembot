@@ -314,10 +314,6 @@ async def init_db():
                 retry_after TIMESTAMPTZ NOT NULL DEFAULT now()
             );
             ALTER TABLE task_completion_delivery ADD COLUMN IF NOT EXISTS report_attachment_id UUID REFERENCES task_attachments(id);
-            UPDATE task_completion_delivery q SET rating_buttons=true
-            WHERE q.delivered_at IS NULL AND NOT q.rating_buttons
-                AND EXISTS (SELECT 1 FROM tasks t WHERE t.id=q.task_id AND t.rating IS NULL
-                    AND t.status IN ('done','submitted','ack') AND NOT t.rollover_missed);
             CREATE TABLE IF NOT EXISTS task_assignment_delivery (
                 task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
                 employee_id INTEGER NOT NULL,

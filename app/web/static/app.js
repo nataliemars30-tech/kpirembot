@@ -281,17 +281,6 @@ async function renderDay(version = state.viewVersion) {
   const shiftTaskMins = shiftTasks.reduce((total, task) => total + (task.done && task.actual_minutes ? task.actual_minutes : (task.duration_min || 30)), 0);
   const shiftHtml = renderShiftTime(shiftTaskMins, isOffice ? 0 : salesMins, isOff, isOffice ? 720 : 660);
 
-  const showSalesList = isFlorist && (ME.role !== "director" || data.salesSync === "test" ||
-    data.salesSync === "unconfigured" || isOff);
-  const localSales = showSalesList && sales.length ? `
-    <div class="card">
-      <div class="summary-stat-label">Продажи за смену · время расчётное</div>
-      ${sales.map(s => `
-        <div class="shipment-row"><span class="shipment-origin"><strong class="shipment-channel">${esc(s.channel || "Канал не указан")}</strong><small>${esc(s.kind)} №${esc(s.number)}</small></span>
-          <span class="shipment-amount"><strong>${fmt(s.price)} ₽</strong><small>${hoursAndMinutes(s.minutes)}${s.points ? " · " + fmt(s.points) + " б." : ""}</small></span>
-        </div>`).join("")}
-    </div>` : "";
-
   if (version !== state.viewVersion) return;
   container.innerHTML = `
     <div style="display:flex;justify-content:space-between;margin-bottom:10px;">
@@ -301,7 +290,6 @@ async function renderDay(version = state.viewVersion) {
     </div>
     ${tiles}
     <div id="dayShiftBlock" data-minutes="${shiftTaskMins}">${shiftHtml}</div>
-    ${localSales}
     ${isFlorist ? salesSyncNotice(data.salesSync) : ""}
     ${notificationTest && !fid ? notificationTestCard(notificationTest) : ""}
     <div class="section-head">

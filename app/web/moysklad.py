@@ -155,6 +155,7 @@ async def demand_collection(params: dict) -> dict:
 async def shipment_details(rows: list[dict]) -> None:
     orders = {}
     channels = {}
+    states = None
     gate = asyncio.Semaphore(4)
 
     async def lookup(collection, ref, params):
@@ -165,6 +166,16 @@ async def shipment_details(rows: list[dict]) -> None:
                 return {}
 
     async def enrich(item):
+        nonlocal states
+        state = item.get("state") or {}
+        if (state_id := _reference_id(state)) and not state.get("name"):
+            if states is None:
+                states = asyncio.create_task(lookup("demand", "metadata", {}))
+            metadata = await states
+            match = next((value for value in metadata.get("states", [])
+                          if _reference_id(value) == state_id), None)
+            if match:
+                item["state"] = {**state, **match}
         order = item.get("customerOrder") or {}
         if (order_id := _reference_id(order)) and not order.get("name"):
             if order_id not in orders:
@@ -210,6 +221,7 @@ async def shipment_day(day: date, include_summary: bool, limit: int, offset: int
             "owner_id": _reference_id(item.get("owner")),
             "customer_order_id": _reference_id(order), "order_number": order.get("name"),
             "channel": channel_name(item), "sum_kopecks": amount,
+            "shipment_type": showcase_label(item),
             "points": shipment_points(amount) if item.get("applicable") and amount > 0 else 0,
             "minutes": estimated_minutes(amount) if item.get("applicable") and amount > 0 else 0,
         })
@@ -225,6 +237,15 @@ async def shipment_day(day: date, include_summary: bool, limit: int, offset: int
 def _norm_state_name(value: str) -> str:
     cleaned = re.sub(r"[-_]+", " ", str(value or "").casefold())
     return " ".join(cleaned.split())
+
+
+def showcase_label(item: dict) -> str | None:
+    state = _norm_state_name((item.get("state") or {}).get("name"))
+    if state in {"букет витрина", "букет витирина"}:
+        return "Готовый букет"
+    if state in {"композиция витрина", "композиция витирина"}:
+        return "Готовая композиция"
+    return None
 
 
 async def showcase_shipments():

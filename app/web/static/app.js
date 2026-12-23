@@ -517,7 +517,7 @@ async function loadShipments(day, fid, accounted, offset = 0) {
       return `<button class="shipment-row" data-shipment-index="${index}">
         <span class="shipment-origin">
           <span><strong class="shipment-time">${esc(item.document_time?.slice(11, 16) || "—")}</strong> <span>№${esc(item.number)}</span></span>
-          <small>${esc(item.channel || "Канал не указан")}${item.order_number ? " · Заказ №" + esc(item.order_number) : ""}${note}</small>
+          <small>${esc(item.channel || item.shipment_type || "Канал не указан")}${item.order_number ? " · Заказ №" + esc(item.order_number) : ""}${note}</small>
         </span>
         <span class="shipment-amount"><span>${fmt(item.sum_kopecks / 100)} ₽</span><small>${fmt(item.points)} б.${item.minutes ? " · " + hoursAndMinutes(item.minutes) : ""}</small></span>
       </button>`;
@@ -543,7 +543,7 @@ function addPageButton(container, text, action) {
 }
 
 async function openShipment(shipment, offset = 0) {
-  openModal(`<div class="section-title">${esc(shipment.channel || "Канал не указан")}</div>
+  openModal(`<div class="section-title">${esc(shipment.channel || shipment.shipment_type || "Канал не указан")}</div>
     <div class="shipment-detail-meta">Отгрузка №${esc(shipment.number)}${shipment.document_time ? " · " + esc(shipment.document_time.slice(11, 16)) : ""}${shipment.order_number ? " · Заказ №" + esc(shipment.order_number) : ""} · ${fmt(shipment.points)} б.</div>
     <div id="shipmentPositions" class="summary-stat-label">Загрузка…</div>
     <div class="modal-actions"><button class="btn-primary" onclick="closeModal()">Закрыть</button></div>`);
@@ -1620,7 +1620,7 @@ function assigneeOptions(current) {
   for (const f of ME.florists || []) {
     opts += `<option value="${f.id}" ${String(current) === String(f.id) ? "selected" : ""}>${esc(f.name)}</option>`;
   }
-  return opts;
+  return opts + `<option value="shift" ${current === "shift" ? "selected" : ""}>Флорист на смене</option>`;
 }
 
 function taskDuration(prefix, minutes = 30) {
@@ -1664,7 +1664,7 @@ function openTaskModal(id) {
     ${noTimeToggle("edT", t.scheduled_time)}
     ${taskDuration("edT", t.duration_min)}
     <div class="shift-top-grid">
-      <div class="field"><label>Исполнитель</label><select id="edTAssignee">${assigneeOptions(t.florist_id)}</select></div>
+      <div class="field"><label>Исполнитель</label><select id="edTAssignee">${assigneeOptions(t.assign_mode === "shift" ? "shift" : t.florist_id)}</select></div>
       <div class="field"><label>Видимость</label>
         <select id="edTVis">
           <option value="all" ${t.visibility === "all" ? "selected" : ""}>Видно всем</option>
@@ -2099,7 +2099,7 @@ function openNewTaskModal(ds) {
       </div>
     </div>
     <div class="shift-top-grid">
-      ${isManager ? `<div class="field"><label>Кому</label><select id="nwTAssignee">${assigneeOptions("my") + '<option value="shift">Флорист на смене</option>'}</select></div>` : ""}
+      ${isManager ? `<div class="field"><label>Кому</label><select id="nwTAssignee">${assigneeOptions("my")}</select></div>` : ""}
       <div class="field"><label>Видимость</label>
         <select id="nwTVis">
           <option value="all">Видно всем</option>

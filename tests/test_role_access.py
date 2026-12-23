@@ -392,6 +392,39 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post("/api/tasks/17/status", json={"action": "snooze", "minutes": 30})
         self.assertEqual(response.status_code, 409)
 
+    async def test_edit_assigns_selected_florist_and_shift_including_day_off(self):
+        self.actor = 101
+        with patch.object(api.db, 'queue_task_assignment', AsyncMock()) as queue, \
+             patch.object(api.db, 'get_user_by_id', AsyncMock(return_value=EMPLOYEES[104])), \
+             patch.object(api.db, 'get_scheduled_florists', AsyncMock(return_value=[EMPLOYEES[103]])) as roster:
+            response = await self.client.put('/api/tasks/17', json={'assigned_to':4})
+            self.assertEqual(response.status_code, 200, response.text)
+            api.db.update_task.assert_awaited_with(17, assigned_to=4, assign_mode='fixed')
+            queue.assert_awaited_with(17, 4)
+            response = await self.client.put('/api/tasks/17', json={'assigned_to':'shift'})
+            self.assertEqual(response.status_code, 200, response.text)
+            api.db.update_task.assert_awaited_with(17, assigned_to=3, assign_mode='shift')
+            roster.assert_awaited_with(DAY)
+            roster.return_value = []
+            response = await self.client.put('/api/tasks/17', json={'assigned_to':'shift'})
+            self.assertEqual(response.status_code, 200, response.text)
+            api.db.update_task.assert_awaited_with(17, assigned_to=None, assign_mode='shift')
+
+    async def test_reassigning_repeated_task_preserves_schedule_and_updates_future_owner(self):
+        self.actor = 101
+        self.task.update(template_id=9, assign_mode='fixed', assigned_to=1)
+        template = dict(id=9, config='{"times":["11:15","20:00"]}', assign_mode='shift')
+        with patch.object(api.db, 'get_scheduled_florists', AsyncMock(return_value=[EMPLOYEES[104]])), \
+             patch.object(api.db, 'revise_template_schedule', AsyncMock()) as revise, \
+             patch.object(api.db, 'get_template', AsyncMock(return_value=template)), \
+             patch.object(api.db, 'queue_task_assignment', AsyncMock()), \
+             patch.object(api, 'ensure_recurring_range', AsyncMock()) as regenerate:
+            response = await self.client.put('/api/tasks/17', json={'assigned_to':'shift'})
+            self.assertEqual(response.status_code, 200, response.text)
+            revise.assert_awaited_once_with(9, DAY, current_task_id=17, assigned_to=4, assign_mode='shift')
+            self.assertIs(regenerate.await_args.args[0], template)
+
+
 class BotRoleAccessTest(unittest.IsolatedAsyncioTestCase):
     async def test_old_admin_task_buttons_check_current_role(self):
         from app.bot import handlers

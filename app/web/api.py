@@ -656,9 +656,14 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             if payload.get("assigned_to"):
                 target = payload["assigned_to"]
                 if target == "shift":
-                    kw["assign_mode"] = "shift"
+                    staff = await db.get_scheduled_florists(target_date or task["date"])
+                    kw.update(assign_mode="shift", assigned_to=staff[0]["id"] if staff else None)
                 else:
-                    fl = await db.get_user_by_id(int(target))
+                    try:
+                        target_id = int(target)
+                    except (TypeError, ValueError):
+                        raise HTTPException(400, "Выберите исполнителя") from None
+                    fl = await db.get_user_by_id(target_id)
                     if not fl or (fl["role"] != "florist" and fl["id"] != u["id"]):
                         raise HTTPException(status_code=400, detail="Флорист не найден")
                     kw.update(assigned_to=fl["id"], assign_mode="fixed")
@@ -712,6 +717,15 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         if "recurrence" in payload:
             updated = await db.get_task(task_id)
             await edit_task_recurrence(updated, recurrence)
+        elif task.get("template_id") and "assigned_to" in kw and (
+                kw["assigned_to"] != task.get("assigned_to") or kw["assign_mode"] != task.get("assign_mode")):
+            # Keep the existing recurrence/times, but do not generate tomorrow's
+            # checks for the old owner after an explicit reassignment.
+            await db.revise_template_schedule(task["template_id"], target_date or task["date"],
+                current_task_id=task_id, assigned_to=kw["assigned_to"], assign_mode=kw["assign_mode"])
+            template = await db.get_template(task["template_id"])
+            await ensure_recurring_range(template,
+                max(_date.fromisoformat(target_date or task["date"]), _date.fromisoformat(today())), 62)
         if assignee and assignee != task["assigned_to"] and assignee != u["id"]:
             await db.queue_task_assignment(task_id, assignee)
         elif any(key in kw and kw[key] != task.get(key) for key in

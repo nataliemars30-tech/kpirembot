@@ -1,6 +1,6 @@
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs
 
 import httpx
@@ -140,3 +140,16 @@ class ShipmentMinutesCacheTest(unittest.IsolatedAsyncioTestCase):
         sale = response.json()['sales'][0]
         self.assertEqual((sale['price'], sale['minutes'], sale['points']), (9000, 45, 1))
         self.assertEqual(cached['minutes'], 60)  # Reading does not mutate stored source data.
+
+class ShowcaseShipmentLabelsTest(unittest.IsolatedAsyncioTestCase):
+    async def test_native_status_names_and_metadata_references(self):
+        rows = [dict(state={'meta':{'href':f'{moysklad.API_ROOT}entity/demand/metadata/states/{SHIPMENT_ID}'}})]
+        with patch.object(moysklad, '_read_json', AsyncMock(return_value={'states':[
+            {'id':SHIPMENT_ID,'name':'КОМПОЗИЦИЯ-ВИТРИНА'}]})) as read:
+            await moysklad.shipment_details(rows)
+        self.assertEqual(moysklad.showcase_label(rows[0]), 'Готовая композиция')
+        read.assert_awaited_once()
+        for name in ['БУКЕТ-ВИТРИНА', 'букет_витрина', 'Букет витирина']:
+            self.assertEqual(moysklad.showcase_label({'state':{'name':name}}), 'Готовый букет')
+        self.assertIsNone(moysklad.channel_name(rows[0]))
+        self.assertIsNone(moysklad.showcase_label({'state':{'name':'Продан'}}))

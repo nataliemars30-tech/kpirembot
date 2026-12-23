@@ -78,47 +78,105 @@ def position(ref=FLOWER, kind='product', quantity=5, **extra):
         'href':flowwow.API_ROOT+f'entity/{kind}/{ref}','type':kind}},**extra}
 
 
-def operation(doc=DOC, quantity=-5, cost=100000):
-    return {'operation':{'meta':{'href':flowwow.API_ROOT+f'entity/demand/{doc}','type':'demand'}},
-            'stock':quantity,'sumCost':cost}
+def shipment(doc=DOC):
+    return {'id':doc,'moment':'2026-12-23 14:32:10.000','applicable':True,
+            **{key:{'id':str(UUID(int=idx))} for idx,key in enumerate(('organization','store','agent'),300)}}
+
+
+def profit(cost=100000, quantity=5, ref=FLOWER, kind='product'):
+    return {'assortment':position(ref,kind)['assortment'], 'sellQuantity':quantity,
+            'sellCostSum':cost,'sellSum':99999999}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('native_cost', [0,100000,-100000])
-async def test_actual_operation_cost_is_used_without_sale_price_or_buyprice(native_cost,monkeypatch):
-    async def read(path,params):
-        if path.endswith('/positions'):return {'rows':[position()]}
-        return {'rows':[operation(cost=native_cost),operation(doc=OTHER,cost=999999)]}
-    monkeypatch.setattr(costs,'_read_collection',read)
-    assert await costs.shipment_cost({'id':DOC,'applicable':True})==abs(native_cost)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('row',[{},operation(quantity=-4),operation(quantity=5),
-    {'operation':operation()['operation'],'stock':-5},operation(cost=True),operation(cost='NaN')])
-async def test_missing_incomplete_or_ambiguous_cost_does_not_become_zero(row,monkeypatch):
-    async def read(path,params):
-        return {'rows':[position()] if path.endswith('/positions') else [row]}
-    monkeypatch.setattr(costs,'_read_collection',read)
-    assert await costs.shipment_cost({'id':DOC}) is None
-
-
-@pytest.mark.asyncio
-async def test_component_cache_is_shared_across_shipments_and_adds_document_service_cost(monkeypatch):
+@pytest.mark.parametrize('native_cost', [0,100000,100000.4])
+async def test_native_profit_cost_is_isolated_and_not_inferred_from_sale_price(native_cost,monkeypatch):
     calls=[]
     async def read(path,params):
-        calls.append(path)
-        if path.endswith('/positions'):
-            quantity=5 if DOC in path else 10
-            return {'rows':[position(quantity=quantity),position(ref=SERVICE,kind='service',quantity=2,cost=1500)]}
-        return {'rows':[operation(),operation(doc=OTHER,quantity=-10,cost=200000)]}
+        calls.append((path,params))
+        if path=='entity/demand': return {'rows':[shipment()]}
+        if path.endswith('/positions'): return {'rows':[position()]}
+        return {'rows':[profit(native_cost)]}
     monkeypatch.setattr(costs,'_read_collection',read)
-    assert await asyncio.gather(costs.shipment_cost({'id':DOC}),costs.shipment_cost({'id':OTHER}))==[103000,203000]
-    assert calls.count('report/byoperations/stock')==1
+    assert await costs.shipment_cost(shipment())==round(native_cost)
+    assert calls[-1][0]=='report/profit/byproduct'
+    assert calls[-1][1]['momentFrom']=='2026-12-23 14:32:10'
+    assert 'entityType=demand' in calls[-1][1]['filter']
+    assert 'counterparty=' in calls[-1][1]['filter']
 
 
 @pytest.mark.asyncio
-async def test_cost_permission_failure_does_not_hide_inventory_or_invent_cost(monkeypatch):
-    monkeypatch.setattr(costs,'_read_collection',AsyncMock(side_effect=HTTPException(502,'Нет доступа')))
+@pytest.mark.parametrize('rows', [[],[profit(quantity=4)],[profit(cost=None)],
+    [profit(cost=True)],[profit(cost='NaN')],[profit(cost=-1)],
+    [profit(),profit(ref=SERVICE,kind='service',quantity=1)]])
+async def test_incomplete_cost_stays_unknown(rows,monkeypatch):
+    async def read(path,params):
+        if path=='entity/demand': return {'rows':[shipment()]}
+        return {'rows':[position()] if path.endswith('/positions') else rows}
+    monkeypatch.setattr(costs,'_read_collection',read)
+    assert await costs.shipment_cost(shipment()) is None
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_time_window_is_not_a_document_cost(monkeypatch):
+    read=AsyncMock(return_value={'rows':[shipment(),shipment(OTHER)]})
+    monkeypatch.setattr(costs,'_read_collection',read)
+    assert await costs.shipment_cost(shipment()) is None
+    assert read.await_count==1
+
+
+@pytest.mark.asyncio
+async def test_no_context_or_draft_is_not_zero(monkeypatch):
+    read=AsyncMock()
+    monkeypatch.setattr(costs,'_read_collection',read)
     assert await costs.shipment_cost({'id':DOC}) is None
-    assert await costs.shipment_cost({'id':DOC,'applicable':False}) is None
+    assert await costs.shipment_cost({**shipment(),'applicable':False}) is None
+    read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cost_permission_failure_does_not_break_inventory(monkeypatch):
+    monkeypatch.setattr(costs,'_read_collection',AsyncMock(side_effect=HTTPException(503,'Unavailable')))
+    assert await costs.shipment_cost(shipment()) is None
+
+
+def test_ordinary_number_repair_requires_proven_source_not_just_fw_prefix():
+    from app.moysklad_numbering import ordinary_inherited_number
+    row={'id':DOC,'name':'FW-123','moment':'2026-12-23 13:00:00','salesChannel':{'name':'Студия'}}
+    assert ordinary_inherited_number(row,set(),set())
+    assert not ordinary_inherited_number(row,{'123'},set())
+    assert not ordinary_inherited_number(row,set(),{DOC})
+    assert not ordinary_inherited_number({**row,'externalCode':'flowwow:123'},set(),set())
+    assert not ordinary_inherited_number({**row,'description':'Заказ Flowwow'},set(),set())
+    assert not ordinary_inherited_number({**row,'moment':'2026-12-22 13:00:00'},set(),set())
+    assert not ordinary_inherited_number({**row,'salesChannel':{}},set(),set())
+    assert ordinary_inherited_number({**row,'salesChannel':{},'state':{'name':'БУКЕТ-ВИТРИНА'}},set(),set())
+
+
+@pytest.mark.asyncio
+async def test_number_repair_only_writes_name_and_checks_live_document_again(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from app import moysklad_numbering as numbering
+    row={'id':DOC,'name':'FW-123','moment':'2026-12-23 13:00:00','sum':500000,
+         'positions':{'rows':[{'price':100000,'quantity':5}]},'salesChannel':{'name':'Студия'}}
+    writes=[]
+    def transport(request):
+        if request.method=='PUT':
+            body=json.loads(request.content); writes.append(body);row.update(body)
+        return httpx.Response(200,json={'rows':[row,{'name':'03573'}]} if request.url.path.endswith('/demand') else row)
+    @asynccontextmanager
+    async def transaction():yield
+    @asynccontextmanager
+    async def acquire():yield SimpleNamespace(transaction=transaction,execute=AsyncMock())
+    monkeypatch.setattr(numbering.db,'pool',lambda:SimpleNamespace(acquire=acquire))
+    receipt=AsyncMock();monkeypatch.setattr(numbering.db,'set_setting',receipt)
+    monkeypatch.setattr(numbering,'_configured_token',lambda:'fixture')
+    monkeypatch.setattr(numbering,'shipment_details',AsyncMock())
+    factory=httpx.AsyncClient
+    with patch.object(numbering.httpx,'AsyncClient',side_effect=lambda **kw:factory(transport=httpx.MockTransport(transport),**kw)):
+        await numbering.repair_inherited_numbers([dict(row)],set(),set())
+        await numbering.repair_inherited_numbers([dict(row,name='FW-123')],set(),set())
+    assert writes==[{'name':'03574'}]
+    assert row['sum']==500000 and row['positions']['rows'][0]['price']==100000
+    assert json.loads(receipt.await_args.args[1])['old_name']=='FW-123'

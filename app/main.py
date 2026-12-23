@@ -84,6 +84,7 @@ async def main():
     from app.standards import generate_for_date
     from app.utils import today
     current = datetime.now(MSK)
+    await db.repair_top18_shift_assignment(today())
     if (current.hour, current.minute) >= (0, 5):
         await roll_unfinished_tasks(current.date())
     await generate_for_date(today())

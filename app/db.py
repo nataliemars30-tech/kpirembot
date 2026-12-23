@@ -4,6 +4,8 @@
 существующую PostgreSQL — init_db() доведёт её до актуального состояния.
 """
 import urllib.parse
+import json
+import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import date, datetime, timedelta
@@ -13,6 +15,8 @@ import asyncpg
 from app.config import DATABASE_URL
 from app.legacy_tasks import LEGACY_TASK_TYPES, active_task_sql, is_builtin_task
 from app.roster import NAMES, name_key, confirmed_staff, studio_team
+
+log = logging.getLogger(__name__)
 
 _pool: asyncpg.Pool | None = None
 _request_pool: ContextVar[asyncpg.Pool | None] = ContextVar('request_pool', default=None)
@@ -1677,6 +1681,60 @@ async def queue_task_assignment(task_id, employee_id):
                 task_date=excluded.task_date, delivery_kind=excluded.delivery_kind,
                 requested_at=now(), delivered_at=NULL
         """, task_id, employee_id)
+
+
+async def repair_top18_shift_assignment(day):
+    """One owner-approved correction; later manual edits remain authoritative."""
+    marker = 'top18_shift_assignment_20261223'
+    names = ['топ18', 'top18']
+    changed = []
+    async with pool().acquire() as conn, conn.transaction():
+        await conn.execute('SELECT pg_advisory_xact_lock(1598794304)')
+        if await conn.fetchval('SELECT value FROM settings WHERE key=$1', marker):
+            return []
+        templates = await conn.fetch("""
+            SELECT id FROM task_templates WHERE active=1
+              AND regexp_replace(lower(title),'[^a-zа-я0-9]','','g')=ANY($1::text[])
+        """, names)
+        ids = [row['id'] for row in templates]
+        rows = await conn.fetch("""
+            SELECT id,date,assigned_to,assign_mode,rollover_from,first_transfer_from,carried FROM tasks
+            WHERE (template_id=ANY($1::integer[]) OR
+              regexp_replace(lower(title),'[^a-zа-я0-9]','','g')=ANY($2::text[]))
+              AND date>=$3 AND status='pending' AND NOT rollover_missed
+              AND type IN ('custom','standard')
+        """, ids, names, day)
+        roster = {}
+        for date_str in {row['date'] for row in rows}:
+            staff = await get_scheduled_florists(date_str)
+            roster[date_str] = staff[0]['id'] if staff else None
+        await conn.execute("UPDATE task_templates SET assign_mode='shift',assigned_to=NULL WHERE id=ANY($1::integer[])", ids)
+        for row in rows:
+            recipient = roster[row['date']]
+            if row['assigned_to'] == recipient and row['assign_mode'] == 'shift':
+                continue
+            await conn.execute("""
+                UPDATE tasks SET assign_mode='shift',assigned_to=$2,
+                  ack_at=CASE WHEN assigned_to IS DISTINCT FROM $2 THEN NULL ELSE ack_at END,
+                  sent_at=CASE WHEN assigned_to IS DISTINCT FROM $2 THEN NULL ELSE sent_at END,
+                  snoozed_until=CASE WHEN assigned_to IS DISTINCT FROM $2 THEN NULL ELSE snoozed_until END
+                WHERE id=$1 AND status='pending' AND NOT rollover_missed
+            """, row['id'], recipient)
+            if row['date'] == day and recipient and recipient != row['assigned_to']:
+                delivery_kind = 'transfer' if (row.get('rollover_from') or row.get('first_transfer_from')
+                                                or row.get('carried')) else 'new'
+                await conn.execute("""
+                    INSERT INTO task_assignment_delivery(task_id,employee_id,task_date,delivery_kind)
+                    VALUES($1,$2,$3,$4) ON CONFLICT(task_id) DO UPDATE SET
+                      employee_id=excluded.employee_id,task_date=excluded.task_date,
+                      delivery_kind=excluded.delivery_kind,
+                      requested_at=now(),delivered_at=NULL
+                """, row['id'], recipient, day, delivery_kind)
+            changed.append({'id':row['id'],'date':row['date'], 'old':row['assigned_to'],'new':recipient})
+        await conn.execute('INSERT INTO settings(key,value) VALUES($1,$2)', marker,
+                           json.dumps({'templates':ids,'changed':changed}, ensure_ascii=False))
+    log.info('TOP18 shift assignment correction templates=%s changed=%s', ids, changed)
+    return changed
 
 
 async def prepare_transferred_assignments(day):

@@ -34,3 +34,24 @@ async def test_one_time_top18_assignment_uses_roster_and_keeps_history_and_times
     assert await db.repair_top18_shift_assignment('2026-12-23')==[]
     conn.fetch.assert_not_awaited()
     assert conn.execute.await_count==1  # lock only; no repeated rewrites
+
+
+@pytest.mark.asyncio
+async def test_roster_fills_only_unassigned_unstarted_shift_checks(monkeypatch):
+    from datetime import date
+    conn=SimpleNamespace(execute=AsyncMock(),executemany=AsyncMock())
+    @asynccontextmanager
+    async def transaction():yield
+    @asynccontextmanager
+    async def acquire():yield conn
+    conn.transaction=transaction
+    monkeypatch.setattr(db,'pool',lambda:SimpleNamespace(acquire=acquire))
+    monkeypatch.setattr(db,'get_florists',AsyncMock(return_value=[
+        {'id':3,'name':'Аня'},{'id':4,'name':'Кристина'}]))
+    await db.save_roster_days({date(2027,2,1):['Аня'],date(2027,2,2):['Кристина'],date(2027,2,3):[]})
+    sql,data=conn.execute.await_args.args
+    assert json.loads(data)==[{'day':'2027-02-01','employee':3},{'day':'2027-02-02','employee':4}]
+    for guard in ["t.assigned_to IS NULL","t.assign_mode='shift'","t.status='pending'",
+                  't.sent_at IS NULL','t.ack_at IS NULL','NOT t.rollover_missed']:
+        assert guard in sql
+    assert 'INSERT INTO task_assignment_delivery' in sql

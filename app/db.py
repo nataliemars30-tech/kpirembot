@@ -657,11 +657,41 @@ def is_scheduled_today(florist: dict, date_str: str) -> bool:
 
 
 async def save_roster_days(days: dict):
-    async with pool().acquire() as conn:
+    team = studio_team(await get_florists())
+    assignments = []
+    for day, names in days.items():
+        worker = next((person for person in team if person['name'] in names), None)
+        if worker:
+            assignments.append({'day':day.isoformat(), 'employee':worker['id']})
+    async with pool().acquire() as conn, conn.transaction():
         await conn.executemany("""
             INSERT INTO ren_schedule_days(day,names) VALUES($1,$2)
             ON CONFLICT(day) DO UPDATE SET names=excluded.names
         """, list(days.items()))
+        if assignments:
+            # Previously generated shift checks can have no owner while the
+            # future roster is blank. Fill them once the verified roster arrives;
+            # fixed, accepted, sent and completed records remain untouched.
+            await conn.execute("""
+                WITH wanted AS (
+                    SELECT * FROM jsonb_to_recordset($1::jsonb) AS x(day text,employee integer)
+                ), assigned AS (
+                    UPDATE tasks t SET assigned_to=w.employee FROM wanted w
+                    WHERE t.date=w.day AND t.assigned_to IS NULL AND t.assign_mode='shift'
+                      AND t.status='pending' AND t.sent_at IS NULL AND t.ack_at IS NULL
+                      AND NOT t.rollover_missed AND t.type IN ('custom','standard')
+                      AND t.date>=to_char(now() AT TIME ZONE 'Europe/Moscow','YYYY-MM-DD')
+                    RETURNING t.id,t.assigned_to,t.date,t.rollover_from,t.first_transfer_from,t.carried
+                )
+                INSERT INTO task_assignment_delivery(task_id,employee_id,task_date,delivery_kind)
+                SELECT id,assigned_to,date,
+                  CASE WHEN rollover_from IS NOT NULL OR first_transfer_from IS NOT NULL OR COALESCE(carried,0)>0
+                    THEN 'transfer' ELSE 'new' END FROM assigned
+                WHERE date=to_char(now() AT TIME ZONE 'Europe/Moscow','YYYY-MM-DD')
+                ON CONFLICT(task_id) DO UPDATE SET employee_id=excluded.employee_id,
+                  task_date=excluded.task_date,delivery_kind=excluded.delivery_kind,
+                  requested_at=now(),delivered_at=NULL
+            """, json.dumps(assignments))
 
 
 async def roster_for_range(start: date, end: date, team: list[dict] | None = None) -> dict:

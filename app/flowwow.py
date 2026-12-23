@@ -11,6 +11,7 @@ from app import db
 from app.flowwow_composition import demand_positions
 from app.utils import MSK, today
 from app.web.moysklad import API_ROOT, _configured_token
+from app.moysklad_numbering import next_demand_name
 
 log = logging.getLogger(__name__)
 
@@ -234,7 +235,7 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
                 description += "\nСумма отгрузки отражает только найденные товары по исходным ценам; выплата Flowwow указана отдельно."
             body = {
                 "externalCode": external_code,
-                "name": f"FW-{order['id']}",
+                "name": await next_demand_name(client, headers, defaults['organization']),
                 "moment": moment,
                 "applicable": True,
                 "organization": defaults["organization"],

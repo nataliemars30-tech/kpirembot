@@ -50,6 +50,8 @@ async def job_generate_standards(app):
 async def job_flowwow_sync(app):
     """Опрос заказов Flowwow каждые 3 минуты: статусы и автосоздание отгрузки в МойСклад."""
     from app.flowwow import sync_flowwow_orders
+    from app.moysklad_numbering import audit_current_numbering
+    await audit_current_numbering()
     n = await sync_flowwow_orders()
     if n:
         log.info(f"[flowwow] обновлено {n} заказов")
@@ -605,7 +607,8 @@ def setup_scheduler(app) -> AsyncIOScheduler:
         scheduler.add_job(wrapn(job_task_assignments), "interval", seconds=30, next_run_time=startup, misfire_grace_time=60)
         scheduler.add_job(wrapn(job_explicit_task_reminders), "interval", seconds=30, next_run_time=startup, misfire_grace_time=60)
         scheduler.add_job(wrapn(job_shift_journal_sync), "interval", minutes=5)
-        scheduler.add_job(wrapn(job_showcase_sync), CronTrigger(minute="0,15,30,45", timezone=tz))
+        scheduler.add_job(wrapn(job_showcase_sync), CronTrigger(minute="0,15,30,45", timezone=tz),
+                          next_run_time=startup, misfire_grace_time=60)
         scheduler.add_job(wrapn(job_showcase), CronTrigger(minute="*/5", timezone=tz))
         scheduler.add_job(wrapn(job_order_approvals), CronTrigger(second=0, timezone=tz), next_run_time=startup, misfire_grace_time=60)
         scheduler.add_job(wrapn(job_order_reminders), "interval", minutes=1, next_run_time=startup, misfire_grace_time=60)

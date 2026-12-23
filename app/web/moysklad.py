@@ -276,13 +276,22 @@ async def showcase_shipments():
                     "price_kopecks": shipment.get("sum"),
                     "cost_kopecks": int(Decimal(str(raw_cost)) * 100)
                     if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) else None,
+                    "_shipment": shipment,
                 })
             if len(result["rows"]) < limit:
                 return rows
             offset += limit
 
     groups = await asyncio.gather(*(list_category(*item) for item in categories.items()))
-    return [item for group in groups for item in group]
+    rows = [item for group in groups for item in group]
+    from app.moysklad_costs import shipment_cost
+
+    async def fill_cost(row):
+        shipment = row.pop('_shipment')
+        if row['cost_kopecks'] is None:
+            row['cost_kopecks'] = await shipment_cost(shipment)
+    await asyncio.gather(*(fill_cost(row) for row in rows))
+    return rows
 
 
 def shipment_router(current_user, registered_user) -> APIRouter:

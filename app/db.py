@@ -1045,8 +1045,40 @@ async def get_timed_out_tasks(date_str: str, timeout_minutes: int) -> list:
             "SELECT t.*, u.name AS florist_name FROM tasks t "
             "JOIN users u ON t.assigned_to = u.id "
             f"WHERE t.status = 'pending' AND t.date = $1 AND {active_task_sql('t')} "
+            "AND t.type NOT IN ('custom','standard') "
+            "AND t.scheduled_time ~ '^[0-2][0-9]:[0-5][0-9]$' "
             "AND (t.date || ' ' || t.scheduled_time)::timestamp "
             "<= now() - ($2 || ' minutes')::interval", date_str, str(timeout_minutes))]
+
+
+async def repair_false_task_timeouts(day):
+    """Restore only today's new tasks closed by the obsolete pending timeout."""
+    marker = 'false_task_timeout_repair_20261224'
+    async with pool().acquire() as conn, conn.transaction():
+        await conn.execute('SELECT pg_advisory_xact_lock(1598794305)')
+        if await conn.fetchval('SELECT value FROM settings WHERE key=$1', marker):
+            return []
+        rows = await conn.fetch(f"""
+            UPDATE tasks t SET status='pending'
+            WHERE t.date=$1 AND t.type IN ('custom','standard') AND t.status='missed'
+              AND NOT t.rollover_missed AND {active_task_sql('t')}
+              AND t.no_reason IS NULL AND t.submitted_at IS NULL
+              AND t.photo_file_id IS NULL AND t.report_attachment_id IS NULL
+              AND EXISTS (
+                SELECT 1 FROM task_history h WHERE h.task_id=t.id
+                  AND h.before_values->>'status'='pending' AND h.after_values->>'status'='missed'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM jsonb_each(h.before_values) b
+                    WHERE b.key<>'status' AND h.after_values->b.key IS DISTINCT FROM b.value
+                  )
+              )
+            RETURNING t.id,t.title,t.assigned_to,t.scheduled_time
+        """, day)
+        restored = [dict(row) for row in rows]
+        await conn.execute('INSERT INTO settings(key,value) VALUES($1,$2)', marker,
+                           json.dumps(restored, ensure_ascii=False))
+    log.info('Restored obsolete-timeout tasks date=%s tasks=%s', day, restored)
+    return restored
 
 
 # ── Букеты ─────────────────────────────────────────────────

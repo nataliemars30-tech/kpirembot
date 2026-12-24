@@ -494,6 +494,8 @@ async def dispatch_callback(update, ctx):
             if (not user or len(parts) != 3 or parts[2] != task["date"]
                     or not await transfer_ready(task, user)
                     or not await db.assignment_delivered_for_day(task_id, user["id"], task["date"])):
+                log.info('Assignment acceptance rejected task=%s actor=%s reason=transfer-gate date=%s',
+                         task_id, user['id'] if user else None, task['date'])
                 return await unavailable_callback(q)
         if user and task and task["assigned_to"] == user["id"] and task["status"] == "pending" and not task.get("rollover_missed"):
             if task.get("ack_at"):
@@ -508,6 +510,9 @@ async def dispatch_callback(update, ctx):
                                  f"Исполнитель подтвердил получение задачи ({task['date'][8:]}.{task['date'][5:7]})"),
                     parse_mode="HTML")
         else:
+            log.info('Assignment acceptance rejected task=%s actor=%s owner=%s status=%s archived=%s',
+                     task_id, user['id'] if user else None, task.get('assigned_to') if task else None,
+                     task.get('status') if task else None, task.get('rollover_missed') if task else None)
             await unavailable_callback(q)
         return
 

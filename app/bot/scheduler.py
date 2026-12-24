@@ -107,8 +107,8 @@ async def job_timeout_check(app):
         "flowwow": "Flowwow",
     }
     for t in rows:
-        if t["type"] == "standard":
-            continue  # стандарты не закрываем таймаутом — только дедлайн «день в день» в 00:05
+        if t["type"] in ("custom", "standard"):
+            continue  # новые задачи: 15-минутные повторы и отдельные дедлайны
         await db.update_task(t["id"], status="missed")
         if director:
             try:

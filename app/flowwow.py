@@ -11,7 +11,6 @@ from app import db
 from app.flowwow_composition import demand_positions
 from app.utils import MSK, today
 from app.web.moysklad import API_ROOT, _configured_token
-from app.moysklad_numbering import next_demand_name
 
 log = logging.getLogger(__name__)
 
@@ -235,7 +234,6 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
                 description += "\nСумма отгрузки отражает только найденные товары по исходным ценам; выплата Flowwow указана отдельно."
             body = {
                 "externalCode": external_code,
-                "name": await next_demand_name(client, headers, defaults['organization']),
                 "moment": moment,
                 "applicable": True,
                 "organization": defaults["organization"],
@@ -250,7 +248,9 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
             if created.status_code not in (200, 201):
                 log.warning("MoySklad demand for Flowwow %s failed: %s %s", order["id"], created.status_code, created.text[:300])
                 return None
-            log.info("Flowwow order %s demand created; unmatched=%s", order["id"], len(unresolved))
+            log.info("Flowwow order %s demand created id=%s number=%s sum_kopecks=%s; unmatched=%s",
+                     order["id"], created.json().get('id'), created.json().get('name'),
+                     created.json().get('sum'), len(unresolved))
             return created.json().get("id")
     except httpx.HTTPStatusError as error:
         try:

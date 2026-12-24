@@ -217,6 +217,21 @@ function roleFloristId() {
   return parseInt(state.role, 10);
 }
 
+function dayShiftSettings() {
+  const fid = roleFloristId();
+  const wholeShift = ME.role === "director" && state.role === "all";
+  const ownShift = ME.shift_staff || ["Аня", "Кристина"].includes(ME.name);
+  const isFlorist = wholeShift || (fid
+    ? Boolean(ME.florists.find(person => person.id === fid)?.shift_staff)
+    : ownShift);
+  return {wholeShift, isFlorist, isOffice: !isFlorist, shiftMinutes: isFlorist ? 660 : 720};
+}
+
+function daySales(sales, fid) {
+  const owner = fid || (state.role === "my" ? ME.id : null);
+  return owner ? sales.filter(sale => sale.florist_id === owner) : sales;
+}
+
 // ── Загрузка данных ───────────────────────────────────────
 
 async function loadDayData(ds, fid) {
@@ -226,8 +241,7 @@ async function loadDayData(ds, fid) {
     api(`/api/orders?date_from=${ds}&date_to=${ds}`),
   ]);
   const tasks = data.day_tasks.filter(t => ["standard", "custom", "project", "adhoc"].includes(t.kind));
-  const sales = fid ? salesData.sales.filter(s => s.florist_id === fid)
-    : state.role === "my" ? [] : salesData.sales;
+  const sales = daySales(salesData.sales, fid);
   return { ...data, tasks, sales, allSales: salesData.sales, salesSync: salesData.sync, orders: orderData.orders.filter(order => order.date === ds) };
 }
 
@@ -242,12 +256,12 @@ async function renderDay(version = state.viewVersion) {
   const container = document.getElementById("viewContainer");
   const ds = state.selectedDay;
   const fid = roleFloristId();
-  const isFlorist = (ME.role !== "director" && ME.shift_staff) || Boolean(fid && ME.florists.find(f => f.id === fid)?.shift_staff);
+  const {isFlorist, wholeShift, isOffice, shiftMinutes} = dayShiftSettings();
 
   const data = await loadDayData(ds, fid);
   if (version !== state.viewVersion) return;
   const { notification_test: notificationTest } = data;
-  const isOff = isFlorist && !data.shift_ids?.includes(fid || ME.id);
+  const isOff = isFlorist && (wholeShift ? !data.shift_ids?.length : !data.shift_ids?.includes(fid || ME.id));
   const sales = data.sales;
   const approvals = (data.order_approvals || []).filter(order =>
     state.role === "all" ||
@@ -275,11 +289,10 @@ async function renderDay(version = state.viewVersion) {
       </button>
     </div>`;
 
-  const isOffice = !isFlorist;
   const shiftTasks = state.role === "my" && ME.role === "director"
     ? tasks.filter(task => task.florist_id === ME.id) : tasks;
   const shiftTaskMins = shiftTasks.reduce((total, task) => total + (task.done && task.actual_minutes ? task.actual_minutes : (task.duration_min || 30)), 0);
-  const shiftHtml = renderShiftTime(shiftTaskMins, isOffice ? 0 : salesMins, isOff, isOffice ? 720 : 660);
+  const shiftHtml = renderShiftTime(shiftTaskMins, isOffice ? 0 : salesMins, isOff, shiftMinutes);
 
   if (version !== state.viewVersion) return;
   container.innerHTML = `
@@ -366,15 +379,29 @@ async function refreshDayOrders() {
   const projection = state.dayProjection;
   if (state.tab !== "day" || document.visibilityState === "hidden" || !projection) return;
   try {
-    const data = await api(`/api/orders?date_from=${projection.ds}&date_to=${projection.ds}`);
+    const [data, salesData] = await Promise.all([
+      api(`/api/orders?date_from=${projection.ds}&date_to=${projection.ds}`),
+      api(`/api/sales?date=${projection.ds}`).catch(() => null),
+    ]);
     if (state.tab !== "day" || projection !== state.dayProjection) return;
     const orders = data.orders.filter(order => order.date === projection.ds);
-    if (JSON.stringify(orders) === JSON.stringify(projection.orders)) return;
-    projection.orders = orders;
-    state.ordersCache = null;
-    refreshDayListOnly();
-    const metric = document.querySelector('[data-day-filter="orders"] strong');
-    if (metric) metric.textContent = `${orders.filter(order => order.status === "done").length} из ${orders.length}`;
+    if (JSON.stringify(orders) !== JSON.stringify(projection.orders)) {
+      projection.orders = orders;
+      state.ordersCache = null;
+      refreshDayListOnly();
+      const metric = document.querySelector('[data-day-filter="orders"] strong');
+      if (metric) metric.textContent = `${orders.filter(order => order.status === "done").length} из ${orders.length}`;
+    }
+    if (salesData) {
+      const salesMins = daySales(salesData.sales, roleFloristId()).reduce((total, sale) => total + (sale.minutes || 0), 0);
+      if (salesMins !== projection.salesMins) {
+        projection.salesMins = salesMins;
+        const block = document.getElementById("dayShiftBlock");
+        const {isOffice, shiftMinutes} = dayShiftSettings();
+        if (block) block.innerHTML = renderShiftTime(Number(block.dataset.minutes), isOffice ? 0 : salesMins, projection.isOff, shiftMinutes);
+        if (document.getElementById("shipmentPanel")) loadShipments(projection.ds, null, salesData.sales);
+      }
+    }
   } catch (_) {
     // Keep the last confirmed state; the next background read will retry.
   }

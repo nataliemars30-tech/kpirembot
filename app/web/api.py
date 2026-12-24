@@ -308,7 +308,7 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             "name": staff_name(u["name"]),
             "role": "director" if manager else u["role"],
             "assistant_manager": u["role"] != "director" and manager,
-            "shift_staff": u["name"] in ("Аня", "Кристина"),
+            "shift_staff": staff_name(u["name"]) in ("Аня", "Кристина"),
             "today": today(),
             **({"test_sample_date": await db.get_setting("test_sample_date")} if test_mode else {}),
             "florists": [{"id": f["id"], "name": f["name"],

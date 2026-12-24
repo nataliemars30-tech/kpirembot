@@ -50,8 +50,6 @@ async def job_generate_standards(app):
 async def job_flowwow_sync(app):
     """Опрос заказов Flowwow каждые 3 минуты: статусы и автосоздание отгрузки в МойСклад."""
     from app.flowwow import sync_flowwow_orders
-    from app.moysklad_numbering import audit_current_numbering
-    await audit_current_numbering()
     n = await sync_flowwow_orders()
     if n:
         log.info(f"[flowwow] обновлено {n} заказов")

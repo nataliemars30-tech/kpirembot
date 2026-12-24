@@ -46,10 +46,10 @@ async def test_new_flowwow_document_uses_plain_name_but_keeps_identity_and_manua
         if request.method=='GET':
             if request.url.params.get('filter','').startswith('externalCode='):
                 return httpx.Response(200,json={'rows':[stored] if stored else []})
-            return httpx.Response(200,json={'rows':[{'name':'03520'},{'name':'FW-99999999'}]})
+            raise AssertionError('Document creation must not enumerate the shipment archive')
         assert request.method=='POST'
         body=json.loads(request.content);writes.append(body)
-        stored={'id':DOC,**body}
+        stored={'id':DOC,'name':'03521',**body}  # native MoySklad numbering
         return httpx.Response(201,json=stored)
     factory=httpx.AsyncClient
     monkeypatch.setattr(flowwow,'_configured_token',lambda:'fixture')
@@ -62,7 +62,7 @@ async def test_new_flowwow_document_uses_plain_name_but_keeps_identity_and_manua
         assert await flowwow.ensure_moysklad_demand(order)==DOC
         stored['name']='Ручной номер'
         assert await flowwow.ensure_moysklad_demand(order)==DOC
-    assert len(writes)==1 and writes[0]['name']=='03521'
+    assert len(writes)==1 and 'name' not in writes[0]
     assert writes[0]['externalCode']=='flowwow:42' and 'Flowwow №42' in writes[0]['description']
     assert stored['name']=='Ручной номер'
 
@@ -183,3 +183,15 @@ async def test_number_repair_only_writes_name_and_checks_live_document_again(mon
     assert writes==[{'name':'03574'}]
     assert row['sum']==500000 and row['positions']['rows'][0]['price']==100000
     assert json.loads(receipt.await_args.args[1])['old_name']=='FW-123'
+
+
+@pytest.mark.asyncio
+async def test_flowwow_poll_does_not_wait_for_retired_archive_audit(monkeypatch):
+    from app.bot import scheduler
+    from app import moysklad_numbering as numbering
+    audit=AsyncMock(side_effect=AssertionError('Do not scan the shipment archive before polling orders'))
+    sync=AsyncMock(return_value=0)
+    monkeypatch.setattr(numbering,'audit_current_numbering',audit)
+    monkeypatch.setattr(flowwow,'sync_flowwow_orders',sync)
+    await scheduler.job_flowwow_sync(None)
+    sync.assert_awaited_once();audit.assert_not_awaited()

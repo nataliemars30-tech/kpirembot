@@ -425,6 +425,16 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
             self.assertIs(regenerate.await_args.args[0], template)
 
 
+    async def test_me_normalizes_florist_alias_for_shift_length(self):
+        self.actor = 104
+        with patch.object(api.db, 'get_user', AsyncMock(return_value={**EMPLOYEES[104], 'name':'Катя'})), \
+             patch.object(api.db, 'get_scheduled_florists', AsyncMock(return_value=[])):
+            response = await self.client.get('/api/me')
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()['name'], 'Кристина')
+            self.assertTrue(response.json()['shift_staff'])
+
+
 class BotRoleAccessTest(unittest.IsolatedAsyncioTestCase):
     async def test_old_admin_task_buttons_check_current_role(self):
         from app.bot import handlers

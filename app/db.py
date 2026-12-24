@@ -1599,7 +1599,7 @@ async def update_order(order_id: int, **kwargs):
         return
     sets = ", ".join(f"{k} = ${i + 1}" for i, k in enumerate(kwargs))
     async with pool().acquire() as conn:
-        await conn.execute(f"UPDATE orders SET {sets} WHERE id = ${len(kwargs) + 1}",
+        return await conn.fetchval(f"UPDATE orders SET {sets} WHERE id = ${len(kwargs) + 1} RETURNING id",
                            *kwargs.values(), order_id)
 
 

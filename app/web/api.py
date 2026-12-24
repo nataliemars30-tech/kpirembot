@@ -901,11 +901,9 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             current_status = order_status(order.get("status"))
             if flow.index(status) <= flow.index(current_status):
                 raise HTTPException(409, "Статус заказа уже изменился")
-            changed = await db.update_order(order_id, status=status)
-            if not changed:
-                raise HTTPException(409, "Статус заказа уже изменился")
-        else:
-            await db.update_order(order_id, status=status)
+        changed = await db.update_order(order_id, status=status)
+        if not changed:
+            raise HTTPException(409, "Заказ уже изменился или удалён. Обновите карточку.")
         if not test_mode and bot_app is not None and status != order_status(order.get("status")):
             recipient = await approval_assignee(order)
             await notify_change(recipient, employee["id"], "📦 Статус заказа изменён",

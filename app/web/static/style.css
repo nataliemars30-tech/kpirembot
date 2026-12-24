@@ -355,7 +355,16 @@ button.shipment-row { cursor: pointer; }
 .shift-receipts { display:grid; gap:3px; background:#edf2df; color:#455239; font-size:12px; }
 .shift-receipts strong { color:var(--ink); }
 .order-status-buttons { display:flex; flex-wrap:wrap; gap:4px; width:100%; }
-.order-status-chip { padding:5px 8px; border:0; border-radius:20px; background:#fffaf0; color:var(--ink); font:inherit; }
+.order-status-chip { min-height:36px; padding:7px 10px; border:1px solid var(--line); border-radius:12px; background:#fffaf0; color:var(--ink); font:inherit; font-size:13px; transition:transform .1s,background .15s,box-shadow .15s; cursor:pointer; }
+.order-status-chip:active:not(:disabled) { transform:scale(.96); }
+.order-status-chip:disabled { cursor:default; opacity:.5; }
+.order-status-chip[aria-pressed=true] { border-color:currentColor; box-shadow:0 0 0 1px currentColor; opacity:1; }
+.order-status-chip[aria-pressed=true]::before { content:"✓ "; }
+.order-status-chip.is-pending::before { content:""; display:inline-block; width:11px; height:11px; margin-right:5px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:order-status-spin .7s linear infinite; }
+.order-status-feedback { font-size:12px; color:var(--muted); line-height:1.4; margin-top:7px; }
+.order-status-feedback:empty { display:none; }
+@keyframes order-status-spin { to { transform:rotate(360deg); } }
+@media (prefers-reduced-motion:reduce) { .order-status-chip { transition:none; } .order-status-chip.is-pending::before { animation:none; } }
 .order-status-chip[aria-pressed=true] { background:#eac1d7; color:#392230; font-weight:650; }
 .shift-anya { background:#f6d5e5; }
 .shift-kristina { background:#dce7f8; }
@@ -554,6 +563,7 @@ button.day-metric[aria-pressed="true"] { outline: 2px solid var(--ink); outline-
 .day-order-name { font-size:15px; font-weight:500; overflow-wrap:anywhere; }
 .day-order-copy small { color:var(--muted); font-size:11px; line-height:1.35; }
 .day-order-card.is-done { opacity:.62; }
+.day-order-card.day-local-order { background:var(--task-tint); border-color:var(--task-border); }
 @media (max-width:360px) { .day-order-card { gap:8px; padding:10px; } .day-order-card time { flex-basis:80px; font-size:12px; } }
 
 .completed-task-row.completed-order-row { display:grid; background:var(--ord-wedding-bg); border-color:#edc6d5; grid-template-columns:18px 100px minmax(0,1fr); }

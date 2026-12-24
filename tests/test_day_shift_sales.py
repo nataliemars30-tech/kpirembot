@@ -3,7 +3,7 @@ from pathlib import Path
 import subprocess
 
 SOURCE=Path('app/web/static/app.js').read_text()
-SETTINGS=SOURCE[SOURCE.index('function roleFloristId('):SOURCE.index('// ── Загрузка данных')]
+SETTINGS=SOURCE[SOURCE.index('function addDays('):SOURCE.index('function esc(')] + SOURCE[SOURCE.index('function roleFloristId('):SOURCE.index('// ── Загрузка данных')]
 BAR=SOURCE[SOURCE.index('function renderShiftTime('):SOURCE.index('function shiftLateMinutes(')]
 
 

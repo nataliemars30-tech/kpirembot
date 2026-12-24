@@ -435,6 +435,24 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(response.json()['shift_staff'])
 
 
+    async def test_order_status_persists_and_manager_can_reverse_but_florist_cannot(self):
+        saved = {'id':19, 'type':'wedding', 'date':DAY, 'time':'15:00', 'client':'Тест', 'status':'confirmed'}
+        async def update_order(order_id, **fields):
+            saved.update(fields)
+            return order_id
+        with patch.object(api.db, 'get_order', AsyncMock(side_effect=lambda *_: dict(saved))), \
+             patch.object(api.db, 'update_order', update_order):
+            for actor in (101,102,103,104):
+                self.actor = actor
+                saved['status'] = 'confirmed'
+                response = await self.client.post('/api/orders/19/status', json={'status':'assembled'})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual((await self.client.get('/api/orders/19')).json()['status'], 'assembled')
+                reverse = await self.client.post('/api/orders/19/status', json={'status':'confirmed'})
+                self.assertEqual(reverse.status_code, 200 if actor in (101,102) else 409)
+                self.assertEqual(saved['status'], 'confirmed' if actor in (101,102) else 'assembled')
+
+
 class BotRoleAccessTest(unittest.IsolatedAsyncioTestCase):
     async def test_old_admin_task_buttons_check_current_role(self):
         from app.bot import handlers

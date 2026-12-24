@@ -671,6 +671,7 @@ function taskCardColor(task) {
 }
 
 function taskCardHtml(t) {
+  const comment = String(t.comment || "").trim();
   const urgency = urgencyOf(t);
   const person = (ME.florists || []).find(f => f.id === t.florist_id)?.name ||
     (t.florist_id === ME.id ? "Мои" : t.florist_name);
@@ -694,6 +695,7 @@ function taskCardHtml(t) {
         <span class="card-visibility">${t.visibility === "private" ? "Только мне" : "Видно всем"}</span>
         <span class="card-tail">${[transfer, t.require_photo ? "📷 Фото" : ""].filter(Boolean).join(" · ")}</span>
       </div>
+      ${comment ? `<p class="day-task-comment" aria-label="Комментарий к задаче">${esc(comment)}</p>` : ""}
       ${t.from_yesterday || t.needs_assignee ? `<div class="day-task-notes">
         ${t.from_yesterday ? "Просрочено · не выполнено вчера" : ""}${t.from_yesterday && t.needs_assignee ? " · " : ""}
         ${t.needs_assignee ? "Нужен исполнитель" : ""}

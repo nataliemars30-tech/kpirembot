@@ -432,6 +432,8 @@ button.shipment-row { cursor: pointer; }
 .day-task-card .card-points,.day-task-card .card-tail { color:var(--muted); font-size:11px; white-space:nowrap; }
 .day-task-card .card-visibility,.day-task-notes { color:var(--muted); }
 .day-task-notes { font-size:11px; margin-top:5px; }
+.day-task-comment { margin:8px 0 0; color:var(--muted); font-size:13px; font-weight:400; line-height:1.45; white-space:pre-wrap; overflow-wrap:anywhere; }
+.task-comment { white-space:pre-wrap; overflow-wrap:anywhere; }
 .day-task-card .card-tail { max-width:110px; white-space:normal; text-align:right; }
 @media (max-width:350px) {
   .day-task-card .task-row-2 { grid-template-columns:65px 52px minmax(0,1fr) max-content; gap:5px; }

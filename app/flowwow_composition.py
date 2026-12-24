@@ -189,7 +189,66 @@ def priced_positions(components, total_kopecks):
     return positions
 
 
-async def demand_positions(client: httpx.AsyncClient, order, *, shop_id, flowwow_headers, moysklad_headers, unresolved=None):
+async def available_components(client, components, store, headers, unresolved):
+    """Keep whole components only when present and available on the target store."""
+    merged = {}
+    for product, quantity in components:
+        href = product['meta']['href']
+        if href in merged:
+            merged[href][1] += quantity
+        else:
+            merged[href] = [product, quantity]
+    if not merged:
+        return []
+    store_href = (store.get('meta') or {}).get('href')
+    if not store_href or not store_href.startswith(API_ROOT + 'entity/store/'):
+        raise RuntimeError('Не указан склад для проверки остатков')
+    filter_value = ';'.join([f'store={store_href}', 'stockMode=all', 'quantityMode=all',
+                             *(f'product={href}' for href in merged)])
+    rows = []
+    for offset in range(0, 10000, 1000):
+        response = await client.get(API_ROOT + 'report/stock/all', headers=headers,
+                                    params={'filter':filter_value,'limit':1000,'offset':offset})
+        response.raise_for_status()
+        payload = response.json()
+        page = payload.get('rows')
+        if not isinstance(page, list):
+            raise RuntimeError('МойСклад не вернул проверяемый отчёт остатков')
+        rows.extend(page)
+        total = (payload.get('meta') or {}).get('size')
+        if (isinstance(total, int) and len(rows) >= total) or (total is None and len(page) < 1000):
+            break
+        if not page:
+            raise RuntimeError('Отчёт остатков получен не полностью')
+    else:
+        raise RuntimeError('Отчёт остатков получен не полностью')
+    stocks = {}
+    for row in rows:
+        href = str((row.get('meta') or {}).get('href') or '').split('?', 1)[0]
+        if href not in merged:
+            continue
+        try:
+            stock, quantity = Decimal(str(row['stock'])), Decimal(str(row['quantity']))
+        except (KeyError, InvalidOperation):
+            raise RuntimeError('В отчёте отсутствует проверяемое количество') from None
+        if not stock.is_finite() or not quantity.is_finite() or href in stocks:
+            raise RuntimeError('В отчёте неоднозначные остатки товара')
+        stocks[href] = min(stock, quantity)
+    kept = []
+    for href, (product, quantity) in merged.items():
+        if stocks.get(href, Decimal(0)) < quantity:
+            reason = f'{product["name"]} × {quantity} шт.: не списано: недостаточно остатка'
+            if unresolved is None:
+                raise UnmatchedComponent(reason)
+            unresolved.append(reason)
+            log.info('Flowwow component omitted for insufficient store stock product=%s required=%s available=%s',
+                     href.rsplit('/',1)[-1], quantity, stocks.get(href, 0))
+        else:
+            kept.append((product, quantity))
+    return kept
+
+
+async def demand_positions(client: httpx.AsyncClient, order, *, shop_id, flowwow_headers, moysklad_headers, unresolved=None, store=None):
     items = json.loads(order.get("items_json") or "[]")
     if not items:
         if unresolved is None:
@@ -224,5 +283,7 @@ async def demand_positions(client: httpx.AsyncClient, order, *, shop_id, flowwow
             unresolved.append(f"{names[key]} × {quantity} шт.")
             continue
         components.append((product, quantity))
+    if store is not None:
+        components = await available_components(client, components, store, moysklad_headers, unresolved)
     # An incomplete recipe must never inflate the matched products to the payout.
     return priced_positions(components, None if unresolved else order["price_kopecks"])

@@ -160,6 +160,9 @@ async def test_real_entry_point_posts_recipe_and_preserves_existing_document(mon
             return httpx.Response(200, json={"items": [{"offerId": "REN-1", "consist": [
                 {"name": "Роза", "val": 7, "measure": 1},
             ]}]})
+        if path.endswith("/report/stock/all"):
+            assert "store=" + flowwow.API_ROOT + "entity/store/store" in request.url.params["filter"]
+            return httpx.Response(200, json={"rows": [{"meta": product()["meta"], "stock": 100, "quantity": 100}]})
         if path.endswith("/entity/product"):
             return httpx.Response(200, json={"rows": [product()]})
         if path.endswith("/entity/demand") and request.method == "POST":
@@ -174,7 +177,7 @@ async def test_real_entry_point_posts_recipe_and_preserves_existing_document(mon
     factory = httpx.AsyncClient
     monkeypatch.setattr(flowwow, "_configured_token", lambda: "ms")
     monkeypatch.setattr(flowwow, "_moysklad_defaults", AsyncMock(return_value={
-        "organization": reference, "agent": reference, "store": reference, "sales_channel": None,
+        "organization": reference, "agent": reference, "store": {"meta": {"href": flowwow.API_ROOT + "entity/store/store"}}, "sales_channel": None,
     }))
     with patch.object(flowwow.httpx, "AsyncClient", side_effect=lambda **kwargs: factory(
             transport=httpx.MockTransport(handler), **kwargs)):

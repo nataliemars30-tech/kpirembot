@@ -221,7 +221,7 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
             priced_order = {**order, "price_kopecks": int(document_amount)}
             positions = await demand_positions(client, priced_order, shop_id=_shop_id(),
                                                flowwow_headers=_headers(), moysklad_headers=headers,
-                                               unresolved=unresolved)
+                                               unresolved=unresolved, store=defaults['store'])
             description = f"Заказ Flowwow №{order['id']} · {order['client_name']} · {order['delivery_type']}"
             if priced_order.get("saved_recipe"):
                 description += "\nСостав из сохранённого каталога мини-бота; актуальность требует сверки."
@@ -248,9 +248,7 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
             if defaults["sales_channel"]:
                 body["salesChannel"] = defaults["sales_channel"]
             created = await client.post(f"{API_ROOT}entity/demand", json=body, headers=headers)
-            if created.status_code not in (200, 201):
-                log.warning("MoySklad demand for Flowwow %s failed: %s %s", order["id"], created.status_code, created.text[:300])
-                return None
+            created.raise_for_status()
             log.info("Flowwow order %s demand created id=%s number=%s sum_kopecks=%s; unmatched=%s",
                      order["id"], created.json().get('id'), created.json().get('name'),
                      created.json().get('sum'), len(unresolved))

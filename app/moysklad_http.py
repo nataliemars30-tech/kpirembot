@@ -29,7 +29,9 @@ class ReadRetryClient:
                 if response.status_code != 429 or attempt == 2:
                     return response
                 try:
-                    delay = max(2, min(30, float(response.headers.get('Retry-After', ''))))
+                    native = response.headers.get('X-Lognex-Retry-After')
+                    delay = float(native) / 1000 if native is not None else float(response.headers.get('Retry-After', ''))
+                    delay = max(2, min(30, delay))
                 except ValueError:
                     delay = 2 ** (attempt + 1)
                 log.info('MoySklad read retry after rate limit attempt=%s wait=%s', attempt + 1, delay)

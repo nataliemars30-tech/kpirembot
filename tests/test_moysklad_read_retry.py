@@ -45,3 +45,12 @@ async def test_transient_read_timeout_recovers_and_flowwow_requests_are_not_rewr
     client.get.side_effect=[httpx.Response(429)]
     assert (await wrapped.get('https://apis.flowwow.com/anything')).status_code==429
     assert client.get.await_count==3
+
+
+@pytest.mark.asyncio
+async def test_native_moysklad_retry_header_is_milliseconds(monkeypatch):
+    client=AsyncMock();client.get.side_effect=[
+        httpx.Response(429,headers={'X-Lognex-Retry-After':'12000'}),httpx.Response(200)]
+    sleep=AsyncMock();monkeypatch.setattr(moysklad_http.asyncio,'sleep',sleep)
+    assert (await moysklad_http.ReadRetryClient(client).get(moysklad_http.API_ROOT+'entity/product')).status_code==200
+    sleep.assert_awaited_once_with(12)

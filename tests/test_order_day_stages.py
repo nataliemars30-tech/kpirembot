@@ -38,14 +38,14 @@ const pickup=localOrderDayCardHtml({...order,day_stage:'dispatch',delivery_mode:
 const regular=localOrderDayCardHtml({...order,type:'regular',status:'confirmed',day_stage:'assembly'});
 state.dayFilter='open';
 console.log(JSON.stringify({assembly,dispatch,pickup,regular,hidden:dayTaskRows([],[],false,[{...order,day_stage:'assembly'}])}));''')
-    assert 'Выполнено (1)' in result['assembly'] and '<s>Собрать · свадебный букет' in result['assembly']
+    assert 'Выполнено (' not in result['assembly'] and 'data-next-status="sent"' in result['assembly']
     assert 'Выполнено (' not in result['dispatch'] and 'Отправить · свадебный букет' in result['dispatch']
     assert 'Выдать · свадебный букет' in result['pickup']
     assert 'Собрать · обычный заказ' in result['regular'] and 'task-tone-red' in result['regular']
     assert 'task-tone-pink' in result['dispatch']
     assert all('data-day-order="19"' in result[key] for key in ['assembly','dispatch','pickup','regular'])
     assert '&lt;script&gt;' in result['assembly'] and '<script>' not in result['assembly']
-    assert 'data-day-order' not in result['hidden']
+    assert 'data-day-order="19"' in result['hidden']
     assert all('data-toggle' not in result[key] and 'б.' not in result[key] for key in ['assembly','dispatch','regular'])
     assert 'openEditOrderModal(localOrder.dataset.dayOrder)' in SRC
 

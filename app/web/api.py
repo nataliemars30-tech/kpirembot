@@ -23,7 +23,7 @@ from app.bot import notification_pilot
 from app.bot.claude_ai import ai_enabled, ask_claude
 from app.kpi import calc_kpi, premium_from_stats
 from app.lateness import monthly as monthly_lateness
-from app.order_workflow import order_status, ORDER_STATUSES, approval_assignee, approvals_for_day
+from app.order_workflow import order_status, order_status_label, ORDER_STATUSES, approval_assignee, approvals_for_day
 from app.sales_accounting import refresh_sales
 from app.bot import task_completion
 from app.bot.task_completion import DONE_STATUSES
@@ -908,8 +908,8 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
             recipient = await approval_assignee(order)
             await notify_change(recipient, employee["id"], "📦 Статус заказа изменён",
                                 f"Заказ №{order_id} · {order['client']}",
-                                f"{ORDER_STATUSES[status]} · {when(order['date'], order.get('time'))}")
-        return {"ok": True}
+                                f"{order_status_label(status, order)} · {when(order['date'], order.get('time'))}")
+        return {"ok": True, "status": status}
 
     def order_schedule(payload, current=None):
         current = current or {}

@@ -44,7 +44,7 @@ def test_sales_update_refreshes_bar_even_when_order_status_does_not_change():
     refresh=SOURCE[SOURCE.index('async function refreshDayOrders('):SOURCE.index('setInterval(refreshDayOrders,')]
     result=run('''let ME={id:1,role:'director',shift_staff:false,name:'Директор',florists:[]};
 let state={role:'all',tab:'day',dayProjection:{ds:'2026-12-24',orders:[],salesMins:0,isOff:false}};
-let redraws=0;
+const pendingOrders=new Set();let redraws=0;
 const block={dataset:{minutes:'360'},innerHTML:''};
 const document={visibilityState:'visible',getElementById:id=>id==='dayShiftBlock'?block:null};
 function refreshDayListOnly(){redraws++;}

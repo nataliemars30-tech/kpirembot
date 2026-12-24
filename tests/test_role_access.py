@@ -452,6 +452,28 @@ class RoleAccessTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(reverse.status_code, 200 if actor in (101,102) else 409)
                 self.assertEqual(saved['status'], 'confirmed' if actor in (101,102) else 'assembled')
 
+    async def test_five_order_statuses_persist_for_all_roles_and_sent_is_not_done(self):
+        saved = dict(id=19,type='regular',date=DAY,time='15:00',client='Анна',status='new',
+                     details='{"delivery_mode":"pickup"}')
+        async def save(order_id, **fields):
+            saved.update(fields)
+            return order_id
+        with patch.object(api.db, 'get_order', AsyncMock(side_effect=lambda *_: dict(saved))), \
+             patch.object(api.db, 'update_order', save):
+            for actor in (101,102,103,104):
+                self.actor = actor
+                saved['status'] = 'new'
+                for status in ('confirmed','assembled','sent','done'):
+                    response = await self.client.post('/api/orders/19/status', json={'status':status})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    read = (await self.client.get('/api/orders/19')).json()
+                    self.assertEqual(read['status'], status)
+                    self.assertEqual(read['id'], 19)
+                    self.assertEqual(read['delivery_mode'], 'pickup')
+                response = await self.client.post('/api/orders/19/status', json={'status':'assembled'})
+                self.assertEqual(response.status_code, 200 if actor in (101,102) else 409)
+                self.assertEqual((await self.client.post('/api/orders/19/status', json={'status':'issued'})).status_code, 400)
+
 
 class BotRoleAccessTest(unittest.IsolatedAsyncioTestCase):
     async def test_old_admin_task_buttons_check_current_role(self):

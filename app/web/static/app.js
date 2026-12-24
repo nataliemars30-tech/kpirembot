@@ -348,6 +348,11 @@ async function renderDay(version = state.viewVersion) {
   const testButton = container.querySelector("[data-complete-notification-test]");
   if (testButton) testButton.onclick = () => completeNotificationTest(notificationTest, testButton);
   document.getElementById("dayTaskRows").onclick = event => {
+    const statusButton = event.target.closest("[data-day-order-status]");
+    if (statusButton) {
+      event.stopPropagation();
+      return changeOrderStatus(statusButton.dataset.dayOrderStatus, statusButton.dataset.nextStatus, statusButton);
+    }
     const approval = event.target.closest("[data-approval-order]");
     if (approval) return openEditOrderModal(approval.dataset.approvalOrder);
     const order = event.target.closest("[data-fworder]");
@@ -368,10 +373,13 @@ function visibleDayTasks(projection) {
 
 function dayTaskRows(tasks, approvals, isOff, orders = []) {
   const entries = tasks.map(task => ({kind:"task", time:task.scheduled_time, done:task.done, data:task}));
-  approvals.forEach(order => entries.push({kind:"approval", time:order.scheduled_time || order.time, done:order.done, data:order}));
+  const localIds = new Set(orders.filter(order => order.source !== "flowwow").map(order => String(order.id)));
+  approvals.filter(order => !localIds.has(String(order.order_id))).forEach(order => entries.push({
+    kind:"approval", time:order.scheduled_time || order.time, done:order.status === "done", data:order,
+  }));
   orders.forEach(order => entries.push({
     kind:order.source === "flowwow" ? "order" : "assembly", time:order.day_stage === "assembly" ? "" : order.time,
-    done:order.status === "done" || (order.day_stage !== "dispatch" && order.source !== "flowwow" && order.status === "assembled"), data:order,
+    done:order.status === "done", data:order,
   }));
   entries.sort((a,b) => Number(a.kind === "task") - Number(b.kind === "task") ||
     (a.time || "99:99").localeCompare(b.time || "99:99"));
@@ -385,8 +393,8 @@ function dayTaskRows(tasks, approvals, isOff, orders = []) {
     html += `<div class="section-title task-group">Выполнено (${completed.length})</div>` + completed.map(entry => {
       if (entry.kind === "order") return flowwowDayCardHtml(entry.data);
       if (entry.kind === "assembly") return localOrderDayCardHtml(entry.data);
-      return completedTaskRow(entry.kind === "approval"
-        ? {scheduled_time:"", title:`Согласовано · ${entry.data.client}`} : entry.data);
+      if (entry.kind === "approval") return approvalCard(entry.data);
+      return completedTaskRow(entry.data);
     }).join("");
   }
   return html || `<div class="empty-state">${isOff ? "Выходной день — задач нет" : "На этот день задач нет"}</div>`;
@@ -394,16 +402,21 @@ function dayTaskRows(tasks, approvals, isOff, orders = []) {
 
 async function refreshDayOrders() {
   const projection = state.dayProjection;
-  if (state.tab !== "day" || document.visibilityState === "hidden" || !projection) return;
+  if (state.tab !== "day" || document.visibilityState === "hidden" || !projection || pendingOrders.size) return;
   try {
     const [data, salesData] = await Promise.all([
-      api(`/api/orders?date_from=${projection.ds}&date_to=${addDays(projection.ds, 1)}`),
+      api(`/api/orders?date_from=${projection.ds}&date_to=${addDays(projection.ds, 2)}`),
       api(`/api/sales?date=${projection.ds}`).catch(() => null),
     ]);
-    if (state.tab !== "day" || projection !== state.dayProjection) return;
+    if (state.tab !== "day" || projection !== state.dayProjection || pendingOrders.size) return;
     const orders = dayOrders(data.orders, projection.ds);
-    if (JSON.stringify(orders) !== JSON.stringify(projection.orders)) {
+    const approvals = (projection.approvals || []).map(approval => {
+      const saved = data.orders.find(order => order.source !== "flowwow" && String(order.id) === String(approval.order_id));
+      return saved ? {...approval, status:saved.status, done:saved.status !== "new", delivery_mode:saved.delivery_mode, delivery:saved.delivery} : approval;
+    });
+    if (JSON.stringify(orders) !== JSON.stringify(projection.orders) || JSON.stringify(approvals) !== JSON.stringify(projection.approvals || [])) {
       projection.orders = orders;
+      projection.approvals = approvals;
       state.ordersCache = null;
       refreshDayListOnly();
       const metric = document.querySelector('[data-day-filter="orders"] strong');
@@ -442,27 +455,40 @@ function flowwowDayCardHtml(order) {
   </button>`;
 }
 
+function orderPickup(order) {
+  return order.delivery_mode === "pickup" || (!order.delivery_mode && /^Самовывоз/i.test(order.delivery || ""));
+}
+
+function orderStateLabel(status, order = {}) {
+  if (status === "sent" && orderPickup(order)) return "Выдан";
+  return {new:"Новый", confirmed:"Согласовано", assembled:"Собран", sent:"Отправлен", done:"Выполнен"}[status] || "Новый";
+}
+
 function localOrderDayCardHtml(order) {
   const dispatch = order.day_stage === "dispatch";
-  const delivery = order.delivery_mode === "delivery" || /^Доставка/i.test(order.delivery || "");
-  const pickup = order.delivery_mode === "pickup" || /^Самовывоз/i.test(order.delivery || "");
-  const action = dispatch ? (delivery ? "Отправить" : pickup ? "Выдать" : "Выдать / отправить") : "Собрать";
+  const pickup = orderPickup(order);
+  const handoff = pickup ? "Выдать" : "Отправить";
+  const status = order.status || "new";
+  const action = status === "new" ? "Согласовать состав" : status === "confirmed" ? "Собрать"
+    : status === "sent" ? "Завершить" : handoff;
   const title = `${action} · ${order.type === "wedding" ? "свадебный букет" : "обычный заказ"}`;
   const deliveryClock = order.time ? order.time + (order.end_time ? "–" + order.end_time : "") : "";
   const clock = dispatch ? (deliveryClock || "Время уточняется") : "Днём";
   const client = order.client || "Клиент не указан";
-  if (order.status === "done" || (!dispatch && order.status === "assembled")) return `<button type="button" class="completed-task-row completed-order-row is-done" data-day-order="${esc(order.id)}">
-    <span aria-hidden="true">✓</span><time>${esc(clock)}</time><s>${esc(title)} · ${esc(client)}</s>
+  if (status === "done") return `<button type="button" class="completed-task-row completed-order-row is-done" data-day-order="${esc(order.id)}">
+    <span aria-hidden="true">✓</span><time>${esc(clock)}</time><s>Выполнен · ${esc(client)}</s>
   </button>`;
-  const status = {new:"Новый", confirmed:"Согласовано", assembled:"Собран"}[order.status] || "Новый";
-  return `<button type="button" class="day-order-card day-local-order task-tone-${order.type === "wedding" ? "pink" : "red"}" data-day-order="${esc(order.id)}">
-    <time>${esc(clock)}</time>
-    ${order.refs?.[0] ? `<img src="${esc(order.refs[0])}" alt="" loading="lazy">` : ""}
-    <span class="day-order-copy"><span class="day-order-name">${esc(title)}</span>
-      <small>${esc(client)} · выдача ${esc(shortDay(order.date))}${deliveryClock ? " · " + esc(deliveryClock) : ""}</small>
-      <small>💐 Заказ · ${esc(status)}</small></span>
-    <span aria-hidden="true">›</span>
-  </button>`;
+  const next = {new:"confirmed", confirmed:"assembled", assembled:"sent", sent:"done"}[status];
+  return `<div class="day-order-card day-local-order task-tone-${order.type === "wedding" ? "pink" : "red"}" data-local-order-id="${esc(order.id)}">
+    <button type="button" class="day-local-details" data-day-order="${esc(order.id)}">
+      ${order.refs?.[0] ? `<img src="${esc(order.refs[0])}" alt="" loading="lazy">` : ""}
+      <span class="day-order-copy"><span class="day-order-name">${esc(title)}</span>
+        <small>${esc(client)} · выдача ${esc(shortDay(order.date))}${deliveryClock ? " · " + esc(deliveryClock) : ""}</small>
+        <small>${esc(clock)} · ${esc(orderStateLabel(status, order))}</small></span>
+    </button>
+    <button type="button" class="btn-secondary day-order-action" data-day-order-status="${esc(order.id)}"
+      data-next-status="${next}" aria-label="${esc(orderStateLabel(next, order))} · ${esc(client)}">${esc(orderStateLabel(next, order))}</button>
+  </div>`;
 }
 
 function completedTaskRow(task) {
@@ -553,14 +579,8 @@ function shiftReportCard(report) {
 }
 
 function approvalCard(order) {
-  return `<div class="task-item day-approval-card task-tone-pink ${order.done ? "done" : ""}" data-approval-order="${order.order_id}">
-    <button type="button" class="day-approval-details">
-      <span class="day-approval-title">Согласовать состав · ${order.type === "wedding" ? "свадебный" : "обычный"}</span>
-      <span class="day-approval-meta">${esc(order.client)} · выдача ${esc(shortDay(order.delivery_date))}${order.assignee ? "" : " · назначьте флориста"}</span>
-    </button>
-    ${order.done ? "<span>Согласовано</span>" :
-      `<button type="button" class="btn-secondary day-approval-confirm" onclick="event.stopPropagation();changeOrderStatus(${order.order_id},'confirmed',this)">Согласовано</button>`}
-  </div>`;
+  return localOrderDayCardHtml({...order, id:order.order_id, date:order.delivery_date,
+    day_stage:"approval", status:order.status || (order.done ? "confirmed" : "new")});
 }
 
 async function loadShipments(day, fid, accounted, offset = 0) {
@@ -1080,7 +1100,7 @@ function orderCardHtml(o) {
             const currentIdx = arr.findIndex(([k]) => k === (o.status || "new"));
             const disabled = idx === currentIdx || (ME.role !== "director" && idx < currentIdx);
             return `<button type="button" class="order-status-chip" data-status="${id}" ${disabled ? "disabled" : ""}
-              aria-pressed="${(o.status || "new") === id}" onclick="changeOrderStatus(${o.id},'${id}',this)">${label}</button>`;
+              aria-pressed="${(o.status || "new") === id}" onclick="changeOrderStatus(${o.id},'${id}',this)">${orderStateLabel(id, o)}</button>`;
           }).join("")}
         </div>
         <div class="order-status-feedback" data-order-status-feedback="${o.id}" role="status" aria-live="polite"></div>
@@ -2238,7 +2258,7 @@ async function createTask(button) {
 
 // ── Модалки: заказы ───────────────────────────────────────
 
-const ORDER_STATES = {new:"Новый",confirmed:"Согласовано",assembled:"Собран",done:"Выполнен"};
+const ORDER_STATES = {new:"Новый",confirmed:"Согласовано",assembled:"Собран",sent:"Отправлен",done:"Выполнен"};
 
 async function changeOrderStatus(id, status, button) {
   if (pendingOrders.has(String(id)) || !ORDER_STATES[status]) return;
@@ -2260,11 +2280,15 @@ async function changeOrderStatus(id, status, button) {
     chip.classList.toggle("is-pending", chip.dataset.status === status);
   }
   feedback.forEach(node => { node.textContent = "Сохраняю статус…"; });
-  if (plainButton) button.textContent = "Сохраняю…";
+  if (plainButton) {
+    button.textContent = "Сохраняю…";
+    button.classList?.add("is-pending");
+    button.setAttribute?.("aria-busy", "true");
+  }
   if (button) button.disabled = true;
   try {
-    await api(`/api/orders/${id}/status`, {method:"POST",body:JSON.stringify({status})});
-    let confirmed = status;
+    const result = await api(`/api/orders/${id}/status`, {method:"POST",body:JSON.stringify({status})});
+    let confirmed = result.status || status;
     let readback = true;
     try {
       const saved = await api(`/api/orders/${id}`);
@@ -2280,10 +2304,38 @@ async function changeOrderStatus(id, status, button) {
       field.value = confirmed;
       if (form.orderRecord) form.orderRecord.status = confirmed;
     }
-    feedback.forEach(node => { node.textContent = readback ? `Сохранено: ${ORDER_STATES[confirmed]}` : "Статус сохранён. Обновите карточку для проверки."; });
+    const savedOrder = field && form.orderRecord || state.dayProjection?.orders?.find(order => String(order.id) === String(id))
+      || state.dayProjection?.approvals?.find(order => String(order.order_id) === String(id)) || {};
+    feedback.forEach(node => { node.textContent = readback ? `Сохранено: ${orderStateLabel(confirmed, savedOrder)}` : "Статус сохранён. Обновите карточку для проверки."; });
     state.ordersCache = null;
+    const projection = state.dayProjection;
+    if (projection) {
+      (projection.orders || []).forEach(order => { if (String(order.id) === String(id)) order.status = confirmed; });
+      (projection.approvals || []).forEach(order => {
+        if (String(order.order_id) === String(id)) { order.status = confirmed; order.done = confirmed !== "new"; }
+      });
+    }
     try { tg?.HapticFeedback?.notificationOccurred?.("success"); } catch (_) {}
-    render();
+    if (plainButton) {
+      const record = projection?.orders?.find(order => String(order.id) === String(id))
+        || projection?.approvals?.find(order => String(order.order_id) === String(id)) || {};
+      button.classList?.remove("is-pending");
+      button.classList?.add("is-saved");
+      button.textContent = `✓ ${orderStateLabel(confirmed, record)}`;
+      await new Promise(resolve => setTimeout(resolve, 450));
+    }
+    if (state.tab === "day") {
+      refreshDayListOnly();
+      const {done, total} = {done:state.tasks.filter(task => task.done).length + (state.dayProjection?.approvals || []).filter(order => order.done).length,
+        total:state.tasks.length + (state.dayProjection?.approvals || []).length};
+      const taskMetric = document.querySelector('[data-day-filter="tasks"] strong');
+      const openMetric = document.querySelector('[data-day-filter="open"] strong');
+      if (taskMetric) taskMetric.textContent = `${done} из ${total}`;
+      if (openMetric) openMetric.textContent = `${total ? Math.round((total - done) * 100 / total) : 0}%`;
+      const metric = document.querySelector('[data-day-filter="orders"] strong');
+      const delivery = (state.dayProjection?.orders || []).filter(order => order.date === state.dayProjection.ds);
+      if (metric) metric.textContent = `${delivery.filter(order => order.status === "done").length} из ${delivery.length}`;
+    } else render();
   } catch (error) {
     previous.forEach(({chip, pressed, disabled}) => { chip.setAttribute("aria-pressed", pressed); chip.disabled = disabled; });
     feedback.forEach(node => { node.textContent = `Не сохранено: ${error.message}`; });
@@ -2292,7 +2344,11 @@ async function changeOrderStatus(id, status, button) {
     pendingOrders.delete(String(id));
     chips.forEach(chip => chip.classList.remove("is-pending"));
     if (submit) submit.disabled = submitDisabled;
-    if (plainButton) { button.disabled = false; button.textContent = oldText; }
+    if (plainButton) {
+      button.disabled = false; button.textContent = oldText;
+      button.classList?.remove("is-pending", "is-saved");
+      button.removeAttribute?.("aria-busy");
+    }
   }
 }
 
@@ -2401,7 +2457,7 @@ function showOrderForm(order) {
         <div class="order-status-buttons" data-order-status-for="${order.id}">
           ${Object.entries(ORDER_STATES).map(([id,label]) => `<button type="button" class="order-status-chip" data-status="${id}"
             aria-pressed="${(order.status || "new") === id}" ${(order.status || "new") === id ? "disabled" : ""}
-            onclick="changeOrderStatus(${order.id},'${id}',this)">${label}</button>`).join("")}
+            onclick="changeOrderStatus(${order.id},'${id}',this)">${orderStateLabel(id, order)}</button>`).join("")}
         </div><div class="order-status-feedback" data-order-status-feedback="${order.id}" role="status" aria-live="polite"></div>
       </fieldset>` : ""}
       ${select("assigned_to", "Исполнитель", {"":"Флорист по графику", ...Object.fromEntries((ME.florists||[]).map(f=>[String(f.id),esc(f.name)]))})}

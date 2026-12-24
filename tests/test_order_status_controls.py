@@ -22,7 +22,7 @@ const form={dataset:{orderId:'19'},elements:{status:{value:'confirmed'}},orderRe
 const document={getElementById:()=>form,querySelectorAll:s=>s.includes('feedback')?[feedback]:[{querySelectorAll:()=>chips}]};
 let release,calls=[];
 async function api(path,options){calls.push(path);if(options)return new Promise(r=>release=r);return {status:'assembled'};}
-''' + function + '''
+''' + source[source.index('function orderPickup('):source.index('function localOrderDayCardHtml(')] + function + '''
 (async()=>{
 const first=changeOrderStatus(19,'assembled',chips[2]);
 assert.equal(chips[2].getAttribute('aria-pressed'),'true');assert.ok(chips[2].classList.contains('is-pending'));

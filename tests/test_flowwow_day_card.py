@@ -46,12 +46,13 @@ def test_approval_is_compact_opens_order_and_confirms_separately():
     esc = next(line for line in source.splitlines() if line.startswith('function esc('))
     renderer = source[source.index('function approvalCard('):source.index('async function loadShipments(')]
     order = dict(order_id=19, type='wedding', client='Кузнецова <Наталья>', delivery_date='2026-12-23', assignee=3, done=False)
-    script = esc + '\nfunction shortDay(){return "23 декабря";}\n' + renderer
+    helpers = source[source.index('function orderPickup('):source.index('function completedTaskRow(')]
+    script = esc + '\nfunction shortDay(){return "23 декабря";}\n' + helpers + renderer
     script += '\nconsole.log(approvalCard(' + json.dumps(order) + '));'
     card = subprocess.check_output(['node', '-e', script], text=True)
     assert 'Согласовать состав · свадебный' in card
     assert 'Кузнецова &lt;Наталья&gt; · выдача 23 декабря' in card
-    assert 'data-approval-order="19"' in card
-    assert 'event.stopPropagation();changeOrderStatus(19' in card
+    assert 'data-day-order="19"' in card
+    assert 'data-day-order-status="19"' in card and 'data-next-status="confirmed"' in card
     assert 'Подробнее' not in card
     assert 'openEditOrderModal(approval.dataset.approvalOrder)' in source

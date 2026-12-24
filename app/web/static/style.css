@@ -600,3 +600,17 @@ button.day-metric[aria-pressed="true"] { outline: 2px solid var(--ink); outline-
 .scrolling-month-controls .calendar-period-row { display:grid; grid-template-columns:64px minmax(0,1fr) 64px; }
 .scrolling-month-controls .calendar-period { grid-column:2; font-size:clamp(14px,3.8vw,18px); }
 .scrolling-month-controls .calendar-today { grid-column:3; padding:8px; min-width:0; font-size:12px; }
+
+/* One local order, one card: details on the left, next status on the right. */
+.day-local-order { gap:10px; cursor:default; }
+.day-local-details { flex:1; min-width:0; display:flex; align-items:center; gap:8px; border:0; background:transparent; color:inherit; font:inherit; text-align:left; padding:0; cursor:pointer; }
+.day-local-details .day-order-name { font-size:15px; line-height:1.35; }
+.day-local-details small { overflow-wrap:anywhere; }
+.day-order-action { flex:0 0 106px; min-height:44px; padding:8px 7px; border-radius:12px; font-size:12px; background:#fff; transition:transform .1s,background .15s,box-shadow .15s; }
+.day-order-action:active:not(:disabled) { transform:scale(.94); background:#f7ecf0; box-shadow:inset 0 0 0 1px #dca4bb; }
+.day-order-action.is-pending { opacity:.8; }
+.day-order-action.is-pending::before { content:""; display:inline-block; width:10px; height:10px; margin-right:4px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:order-status-spin .7s linear infinite; }
+.day-order-action.is-saved { background:#e5f1e4; border-color:#a9c5a5; }
+.order-status-chip[aria-pressed=true][data-status=sent] { background:#dcebc9; font-weight:550; }
+@media (max-width:360px) { .day-order-action { flex-basis:97px; font-size:11px; } .day-local-details .day-order-name { font-size:14px; } }
+@media (prefers-reduced-motion:reduce) { .day-order-action { transition:none; } .day-order-action.is-pending::before { animation:none; } }

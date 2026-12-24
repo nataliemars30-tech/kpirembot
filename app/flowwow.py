@@ -11,6 +11,7 @@ from app import db
 from app.flowwow_composition import demand_positions
 from app.utils import MSK, today
 from app.web.moysklad import API_ROOT, _configured_token
+from app.moysklad_http import ReadRetryClient
 
 log = logging.getLogger(__name__)
 
@@ -176,7 +177,8 @@ async def _moysklad_defaults(client: httpx.AsyncClient, headers: dict) -> dict:
     else:
         data = await client.get(f"{API_ROOT}entity/saleschannel",
                                 params={"filter": "name~Flowwow", "limit": 1}, headers=headers)
-        rows = data.json().get("rows") or [] if data.status_code == 200 else []
+        data.raise_for_status()
+        rows = data.json().get("rows") or []
         if rows:
             channel_ref = _ref_meta(rows[0])
     if not (org_ref and agent_ref and store_ref):
@@ -199,6 +201,7 @@ async def ensure_moysklad_demand(order: dict) -> str | None:
     external_code = f"flowwow:{order['id']}"
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(12, connect=4)) as client:
+            client = ReadRetryClient(client)
             existing = await client.get(f"{API_ROOT}entity/demand",
                                         params={"filter": f"externalCode={external_code}", "limit": 2}, headers=headers)
             existing.raise_for_status()

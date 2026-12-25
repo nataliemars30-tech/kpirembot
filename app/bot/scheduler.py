@@ -375,7 +375,7 @@ async def repeat_without_response(bot, task, worker, director, now):
             return
         markup = kb.custom_task_kb(task["id"], bool(task.get("require_photo")),
                                    long_task=(task.get("duration_min") or 0) >= 120)
-        if task["date"] > today_msk() or task_assignments.is_transferred(task):
+        if task["date"] > today_msk() or task_assignments.is_transferred(task) or task_assignments.is_shift_employee(worker):
             markup = InlineKeyboardMarkup([[
                 InlineKeyboardButton("Принять", callback_data=f"assignment_ack:{task['id']}" + (f":{task['date']}" if task_assignments.is_transferred(task) else ""))
             ]])

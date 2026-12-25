@@ -2116,10 +2116,7 @@ async def _create_custom_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE, s
         if assigned_to != created_by and fl:
             try:
                 for tid, t_title in created:
-                    await ctx.bot.send_message(fl["telegram_id"],
-                        f"Новая задача: <b>«{t_title}»</b>\n🕐 {scheduled_time}\n\n❗ {diff_label}",
-                        parse_mode="HTML",
-                        reply_markup=kb.custom_task_kb(tid, require_photo=require_photo))
+                    await db.queue_task_assignment(tid, assigned_to)
             except Exception as e:
                 log.error(e)
         elif assigned_to == created_by:
@@ -2137,10 +2134,7 @@ async def _create_custom_tasks(update: Update, ctx: ContextTypes.DEFAULT_TYPE, s
             f"Кому: {fl['name'] if fl else '—'}")
         if assigned_to != created_by and fl:
             try:
-                await ctx.bot.send_message(fl["telegram_id"],
-                    f"Новая задача: <b>«{title}»</b>\n🕐 {scheduled_time}\n\n❗ {diff_label}",
-                    parse_mode="HTML",
-                    reply_markup=kb.custom_task_kb(task_id, require_photo=require_photo))
+                await db.queue_task_assignment(task_id, assigned_to)
             except Exception as e:
                 log.error(e)
         else:

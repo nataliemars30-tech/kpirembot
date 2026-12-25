@@ -22,24 +22,29 @@ def transferred(number=3, day=DAY):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['new', 'transfer'])
 @pytest.mark.parametrize('day,on_duty,opened,closed,expected', [
     (DAY, True, True, False, True), (DAY, True, False, False, False),
     (DAY, False, True, False, False), (DAY, True, True, True, False),
     ('2026-12-22', True, True, False, False), ('2026-12-20', True, True, False, False),
 ])
-async def test_transfer_requires_target_date_scheduled_open_shift(monkeypatch, day, on_duty, opened, closed, expected):
+async def test_transfer_requires_target_date_scheduled_open_shift(monkeypatch, day, on_duty, opened, closed, expected, kind):
     monkeypatch.setattr(task_assignments, 'today', lambda: DAY)
     monkeypatch.setattr(task_assignments.shifts, 'on_duty', AsyncMock(return_value=on_duty))
     monkeypatch.setattr(db, 'get_shift', AsyncMock(return_value=dict(open_receipt_photo='receipt' if opened else None,
                                                                    closed_at='21:00' if closed else None)))
-    assert await task_assignments.transfer_ready(transferred(day=day), worker()) is expected
+    task = transferred(day=day)
+    if kind == 'new': task.update(rollover_from=None, first_transfer_from=None, carried=0)
+    assert await task_assignments.transfer_ready(task, worker()) is expected
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['new', 'transfer'])
 @pytest.mark.parametrize('number', [3, 4])
-async def test_same_florist_or_replacement_gets_one_notice_after_opening_and_after_restart(monkeypatch, number):
+async def test_same_florist_or_replacement_gets_one_notice_after_opening_and_after_restart(monkeypatch, number, kind):
     employee = worker(number)
-    row = {**transferred(number), 'task_id': 20, 'employee_id': number, 'requested_at': STAMP, 'delivery_kind': 'transfer'}
+    row = {**transferred(number), 'task_id': 20, 'employee_id': number, 'requested_at': STAMP, 'delivery_kind': kind}
+    if kind == 'new': row.update(rollover_from=None, first_transfer_from=None, carried=0)
     delivered = False
     opened = False
     async def fetch(*args):
@@ -71,9 +76,9 @@ async def test_same_florist_or_replacement_gets_one_notice_after_opening_and_aft
     await scheduler.job_task_assignments(SimpleNamespace(bot=object()))
     send.assert_awaited_once()
     assert send.await_args.args[4] == employee['telegram_id']
-    assert 'Перенесённая задача' in send.await_args.args[5]
+    assert ('Перенесённая задача' if kind == 'transfer' else 'Новая задача') in send.await_args.args[5]
     button = send.await_args.kwargs['reply_markup'].inline_keyboard[0][0]
-    assert button.text == 'Принять' and button.callback_data == f'assignment_ack:20:{DAY}'
+    assert button.text == 'Принять' and button.callback_data == ('assignment_ack:20:'+DAY if kind == 'transfer' else 'assignment_ack:20')
 
 
 @pytest.mark.asyncio
@@ -128,3 +133,45 @@ async def test_started_in_miniapp_keeps_deadline_checks_without_assignment_race(
     assert await task_assignments.regular_reminder_ready(task, worker())
     monkeypatch.setattr(task_assignments, "transfer_ready", AsyncMock(return_value=False))
     assert not await task_assignments.regular_reminder_ready(task, worker())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('number', [3,4])
+async def test_new_task_repeats_and_deadline_notices_wait_for_own_opened_shift(monkeypatch, number):
+    employee = worker(number)
+    task = dict(id=30, assigned_to=number, date=DAY, status='pending', title='Новая', ack_at=None)
+    monkeypatch.setattr(task_assignments, 'today', lambda: DAY)
+    on_duty = AsyncMock(return_value=True)
+    monkeypatch.setattr(task_assignments.shifts, 'on_duty', on_duty)
+    shift = AsyncMock(return_value=None)
+    monkeypatch.setattr(db,'get_shift',shift)
+    assert not await task_assignments.regular_reminder_ready(task,employee)  # 00:00; no receipt for the new date
+    shift.assert_awaited_with(number,DAY)
+    shift.return_value={'open_receipt_photo':'receipt','closed_at':None}
+    assert await task_assignments.regular_reminder_ready(task,employee)
+    shift.return_value={'open_receipt_photo':'receipt','closed_at':'21:00'}
+    assert not await task_assignments.regular_reminder_ready(task,employee)
+    on_duty.return_value=False
+    shift.reset_mock()
+    assert not await task_assignments.regular_reminder_ready(task,employee)
+    shift.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_no_response_cannot_repeat_or_escalate_at_midnight_before_opening(monkeypatch):
+    task={**transferred(), 'carried':0, 'rollover_from':None, 'assignment_delivered_at':STAMP}
+    monkeypatch.setattr(task_assignments,'today',lambda:DAY)
+    monkeypatch.setattr(task_assignments.shifts,'on_duty',AsyncMock(return_value=True))
+    monkeypatch.setattr(db,'get_shift',AsyncMock(return_value=None))
+    progress=AsyncMock();monkeypatch.setattr(db,'task_repeat_progress',progress)
+    send=AsyncMock();monkeypatch.setattr(scheduler.shifts,'_send_once',send)
+    await scheduler.repeat_without_response(object(),task,worker(),{'id':1,'telegram_id':101},MSK.localize(datetime(2026,12,21,0)))
+    send.assert_not_awaited();progress.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('person',[{'id':1,'role':'director','name':'Директор'}, {'id':2,'role':'florist','name':'Арсен'}])
+async def test_manager_task_delivery_does_not_depend_on_florist_receipt(monkeypatch,person):
+    shift=AsyncMock();monkeypatch.setattr(db,'get_shift',shift)
+    assert await task_assignments.transfer_ready({'date':'2027-01-01'},person)
+    shift.assert_not_awaited()

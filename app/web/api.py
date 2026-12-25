@@ -320,6 +320,48 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
 
     # ── Задачи (день) ─────────────────────────────────────
 
+    @routes.get("/api/showcase/due")
+    async def showcase_due(date: _date, user: WebAppUser = Depends(current_user)):
+        await _registered_user(user)
+        from app.showcase import day_items
+        return {"rows": await day_items(date.isoformat())}
+
+    @routes.post("/api/showcase/{shipment_id}/photos")
+    async def upload_showcase_photos(shipment_id: UUID, request: Request, user: WebAppUser = Depends(current_user)):
+        await _registered_user(user)
+        from app.showcase import save_photos
+        body = bytearray()
+        try:
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > 25 * 1024 * 1024:
+                    raise HTTPException(413, "Выберите не больше 6 фото до 3 МБ каждое")
+                body.extend(chunk)
+        except ClientDisconnect:
+            raise HTTPException(400, "Загрузка прервалась. Отправьте фото ещё раз") from None
+        try:
+            payload = json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(422, "Не удалось прочитать фотографии") from None
+        if not isinstance(payload, dict) or not isinstance(payload.get("photos"), list) or not 1 <= len(payload["photos"]) <= 6:
+            raise HTTPException(422, "Выберите от 1 до 6 фотографий")
+        if type(payload.get("replace", False)) is not bool:
+            raise HTTPException(422, "Проверьте режим загрузки")
+        count = payload.get("expected_count")
+        if count is not None and (type(count) is not int or not 0 <= count <= 6):
+            raise HTTPException(422, "Проверьте количество фотографий")
+        photos = []
+        for encoded in payload["photos"]:
+            if not isinstance(encoded, str) or len(encoded) > 4 * 1024 * 1024:
+                raise HTTPException(413, "Фото должно быть до 3 МБ")
+            try:
+                content = base64.b64decode(encoded, validate=True)
+            except (ValueError, binascii.Error):
+                raise HTTPException(415, "Не удалось прочитать фото") from None
+            media_type = await asyncio.to_thread(validate_report_image, content, "")
+            photos.append((media_type, content))
+        photo_count = await save_photos(shipment_id, photos, replace=payload.get("replace", False), expected_count=count)
+        return {"ok": True, "photo_count": photo_count}
+
     @routes.get("/api/showcase/{shipment_id}/photos/{index}")
     async def showcase_photo(shipment_id: UUID, index: str, user: WebAppUser = Depends(current_user)):
         from io import BytesIO
@@ -328,20 +370,22 @@ def create_app(bot_app=None, *, test_mode=False) -> FastAPI:
         await _registered_user(user)
         async with db.pool().acquire() as conn:
             photos = await conn.fetchval("SELECT photos FROM showcase_tracking WHERE shipment_id=$1", shipment_id)
-        if not photos or bot_app is None:
+        if not photos:
             raise HTTPException(404, "Фото не найдено")
+        from app.showcase import photo_content
         async def original(file_id):
-            file = await bot_app.bot.get_file(file_id)
-            return bytes(await file.download_as_bytearray())
+            return await photo_content(file_id, bot_app.bot if bot_app else None)
         if index == "all" and len(photos) == 6:
             archive = BytesIO()
             with ZipFile(archive, "w") as bundle:
-                for number, content in enumerate(await asyncio.gather(*(original(p) for p in photos)), 1):
-                    bundle.writestr(f"{number}.jpg", content)
-            return Response(archive.getvalue(), media_type="application/zip")
+                for number, (media_type, content) in enumerate(await asyncio.gather(*(original(p) for p in photos)), 1):
+                    ext = {"image/png": "png", "image/webp": "webp"}.get(media_type, "jpg")
+                    bundle.writestr(f"{number}.{ext}", content)
+            return Response(archive.getvalue(), media_type="application/zip", headers={"Cache-Control": "private, no-store"})
         if not index.isdecimal() or len(index) > 1 or not 0 <= int(index) < len(photos):
             raise HTTPException(404, "Фото не найдено")
-        return Response(await original(photos[int(index)]), media_type="image/jpeg")
+        media_type, content = await original(photos[int(index)])
+        return Response(content, media_type=media_type, headers={"Cache-Control": "private, no-store"})
 
     @routes.get("/api/shift-journal")
     async def shift_journal(start: _date, end: _date, user: WebAppUser = Depends(current_user)):

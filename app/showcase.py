@@ -1,6 +1,6 @@
 """Showcase workflow attached to existing MoySklad shipment IDs."""
 from datetime import datetime, timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 from html import escape
@@ -11,6 +11,83 @@ from app import db
 from app.utils import MSK
 
 ACTIONS = {"sold", "rebuild", "dismantle", "extend", "remind"}
+
+
+async def save_photos(shipment_id, photos, *, replace=False, expected_count=None):
+    """Store a whole validated batch and its references in one transaction."""
+    if not 1 <= len(photos) <= 6 or (replace and len(photos) != 6):
+        raise HTTPException(422, "Выберите от 1 до 6 фото; для замены — все 6")
+    async with db.pool().acquire() as conn, conn.transaction():
+        row = await conn.fetchrow("SELECT photos, action FROM showcase_tracking WHERE shipment_id=$1 FOR UPDATE", shipment_id)
+        if not row:
+            raise HTTPException(404, "Позиция не найдена. Обновите витрину")
+        if row["action"]:
+            raise HTTPException(409, "Позиция уже обработана")
+        previous = list(row["photos"])
+        if expected_count is not None and expected_count != len(previous):
+            raise HTTPException(409, "Фото уже изменились. Откройте карточку заново")
+        if not replace and len(previous) + len(photos) > 6:
+            raise HTTPException(409, "У позиции может быть только 6 фото")
+        refs = [] if replace else previous
+        for media_type, content in photos:
+            photo_id = uuid4()
+            await conn.execute("INSERT INTO showcase_photo_files(id,shipment_id,media_type,content) VALUES($1,$2,$3,$4)",
+                               photo_id, shipment_id, media_type, content)
+            refs.append(f"web:{photo_id}")
+        await conn.execute("UPDATE showcase_tracking SET photos=$2 WHERE shipment_id=$1", shipment_id, refs)
+        if replace:
+            await conn.execute("DELETE FROM showcase_photo_files WHERE shipment_id=$1 AND NOT (id = ANY($2::uuid[]))",
+                               shipment_id, [UUID(ref[4:]) for ref in refs])
+    return len(refs)
+
+
+async def photo_media(ref):
+    """Telegram file_id or persistent Mini App photo, also usable by bot alerts."""
+    if not ref.startswith("web:"):
+        return ref
+    async with db.pool().acquire() as conn:
+        content = await conn.fetchval("SELECT content FROM showcase_photo_files WHERE id=$1", UUID(ref[4:]))
+    if content is None:
+        raise HTTPException(404, "Фото не найдено")
+    return bytes(content)
+
+
+async def photo_content(ref, bot=None):
+    if ref.startswith("web:"):
+        async with db.pool().acquire() as conn:
+            row = await conn.fetchrow("SELECT media_type,content FROM showcase_photo_files WHERE id=$1", UUID(ref[4:]))
+        if row is None:
+            raise HTTPException(404, "Фото не найдено")
+        return row["media_type"], bytes(row["content"])
+    if bot is None:
+        raise HTTPException(503, "Фото из Telegram временно недоступно")
+    file = await bot.get_file(ref)
+    return "image/jpeg", bytes(await file.download_as_bytearray())
+
+
+async def day_items(day):
+    """Current shelf decisions, projected from the same tracking rows; no KPI tasks."""
+    now = datetime.now(MSK)
+    if day != now.date().isoformat():
+        return []
+    async with db.pool().acquire() as conn:
+        tracked = await conn.fetch("""
+            SELECT * FROM showcase_tracking WHERE action IS NULL AND active_on_shelf=true
+              AND last_seen_at IS NOT NULL
+              AND (created_at AT TIME ZONE 'Europe/Moscow')::date <= $1::date - 4
+            ORDER BY created_at, shipment_id
+        """, now.date())
+    rows = []
+    for row in tracked:
+        created = row["created_at"].astimezone(MSK)
+        state = phase(created, row["extended"], now, row["extended_at"])
+        if state not in {"check", "overdue", "dismantle"}:
+            continue
+        rows.append({"id": str(row["shipment_id"]), "number": row["number"], "category": row["category"],
+                     "created_at": created, "photo_count": len(row["photos"]), "phase": state,
+                     "age": max(1, (now.date() - created.date()).days + 1),
+                     "price_kopecks": row["price_kopecks"], "cost_kopecks": row["cost_kopecks"]})
+    return rows
 
 
 def created_time(value):
@@ -46,14 +123,17 @@ async def inventory(month=None):
         except (ValueError, TypeError, KeyError):
             continue
         current[shipment_id] = {**shipment, "created_at": created}
-    async with db.pool().acquire() as conn:
+    async with db.pool().acquire() as conn, conn.transaction():
         if current:
             await conn.executemany("""
-                INSERT INTO showcase_tracking(shipment_id,category,number,created_at,price_kopecks,cost_kopecks,last_seen_at)
-                VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(shipment_id) DO UPDATE SET
-                    price_kopecks=excluded.price_kopecks,cost_kopecks=excluded.cost_kopecks,last_seen_at=excluded.last_seen_at
+                INSERT INTO showcase_tracking(shipment_id,category,number,created_at,price_kopecks,cost_kopecks,last_seen_at,active_on_shelf)
+                VALUES($1,$2,$3,$4,$5,$6,$7,true) ON CONFLICT(shipment_id) DO UPDATE SET
+                    price_kopecks=excluded.price_kopecks,cost_kopecks=excluded.cost_kopecks,last_seen_at=excluded.last_seen_at,
+                    active_on_shelf=true
             """, [(key, row["category"], row["number"] or "", row["created_at"], row["price_kopecks"], row["cost_kopecks"], now)
                   for key, row in current.items()])
+        await conn.execute("UPDATE showcase_tracking SET active_on_shelf=false WHERE active_on_shelf=true AND NOT (shipment_id = ANY($1::uuid[]))",
+                           list(current))
         recorded = await conn.fetch("""
             SELECT * FROM showcase_tracking
             WHERE shipment_id = ANY($1::uuid[]) OR to_char(created_at AT TIME ZONE 'Europe/Moscow','YYYY-MM')=$2
@@ -250,7 +330,10 @@ async def notify(bot, now):
         details = (f"Сборка: {when(created.date().isoformat(), created.strftime('%H:%M'))}\n"
                    f"Цена: {_money(row['price_kopecks'])} · Себестоимость: {_money(row['cost_kopecks'])}")
         subject = f"Отгрузка №{row['number']}"
-        photo = row["photos"][0] if row["photos"] else None
+        try:
+            photo = await photo_media(row["photos"][0]) if row["photos"] else None
+        except HTTPException:
+            photo = None  # The decision alert must still be delivered without a photo.
         for worker in staff:
             if state == "check":
                 await notify_check_worker(bot, worker, director, row, now, subject, details, photo)

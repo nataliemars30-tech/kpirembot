@@ -246,14 +246,15 @@ function dayOrders(orders, day) {
 // ── Загрузка данных ───────────────────────────────────────
 
 async function loadDayData(ds, fid) {
-  const [data, salesData, orderData] = await Promise.all([
+  const [data, salesData, orderData, showcaseData] = await Promise.all([
     api(`/api/tasks?date=${ds}&scope=${state.role === "my" ? "my" : "all"}`),
     api(`/api/sales?date=${ds}`),
     api(`/api/orders?date_from=${ds}&date_to=${addDays(ds, 1)}`),
+    api(`/api/showcase/due?date=${ds}`).catch(() => ({rows:[], unavailable:true})),
   ]);
   const tasks = data.day_tasks.filter(t => ["standard", "custom", "project", "adhoc"].includes(t.kind));
   const sales = daySales(salesData.sales, fid);
-  return { ...data, tasks, sales, allSales: salesData.sales, salesSync: salesData.sync, orders: dayOrders(orderData.orders, ds) };
+  return { ...data, tasks, sales, allSales: salesData.sales, salesSync: salesData.sync, orders: dayOrders(orderData.orders, ds), showcaseRows:showcaseData.rows || [], showcaseUnavailable:showcaseData.unavailable };
 }
 
 function loadStats(fid) {
@@ -277,7 +278,7 @@ async function renderDay(version = state.viewVersion) {
   const approvals = (data.order_approvals || []).filter(order =>
     state.role === "all" ||
     order.assignee === (state.role === "my" ? ME.id : fid));
-  state.dayProjection = { ds, version, original: data.tasks, approvals, orders: data.orders, isFlorist, isOff,
+  state.dayProjection = { ds, version, original: data.tasks, approvals, orders: data.orders, showcaseRows:data.showcaseRows, isFlorist, isOff,
                           salesMins: sales.reduce((total, sale) => total + (sale.minutes || 0), 0) };
   const tasks = visibleDayTasks(state.dayProjection);
   state.tasks = tasks;
@@ -320,7 +321,8 @@ async function renderDay(version = state.viewVersion) {
     <div class="section-head">
       <div class="section-title">${state.dayFilter === "open" ? "Не выполнено" : "Задачи"}</div>
     </div>
-    <div id="dayTaskRows">${dayTaskRows(tasks, approvals, isOff, daysOrders)}</div>
+    <div id="dayTaskRows">${dayTaskRows(tasks, approvals, isOff, daysOrders, data.showcaseRows)}</div>
+    ${data.showcaseUnavailable ? '<div class="summary-stat-label">Не удалось загрузить проверки витрины. Обновите экран.</div>' : ""}
     ${!testMode ? `
       <section class="card" id="shipmentPanel" aria-label="Отгрузки МойСклад">
         <strong>Отгрузки МойСклад</strong>
@@ -340,7 +342,7 @@ async function renderDay(version = state.viewVersion) {
     state.dayFilter = filter === "open" && state.dayFilter !== "open" ? "open" : null;
     container.querySelector(".section-head .section-title").textContent = state.dayFilter === "open" ? "Не выполнено" : "Задачи";
     const rows = document.getElementById("dayTaskRows");
-    rows.innerHTML = dayTaskRows(state.tasks, approvals, isOff, daysOrders);
+    rows.innerHTML = dayTaskRows(state.tasks, approvals, isOff, daysOrders, state.dayProjection?.showcaseRows || []);
     container.querySelector('[data-day-filter="open"]').setAttribute("aria-pressed", state.dayFilter === "open");
     container.querySelector('[data-day-filter="tasks"]').setAttribute("aria-pressed", state.dayFilter !== "open");
     if (state.dayFilter === "open") rows.scrollIntoView({block:"start", behavior:"smooth"});
@@ -348,6 +350,12 @@ async function renderDay(version = state.viewVersion) {
   const testButton = container.querySelector("[data-complete-notification-test]");
   if (testButton) testButton.onclick = () => completeNotificationTest(notificationTest, testButton);
   document.getElementById("dayTaskRows").onclick = event => {
+    const showcaseCard = event.target.closest("[data-showcase-day]");
+    if (showcaseCard) {
+      const row = state.dayProjection?.showcaseRows?.find(item => String(item.id) === showcaseCard.dataset.showcaseDay);
+      if (row) return openShowcaseItem(row);
+      return;
+    }
     const statusButton = event.target.closest("[data-day-order-status]");
     if (statusButton) {
       event.stopPropagation();
@@ -371,7 +379,7 @@ function visibleDayTasks(projection) {
     .sort((a,b) => Number(a.done) - Number(b.done) || a.scheduled_time.localeCompare(b.scheduled_time));
 }
 
-function dayTaskRows(tasks, approvals, isOff, orders = []) {
+function dayTaskRows(tasks, approvals, isOff, orders = [], showcaseRows = []) {
   const entries = tasks.map(task => ({kind:"task", time:task.scheduled_time, done:task.done, data:task}));
   const localIds = new Set(orders.filter(order => order.source !== "flowwow").map(order => String(order.id)));
   approvals.filter(order => !localIds.has(String(order.order_id))).forEach(order => entries.push({
@@ -381,13 +389,14 @@ function dayTaskRows(tasks, approvals, isOff, orders = []) {
     kind:order.source === "flowwow" ? "order" : "assembly", time:order.day_stage === "assembly" ? "" : order.time,
     done:order.status === "done", data:order,
   }));
-  entries.sort((a,b) => Number(a.kind === "task") - Number(b.kind === "task") ||
+  showcaseRows.forEach(row => entries.push({kind:"showcase", time:row.phase === "dismantle" ? "00:00" : "19:00", done:false, data:row}));
+  entries.sort((a,b) => Number(["task","showcase"].includes(a.kind)) - Number(["task","showcase"].includes(b.kind)) ||
     (a.time || "99:99").localeCompare(b.time || "99:99"));
   const pending = entries.filter(entry => !entry.done);
   const completed = state.dayFilter === "open" ? [] : entries.filter(entry => entry.done);
   const card = entry => entry.kind === "order" ? flowwowDayCardHtml(entry.data)
     : entry.kind === "assembly" ? localOrderDayCardHtml(entry.data)
-    : entry.kind === "approval" ? approvalCard(entry.data) : taskCardHtml(entry.data);
+    : entry.kind === "approval" ? approvalCard(entry.data) : entry.kind === "showcase" ? showcaseDayCardHtml(entry.data) : taskCardHtml(entry.data);
   let html = pending.map(card).join("");
   if (completed.length) {
     html += `<div class="section-title task-group">Выполнено (${completed.length})</div>` + completed.map(entry => {
@@ -404,9 +413,10 @@ async function refreshDayOrders() {
   const projection = state.dayProjection;
   if (state.tab !== "day" || document.visibilityState === "hidden" || !projection || pendingOrders.size) return;
   try {
-    const [data, salesData] = await Promise.all([
+    const [data, salesData, showcaseData] = await Promise.all([
       api(`/api/orders?date_from=${projection.ds}&date_to=${addDays(projection.ds, 2)}`),
       api(`/api/sales?date=${projection.ds}`).catch(() => null),
+      api(`/api/showcase/due?date=${projection.ds}`).catch(() => null),
     ]);
     if (state.tab !== "day" || projection !== state.dayProjection || pendingOrders.size) return;
     const orders = dayOrders(data.orders, projection.ds);
@@ -422,6 +432,10 @@ async function refreshDayOrders() {
       const metric = document.querySelector('[data-day-filter="orders"] strong');
       const delivery = orders.filter(order => order.date === projection.ds);
       if (metric) metric.textContent = `${delivery.filter(order => order.status === "done").length} из ${delivery.length}`;
+    }
+    if (Array.isArray(showcaseData?.rows) && JSON.stringify(showcaseData.rows) !== JSON.stringify(projection.showcaseRows || [])) {
+      projection.showcaseRows = showcaseData.rows;
+      refreshDayListOnly();
     }
     if (salesData) {
       const salesMins = daySales(salesData.sales, roleFloristId()).reduce((total, sale) => total + (sale.minutes || 0), 0);
@@ -533,7 +547,7 @@ function refreshDayListOnly() {
   if (state.tab !== "day" || !state.dayProjection) return;
   const rows = document.getElementById("dayTaskRows");
   if (!rows) return;
-  rows.innerHTML = dayTaskRows(state.tasks, state.dayProjection.approvals, state.dayProjection.isOff, state.dayProjection.orders || []);
+  rows.innerHTML = dayTaskRows(state.tasks, state.dayProjection.approvals, state.dayProjection.isOff, state.dayProjection.orders || [], state.dayProjection.showcaseRows || []);
 }
 
 function renderShiftTime(taskMins, salesMins, isOff, shiftMinutes = 660) {
@@ -2613,6 +2627,17 @@ const showcaseStatus = row => ({
   dismantle:"Обязательно разобрать",
 })[row.phase] || `${row.age}-й день`;
 
+function showcaseDayCardHtml(row) {
+  const dismantle = row.phase === "dismantle";
+  const label = row.category === "composition" ? "композицию" : "букет";
+  return `<button type="button" class="task-item day-showcase-card task-tone-${dismantle || row.phase === "overdue" ? "red" : "yellow"}"
+    data-showcase-day="${esc(row.id)}">
+    <span class="day-showcase-clock">${dismantle ? "Сейчас" : "До 19:00"}</span>
+    <span class="day-showcase-copy"><strong>${dismantle ? "Разобрать" : "Проверить"} · ${label} №${esc(row.number)}</strong>
+      <small>Витрина · ${esc(showcaseStatus(row))}</small></span><span aria-hidden="true">›</span>
+  </button>`;
+}
+
 async function showcasePhoto(id, index) {
   const response = await fetch(`/api/showcase/${id}/photos/${index}`, {headers:H});
   if (!response.ok) throw new Error("Фото недоступно");
@@ -2647,6 +2672,13 @@ function openShowcaseItem(row) {
     ${row.photo_count === 6 ? '<button id="showcaseDownload" class="btn-secondary">Скачать все 6 фото</button>' : ""}
     <p>${esc(new Date(row.created_at).toLocaleString("ru-RU",{timeZone:"Europe/Moscow"}))}<br>
       Цена: <strong>${showcaseMoney(row.price_kopecks)} ₽</strong> · Себестоимость: ${showcaseMoney(row.cost_kopecks)} ₽</p>
+    <form id="showcasePhotoForm" class="showcase-upload">
+      <input id="showcasePhotoFiles" type="file" accept="image/*" multiple hidden>
+      <button id="showcasePhotoChoose" type="button" class="btn-secondary">${row.photo_count === 6 ? "Заменить 6 фото" : "Добавить фото"}</button>
+      <span id="showcasePhotoStatus" role="status" aria-live="polite">${row.photo_count} из 6 фото</span>
+      <div id="showcasePhotoPreview" class="showcase-upload-preview"></div>
+      <button id="showcasePhotoSave" type="submit" class="btn-primary" hidden>Сохранить фото</button>
+    </form>
     <div class="showcase-age">${showcaseStatus(row)}</div>
     <div class="showcase-actions">
       ${row.phase === "check" ? '<button data-action="extend">Проверено, всё ок (+2 дня)</button>' : ""}
@@ -2656,6 +2688,7 @@ function openShowcaseItem(row) {
     </div><button class="btn-secondary" onclick="closeModal()">Закрыть</button>`);
   const modal = document.getElementById("modalSheet");
   loadShowcasePhotos(modal);
+  setupShowcasePhotoUpload(row, modal);
   modal.querySelectorAll("button[data-action]").forEach(button => button.onclick = () => {
     const action = button.dataset.action;
     if (action === "rebuild" || action === "dismantle") {
@@ -2672,6 +2705,71 @@ function openShowcaseItem(row) {
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 30000);
     } catch (error) { showActionError(error); }
+  };
+}
+
+function setupShowcasePhotoUpload(row, modal) {
+  const form = modal.querySelector("#showcasePhotoForm");
+  const input = form.querySelector("#showcasePhotoFiles");
+  const choose = form.querySelector("#showcasePhotoChoose");
+  const save = form.querySelector("#showcasePhotoSave");
+  const status = form.querySelector("#showcasePhotoStatus");
+  const preview = form.querySelector("#showcasePhotoPreview");
+  const replace = row.photo_count === 6;
+  let prepared = [];
+  choose.onclick = () => input.click();
+  input.onchange = async () => {
+    const files = [...input.files];
+    prepared = [];
+    save.hidden = true;
+    preview.replaceChildren();
+    if (!files.length) return;
+    if (files.length > (replace ? 6 : 6 - row.photo_count) || (replace && files.length !== 6)) {
+      status.textContent = replace ? "Для замены выберите все 6 фото." : `Можно добавить ещё ${6 - row.photo_count} фото.`;
+      input.value = "";
+      return;
+    }
+    choose.disabled = true;
+    try {
+      for (const [index, file] of files.entries()) {
+        status.textContent = `Подготовка фото ${index + 1} из ${files.length}…`;
+        const photo = await prepareTaskReport(file);
+        if (photo.size > 3 * 1024 * 1024) throw new Error("Фото слишком большое. Выберите другое изображение.");
+        const encoded = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = () => reject(new Error("Не удалось прочитать фото."));
+          reader.readAsDataURL(photo);
+        });
+        prepared.push(encoded.split(",")[1]);
+        const image = new Image(); image.src = encoded; image.alt = `Выбрано фото ${index + 1}`;
+        preview.append(image);
+      }
+      status.textContent = `Выбрано ${prepared.length} · после сохранения ${replace ? 6 : row.photo_count + prepared.length} из 6`;
+      save.hidden = false;
+    } catch (error) {
+      prepared = []; preview.replaceChildren(); status.textContent = error.message;
+    } finally { choose.disabled = false; }
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (save.disabled || !prepared.length) return;
+    const controls = [...modal.querySelectorAll("button")];
+    const disabled = controls.map(button => button.disabled);
+    controls.forEach(button => { button.disabled = true; });
+    status.textContent = "Сохраняю фото…";
+    try {
+      const result = await api(`/api/showcase/${row.id}/photos`, {method:"POST",body:JSON.stringify({
+        photos:prepared, replace, expected_count:row.photo_count,
+      })});
+      row.photo_count = result.photo_count;
+      if (form.isConnected) openShowcaseItem(row);
+      const projection = state.dayProjection;
+      projection?.showcaseRows?.forEach(item => { if (item.id === row.id) item.photo_count = row.photo_count; });
+      if (state.tab === "showcase") render();
+      try { tg?.HapticFeedback?.notificationOccurred?.("success"); } catch (_) {}
+    } catch (error) { status.textContent = `Не сохранено: ${error.message}`; }
+    finally { controls.forEach((button, index) => { button.disabled = disabled[index]; }); }
   };
 }
 

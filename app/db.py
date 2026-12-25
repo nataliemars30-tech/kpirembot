@@ -435,6 +435,13 @@ async def init_db():
             ALTER TABLE showcase_tracking ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;
             ALTER TABLE showcase_tracking ADD COLUMN IF NOT EXISTS reacted_at TIMESTAMPTZ;
             ALTER TABLE showcase_tracking ADD COLUMN IF NOT EXISTS reacted_by INTEGER;
+            ALTER TABLE showcase_tracking ADD COLUMN IF NOT EXISTS active_on_shelf BOOLEAN NOT NULL DEFAULT false;
+            CREATE TABLE IF NOT EXISTS showcase_photo_files (
+                id UUID PRIMARY KEY,
+                shipment_id UUID NOT NULL REFERENCES showcase_tracking(shipment_id) ON DELETE CASCADE,
+                media_type TEXT NOT NULL,
+                content BYTEA NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS task_transfer_requests (
                 task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
                 task_date TEXT NOT NULL,

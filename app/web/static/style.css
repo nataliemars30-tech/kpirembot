@@ -614,3 +614,15 @@ button.day-metric[aria-pressed="true"] { outline: 2px solid var(--ink); outline-
 .order-status-chip[aria-pressed=true][data-status=sent] { background:#dcebc9; font-weight:550; }
 @media (max-width:360px) { .day-order-action { flex-basis:97px; font-size:11px; } .day-local-details .day-order-name { font-size:14px; } }
 @media (prefers-reduced-motion:reduce) { .day-order-action { transition:none; } .day-order-action.is-pending::before { animation:none; } }
+
+.showcase-upload { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin:14px 0; }
+.showcase-upload [role=status] { font-size:12px; color:var(--muted); overflow-wrap:anywhere; }
+.showcase-upload-preview { display:flex; flex-wrap:wrap; gap:6px; width:100%; }
+.showcase-upload-preview:empty { display:none; }
+.showcase-upload-preview img { width:64px; height:72px; border-radius:8px; object-fit:cover; }
+.day-showcase-card { width:100%; display:flex; align-items:center; gap:10px; text-align:left; font:inherit; color:var(--ink); background:var(--task-tint); border-color:var(--task-border); cursor:pointer; }
+.day-showcase-clock { flex:0 0 62px; font-size:12px; font-weight:500; }
+.day-showcase-copy { flex:1; min-width:0; }
+.day-showcase-copy strong { display:block; font-size:15px; font-weight:500; line-height:1.35; overflow-wrap:anywhere; }
+.day-showcase-copy small { display:block; margin-top:5px; font-size:12px; color:var(--muted); }
+.day-showcase-card:active { transform:scale(.99); }

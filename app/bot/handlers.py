@@ -454,7 +454,7 @@ async def dispatch_callback(update, ctx):
         from uuid import UUID
         from fastapi import HTTPException
         from telegram import InputMediaPhoto
-        from app.showcase import apply_action, showcase_reminder_keyboard
+        from app.showcase import apply_action, showcase_reminder_keyboard, photo_media
         _, action, raw_id = data.split(":", 2)
         shipment_id = UUID(raw_id)
         if not user or not user.get("active"):
@@ -468,7 +468,7 @@ async def dispatch_callback(update, ctx):
                 photos = await conn.fetchval(
                     "SELECT photos FROM showcase_tracking WHERE shipment_id=$1", shipment_id)
             if photos and len(photos) == 6:
-                await q.message.reply_media_group([InputMediaPhoto(photo) for photo in photos])
+                await q.message.reply_media_group([InputMediaPhoto(await photo_media(photo)) for photo in photos])
             else:
                 await q.message.reply_text("Не все 6 фото загружены.", parse_mode="HTML")
         elif action in {"rebuild", "dismantle"}:

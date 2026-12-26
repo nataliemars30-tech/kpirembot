@@ -1,7 +1,7 @@
 import os
 import unittest
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
@@ -53,7 +53,9 @@ class ShowcaseNotificationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(showcase.next_check_event(day, assembly, None, {}), "morning")
         deliveries = {"morning": day}
         self.assertIsNone(showcase.next_check_event(at(2026, 12, 19, 10, 4), assembly, None, deliveries))
-        self.assertEqual(showcase.next_check_event(at(2026, 12, 19, 10, 5), assembly, None, deliveries), "retry:1005")
+        self.assertIsNone(showcase.next_check_event(at(2026, 12, 19, 10, 5), assembly, None, deliveries))
+        self.assertIsNone(showcase.next_check_event(at(2026, 12, 19, 10, 14), assembly, None, deliveries))
+        self.assertEqual(showcase.next_check_event(at(2026, 12, 19, 10, 15), assembly, None, deliveries), "retry:1015")
         self.assertEqual(showcase.next_check_event(assembly, assembly, None, deliveries), "assembly")
         remind_at = at(2026, 12, 19, 12, 15)
         self.assertIsNone(showcase.next_check_event(assembly, assembly, remind_at, deliveries))
@@ -63,10 +65,10 @@ class ShowcaseNotificationTest(unittest.IsolatedAsyncioTestCase):
                                                    {f"event:{index}": day for index in range(10)}))
 
     async def test_tenth_check_escalates_and_does_not_send_an_eleventh(self):
-        now = at(2026, 12, 19, 10, 45)
+        now = at(2026, 12, 19, 12, 15)
         row = dict(shipment_id=UUID(int=1), created_at=at(2026, 12, 15, 12), remind_at=None)
         prefix = f"showcase:{row['shipment_id']}:"
-        recorded = [{"kind": prefix + f"retry:{index}", "created_at": at(2026, 12, 19, 10, 40)}
+        recorded = [{"kind": prefix + f"retry:{index}", "created_at": at(2026, 12, 19, 10) + timedelta(minutes=15 * index)}
                     for index in range(9)]
 
         @asynccontextmanager
@@ -79,7 +81,7 @@ class ShowcaseNotificationTest(unittest.IsolatedAsyncioTestCase):
             await showcase.notify_check_worker(None, worker, director, row, now, "№1", "Цена", None)
             self.assertEqual([call.args[4] for call in send.await_args_list], [103, 101, 103])
             self.assertIn("10 уведомлений", send.await_args_list[1].args[5])
-            recorded.append({"kind": prefix + "retry:1045", "created_at": now})
+            recorded.append({"kind": prefix + "retry:1215", "created_at": now})
             send.reset_mock()
             await showcase.notify_check_worker(None, worker, director, row, now, "№1", "Цена", None)
             self.assertEqual([call.args[4] for call in send.await_args_list], [101, 103])

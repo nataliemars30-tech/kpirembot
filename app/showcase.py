@@ -238,7 +238,7 @@ def _money(value):
 
 
 MAX_CHECK_ALERTS = 10
-CHECK_ALERT_INTERVAL = timedelta(minutes=5)
+CHECK_ALERT_INTERVAL = timedelta(minutes=15)
 
 
 def next_check_event(now, assembly_at, remind_at, deliveries):

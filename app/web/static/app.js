@@ -751,7 +751,7 @@ function taskCardHtml(t) {
   const person = (ME.florists || []).find(f => f.id === t.florist_id)?.name ||
     (t.florist_id === ME.id ? "Мои" : t.florist_name);
   const label = { "urg-today": "🔥 Сегодня", "urg-imp": "📌 Важно", "urg-win": "🌿 Окно" }[urgency.cls] || urgency.label;
-  const duration = t.duration_min ? hoursAndMinutes(t.duration_min) : "";
+  const duration = (t.actual_minutes ?? t.duration_min) ? hoursAndMinutes(t.actual_minutes ?? t.duration_min) : "";
   const transfer = t.carried > 0
     ? `перенос ${fmt(t.carried)}${t.move_limit != null ? "/" + fmt(t.move_limit) : ""}` : "";
   return `
@@ -759,7 +759,7 @@ function taskCardHtml(t) {
       <div class="task-row-1">
         <time class="task-time ${t.scheduled_time ? "" : "task-time-window"}" title="${t.scheduled_time ? "" : "Днём"}">${esc(t.scheduled_time || "Днём")}</time>
         <div class="task-name">${esc(t.title)}${t.mandatory ? ' <span class="card-base">БАЗА</span>' : ""}</div>
-        <span class="card-points" title="Длительность задачи">${esc(duration)}</span>
+        <span class="card-points" title="${t.actual_minutes != null ? "Фактическое время" : "Плановая длительность"}">${esc(duration)}</span>
         <button type="button" class="check-btn ${t.done ? "checked" : ""} ${!t.can_complete ? "check-unavailable" : ""}" data-toggle="${t.id}"
           aria-label="${t.done ? "Задача выполнена" : !t.can_complete ? "Почему задача недоступна" : t.require_photo ? "Загрузить фотоотчёт" : "Отметить выполненной"}"
           ${pendingTasks.has(t.id) ? "disabled" : ""} ${pendingTasks.has(t.id) ? 'aria-busy="true"' : ""} aria-pressed="${t.done}">${t.done ? "✓" : ""}</button>
@@ -2692,7 +2692,7 @@ function openShowcaseItem(row) {
   modal.querySelectorAll("button[data-action]").forEach(button => button.onclick = () => {
     const action = button.dataset.action;
     if (action === "rebuild" || action === "dismantle") {
-      openShowcaseReason(row, action);
+      confirmShowcaseAction(row, action);
     } else {
       showcaseAction(row, action);
     }
@@ -2773,23 +2773,16 @@ function setupShowcasePhotoUpload(row, modal) {
   };
 }
 
-function openShowcaseReason(row, action) {
+function confirmShowcaseAction(row, action) {
   const title = action === "rebuild" ? "Пересобрать позицию" : "Разобрать позицию";
-  openModal(`
-    <div class="section-title">${title} · №${esc(row.number)}</div>
-    <form id="showcaseReasonForm">
-      <div class="field"><label for="showcaseReason">Причина непродажи</label>
-        <textarea id="showcaseReason" required maxlength="500" placeholder="Например: завяли розы / изменился состав"></textarea></div>
-      <div class="modal-actions">
-        <button type="button" class="btn-secondary" id="showcaseReasonBack">Назад</button>
-        <button type="submit" class="btn-primary">Подтвердить</button>
-      </div>
-    </form>`);
-  document.getElementById("showcaseReasonBack").onclick = () => openShowcaseItem(row);
-  document.getElementById("showcaseReasonForm").onsubmit = e => {
-    e.preventDefault();
-    const reason = document.getElementById("showcaseReason").value.trim();
-    if (reason) showcaseAction(row, action, reason);
+  openModal(`<div class="section-title">${title} · №${esc(row.number)}</div>
+    <p>Подтвердите действие с этой позицией витрины.</p>
+    <div class="modal-actions"><button type="button" class="btn-secondary" id="showcaseActionBack">Назад</button>
+      <button type="button" class="btn-primary" id="showcaseActionConfirm">${action === "rebuild" ? "Пересобрать" : "Разобрать"}</button></div>`);
+  document.getElementById("showcaseActionBack").onclick = () => openShowcaseItem(row);
+  document.getElementById("showcaseActionConfirm").onclick = event => {
+    event.target.disabled = true;
+    showcaseAction(row, action).finally(() => { event.target.disabled = false; });
   };
 }
 
@@ -2808,9 +2801,6 @@ async function renderShowcase(version) {
       <progress value="${percent}" max="100"></progress><small>Цель — не менее 50%</small>
       <small>Букеты ${statistics.bouquet.join(" из ")} · Композиции ${statistics.composition.join(" из ")}</small>
     </div>
-    <details class="showcase-reasons"><summary>Причины непродаж</summary>
-      ${Object.entries(reasons).map(([reason, count]) => `<p>${esc(reason)} · ${count}</p>`).join("") || "<p>Причины пока не указаны</p>"}
-    </details>
     ${[["bouquet", "Букеты"], ["composition", "Композиции"]].map(([category, label]) => {
       const items = rows.filter(row => row.category === category);
       return `<section class="showcase-section"><h3>${label} <small>${items.length}</small></h3>

@@ -158,9 +158,9 @@ async def inventory(month=None):
 
 async def apply_action(shipment_id, payload, actor_id=None):
     action = payload.get("action")
-    reason = str(payload.get("reason") or "").strip()
-    if action not in ACTIONS or len(reason) > 160 or (action in {"rebuild", "dismantle"} and not reason):
-        raise HTTPException(422, "Проверьте действие и укажите причину")
+    reason = None  # Collection is paused; preserve previously closed records unchanged.
+    if action not in ACTIONS:
+        raise HTTPException(422, "Проверьте действие")
     now = datetime.now(MSK)
     async with db.pool().acquire() as conn, conn.transaction():
         row = await conn.fetchrow("SELECT * FROM showcase_tracking WHERE shipment_id=$1 FOR UPDATE", shipment_id)

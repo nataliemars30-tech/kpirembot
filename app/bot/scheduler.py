@@ -272,6 +272,9 @@ async def job_task_completions(app):
 
 
 async def job_task_assignments(app):
+    standards = await db.prepare_standard_assignments(today_msk())
+    if standards:
+        log.info("Prepared %s recurring task acceptance notices for %s", standards, today_msk())
     prepared = await db.prepare_transferred_assignments(today_msk())
     if prepared:
         log.info("Prepared %s transferred task acceptance notices for %s", prepared, today_msk())
@@ -279,11 +282,11 @@ async def job_task_assignments(app):
         rows = await conn.fetch(f"""
             SELECT q.task_id, q.employee_id, q.requested_at,q.delivery_kind,t.title,t.date,t.scheduled_time,t.rollover_from,t.first_transfer_from,t.carried
             FROM task_assignment_delivery q JOIN tasks t ON t.id=q.task_id
-            WHERE q.delivered_at IS NULL AND t.assigned_to=q.employee_id AND t.status='pending'
+            WHERE q.delivered_at IS NULL AND t.assigned_to=q.employee_id AND t.status='pending' AND t.ack_at IS NULL
               AND {active_task_sql('t')}
               AND t.date >= $1 AND NOT t.rollover_missed
               AND (q.task_date IS NULL OR q.task_date=t.date)
-            ORDER BY q.requested_at LIMIT 100
+            ORDER BY (t.date=$1) DESC,q.requested_at LIMIT 100
         """, today_msk())
     for row in rows:
         try:

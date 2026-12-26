@@ -1345,7 +1345,7 @@ async def create_task_instance(template: dict, date_str: str, assignee_id: int) 
     async with pool().acquire() as conn, conn.transaction():
         if not await conn.fetchval("SELECT id FROM task_templates WHERE id = $1 AND active=1 AND config=$2 FOR UPDATE", template["id"], template["config"]):
             return None
-        return await conn.fetchval("""
+        task_id = await conn.fetchval("""
             INSERT INTO tasks (type, kind, title, category, assigned_to, date, scheduled_time,
                 status, points, template_id, assign_mode, require_photo, mandatory, created_by,
                 duration_min, visibility, difficulty, reminder_minutes, attachment_id, urgency, card_color, duration_scored, comment,recurrence_slot)
@@ -1363,6 +1363,13 @@ async def create_task_instance(template: dict, date_str: str, assignee_id: int) 
             details.get("visibility", "all"), details.get("difficulty", "normal"),
             details.get("reminder_minutes"), attachment_id, details.get("urgency"), details.get("card_color"),
             bool(details.get("duration_scored")), details.get("comment"), template.get('_occurrence_slot'))
+        if task_id:
+            await conn.execute("""
+                INSERT INTO task_assignment_delivery(task_id,employee_id,task_date,delivery_kind)
+                SELECT $1,$2,$3,'new' WHERE $3=to_char(now() AT TIME ZONE 'Europe/Moscow','YYYY-MM-DD')
+                ON CONFLICT(task_id) DO NOTHING
+            """, task_id, assignee_id, date_str)
+        return task_id
 
 
 async def get_tasks_between(date_from: str, date_to: str, florist_id: int | None = None) -> list:
@@ -1750,6 +1757,22 @@ async def queue_task_assignment(task_id, employee_id):
                 task_date=excluded.task_date, delivery_kind=excluded.delivery_kind,
                 requested_at=now(), delivered_at=NULL
         """, task_id, employee_id)
+
+
+async def prepare_standard_assignments(day):
+    """Repair today's missing recurring notices without resetting delivered/accepted tasks."""
+    async with pool().acquire() as conn:
+        result = await conn.execute(f"""
+            INSERT INTO task_assignment_delivery(task_id,employee_id,task_date,delivery_kind)
+            SELECT t.id,t.assigned_to,t.date,'new' FROM tasks t
+            WHERE t.date=$1 AND t.template_id IS NOT NULL AND t.type IN ('custom','standard')
+              AND t.assigned_to IS NOT NULL AND t.status='pending' AND t.ack_at IS NULL
+              AND NOT t.rollover_missed AND COALESCE(t.carried,0)=0
+              AND t.rollover_from IS NULL AND t.first_transfer_from IS NULL
+              AND {active_task_sql('t')}
+            ON CONFLICT(task_id) DO NOTHING
+        """, day)
+    return int(result.rsplit(' ', 1)[-1]) if isinstance(result, str) else 0
 
 
 async def repair_top18_shift_assignment(day):

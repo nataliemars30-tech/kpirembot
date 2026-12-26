@@ -471,10 +471,8 @@ async def dispatch_callback(update, ctx):
                 await q.message.reply_media_group([InputMediaPhoto(await photo_media(photo)) for photo in photos])
             else:
                 await q.message.reply_text("Не все 6 фото загружены.", parse_mode="HTML")
-        elif action in {"rebuild", "dismantle"}:
-            ctx.user_data["showcase_pending_action"] = (raw_id, action)
-            await q.message.reply_text("<b>Причина непродажи</b>\nОтветьте текстом.", parse_mode="HTML")
         else:
+            ctx.user_data.pop("showcase_pending_action", None)
             try:
                 minutes = {"remind15": 15, "remind30": 30, "remind60": 60}.get(action)
                 await apply_action(shipment_id, {"action": "remind", "minutes": minutes} if minutes else {"action": action}, user["id"])
@@ -1624,20 +1622,7 @@ async def text_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await florist_tasks.advance(update, ctx, user, text)
         return
 
-    if pending := ctx.user_data.get("showcase_pending_action"):
-        from uuid import UUID
-        from fastapi import HTTPException
-        from app.showcase import apply_action
-        try:
-            await apply_action(UUID(pending[0]), {"action": pending[1], "reason": text}, user["id"])
-        except HTTPException as error:
-            await update.message.reply_text(escape(str(error.detail)), parse_mode="HTML")
-            if error.status_code != 422:
-                ctx.user_data.pop("showcase_pending_action", None)
-        else:
-            ctx.user_data.pop("showcase_pending_action", None)
-            await update.message.reply_text("<b>Причина сохранена.</b>", parse_mode="HTML")
-        return
+    ctx.user_data.pop("showcase_pending_action", None)
 
     showcase_menu = {
         "фото витрины": "any", "добавить букет": "bouquet", "добавить готовый букет": "bouquet",
